@@ -11,6 +11,7 @@ from sysdoc.engine_client import (
     EngineTokenInvalidError,
     EngineTransportError,
     ExitCode,
+    SessionEngineClient,
     SysDocEngineError,
     resolve_engine_binary,
 )
@@ -26,6 +27,7 @@ __all__ = [
     "EngineTokenInvalidError",
     "EngineTransportError",
     "ExitCode",
+    "SessionEngineClient",
     "SysDocEngineError",
     "resolve_engine_binary",
 ]

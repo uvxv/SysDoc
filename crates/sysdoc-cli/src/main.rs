@@ -2,6 +2,7 @@
 
 mod cli;
 mod dispatch;
+mod serve;
 
 use std::io::{self, IsTerminal, Read, Write};
 use std::process::ExitCode as StdExitCode;
@@ -13,8 +14,9 @@ use sysdoc_protocol::{ExitCode, ProtocolErrorCode, ResponseEnvelope, MAX_REQUEST
 use tracing::debug;
 use tracing_subscriber::EnvFilter;
 
-use crate::cli::Cli;
+use crate::cli::{Cli, CliSubcommand};
 use crate::dispatch::handle_raw_bytes;
+use crate::serve::run_serve_loop;
 
 fn main() -> StdExitCode {
     let cli = match Cli::try_parse() {
@@ -51,6 +53,26 @@ fn main() -> StdExitCode {
             ResponseEnvelope::error(None, 0, ProtocolErrorCode::InvalidCliArgs, msg, None, false);
         let _ = write_response(&resp, cli.pretty);
         return StdExitCode::from(ExitCode::InvalidCliUsage.as_u8());
+    }
+
+    if matches!(cli.command, Some(CliSubcommand::Serve)) {
+        if cli.pretty {
+            let msg = "--pretty cannot be used with 'serve' mode (strict NDJSON framing required)";
+            eprintln!("{msg}");
+            let resp = ResponseEnvelope::error(
+                None,
+                0,
+                ProtocolErrorCode::InvalidCliArgs,
+                msg,
+                None,
+                false,
+            );
+            let _ = write_response(&resp, false);
+            return StdExitCode::from(ExitCode::InvalidCliUsage.as_u8());
+        }
+        let runtime = default_runtime();
+        let exit_code = run_serve_loop(runtime.as_ref());
+        return StdExitCode::from(exit_code.as_u8());
     }
 
     let raw_bytes: Vec<u8> = if let Some(json) = cli.request_json {

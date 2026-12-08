@@ -47,6 +47,8 @@ class FeatureFlags:
     storage_analyze: bool = False
     storage_clean: bool = False
     audit_chain: bool = False
+    startup_inspection: bool = False
+    startup_management: bool = False
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> FeatureFlags:
@@ -58,6 +60,8 @@ class FeatureFlags:
             storage_analyze=bool(raw.get("storage_analyze", False)),
             storage_clean=bool(raw.get("storage_clean", False)),
             audit_chain=bool(raw.get("audit_chain", False)),
+            startup_inspection=bool(raw.get("startup_inspection", False)),
+            startup_management=bool(raw.get("startup_management", False)),
         )
 
 
@@ -281,14 +285,18 @@ class SystemProcessesData:
     returned_process_count: int
     processes: list[ProcessSummary]
     availability: list[AvailabilityNote]
+    matched_process_count: int = 0
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> SystemProcessesData:
+        returned = int(raw["returned_process_count"])
+        matched = int(raw.get("matched_process_count", returned))
         return cls(
             total_process_count=int(raw["total_process_count"]),
-            returned_process_count=int(raw["returned_process_count"]),
+            returned_process_count=returned,
             processes=[ProcessSummary.from_dict(p) for p in raw.get("processes", [])],
             availability=[AvailabilityNote.from_dict(n) for n in raw.get("availability", [])],
+            matched_process_count=matched,
         )
 
 
@@ -445,6 +453,8 @@ class AuditEntryData:
     status: str
     prev_hash: str
     entry_hash: str
+    target_id: str | None = None
+    backup_id: str | None = None
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> AuditEntryData:
@@ -466,6 +476,8 @@ class AuditEntryData:
             status=str(raw["status"]),
             prev_hash=str(raw["prev_hash"]),
             entry_hash=str(raw["entry_hash"]),
+            target_id=raw.get("target_id"),
+            backup_id=raw.get("backup_id"),
         )
 
 
@@ -686,6 +698,214 @@ class StorageApplyData:
             skipped_items=[SkippedApplyItemData.from_dict(s) for s in raw.get("skipped_items", [])],
             audit_sequence=int(raw["audit_sequence"]),
             audit_entry_hash=str(raw["audit_entry_hash"]),
+        )
+
+
+# --- Phase 3 Session & Startup Models ---
+
+
+@dataclass(frozen=True)
+class SessionShutdownData:
+    shutting_down: bool
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> SessionShutdownData:
+        return cls(shutting_down=bool(raw["shutting_down"]))
+
+
+@dataclass(frozen=True)
+class StartupEntryData:
+    entry_id: str
+    name: str
+    scope: str
+    kind: str
+    state: str
+    command: str | None
+    location: str
+    modifiable: bool
+    unmodifiable_reason: str | None
+    source_description: str
+    effect_summary: str
+    content_sha256: str
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> StartupEntryData:
+        return cls(
+            entry_id=str(raw["entry_id"]),
+            name=str(raw["name"]),
+            scope=str(raw["scope"]),
+            kind=str(raw["kind"]),
+            state=str(raw["state"]),
+            command=raw.get("command"),
+            location=str(raw["location"]),
+            modifiable=bool(raw["modifiable"]),
+            unmodifiable_reason=raw.get("unmodifiable_reason"),
+            source_description=str(raw["source_description"]),
+            effect_summary=str(raw["effect_summary"]),
+            content_sha256=str(raw["content_sha256"]),
+        )
+
+
+@dataclass(frozen=True)
+class StartupListData:
+    sandbox_active: bool
+    total_count: int
+    returned_count: int
+    modifiable_count: int
+    entries: list[StartupEntryData]
+    availability_notes: list[AvailabilityNote]
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> StartupListData:
+        return cls(
+            sandbox_active=bool(raw["sandbox_active"]),
+            total_count=int(raw["total_count"]),
+            returned_count=int(raw["returned_count"]),
+            modifiable_count=int(raw["modifiable_count"]),
+            entries=[StartupEntryData.from_dict(e) for e in raw.get("entries", [])],
+            availability_notes=[
+                AvailabilityNote.from_dict(n) for n in raw.get("availability_notes", [])
+            ],
+        )
+
+
+@dataclass(frozen=True)
+class StartupPreviewData:
+    action: str
+    lock_mode: str
+    lock_mode_allows_apply: bool
+    sandbox_active: bool
+    entry_id: str
+    name: str
+    scope: str
+    kind: str
+    location: str
+    current_state: str | None
+    proposed_state: str
+    backup_id: str | None
+    will_create_backup: bool
+    diff_summary: str
+    approval_token: str
+    token_id: str
+    manifest_sha256: str
+    issued_at_epoch_ms: int
+    expires_at_epoch_ms: int
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> StartupPreviewData:
+        return cls(
+            action=str(raw["action"]),
+            lock_mode=str(raw["lock_mode"]),
+            lock_mode_allows_apply=bool(raw["lock_mode_allows_apply"]),
+            sandbox_active=bool(raw["sandbox_active"]),
+            entry_id=str(raw["entry_id"]),
+            name=str(raw["name"]),
+            scope=str(raw["scope"]),
+            kind=str(raw["kind"]),
+            location=str(raw["location"]),
+            current_state=raw.get("current_state"),
+            proposed_state=str(raw["proposed_state"]),
+            backup_id=raw.get("backup_id"),
+            will_create_backup=bool(raw["will_create_backup"]),
+            diff_summary=str(raw["diff_summary"]),
+            approval_token=str(raw["approval_token"]),
+            token_id=str(raw["token_id"]),
+            manifest_sha256=str(raw["manifest_sha256"]),
+            issued_at_epoch_ms=int(raw["issued_at_epoch_ms"]),
+            expires_at_epoch_ms=int(raw["expires_at_epoch_ms"]),
+        )
+
+
+@dataclass(frozen=True)
+class StartupApplyData:
+    action: str
+    lock_mode: str
+    sandbox_active: bool
+    token_id: str
+    manifest_sha256: str
+    entry_id: str
+    name: str
+    location: str
+    previous_state: str | None
+    resulting_state: str
+    backup_id: str
+    backup_path: str
+    backup_verified: bool
+    post_check_verified: bool
+    status: str
+    audit_sequence: int
+    audit_entry_hash: str
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> StartupApplyData:
+        return cls(
+            action=str(raw["action"]),
+            lock_mode=str(raw["lock_mode"]),
+            sandbox_active=bool(raw["sandbox_active"]),
+            token_id=str(raw["token_id"]),
+            manifest_sha256=str(raw["manifest_sha256"]),
+            entry_id=str(raw["entry_id"]),
+            name=str(raw["name"]),
+            location=str(raw["location"]),
+            previous_state=raw.get("previous_state"),
+            resulting_state=str(raw["resulting_state"]),
+            backup_id=str(raw["backup_id"]),
+            backup_path=str(raw["backup_path"]),
+            backup_verified=bool(raw["backup_verified"]),
+            post_check_verified=bool(raw["post_check_verified"]),
+            status=str(raw["status"]),
+            audit_sequence=int(raw["audit_sequence"]),
+            audit_entry_hash=str(raw["audit_entry_hash"]),
+        )
+
+
+@dataclass(frozen=True)
+class StartupBackupItemData:
+    backup_id: str
+    created_epoch_ms: int
+    entry_id: str
+    name: str
+    scope: str
+    kind: str
+    location: str
+    original_state: str
+    payload_sha256: str
+    snapshot_hmac_sha256: str
+    checksum_valid: bool
+    corrupt_reason: str | None
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> StartupBackupItemData:
+        return cls(
+            backup_id=str(raw["backup_id"]),
+            created_epoch_ms=int(raw["created_epoch_ms"]),
+            entry_id=str(raw["entry_id"]),
+            name=str(raw["name"]),
+            scope=str(raw["scope"]),
+            kind=str(raw["kind"]),
+            location=str(raw["location"]),
+            original_state=str(raw["original_state"]),
+            payload_sha256=str(raw["payload_sha256"]),
+            snapshot_hmac_sha256=str(raw.get("snapshot_hmac_sha256", "")),
+            checksum_valid=bool(raw["checksum_valid"]),
+            corrupt_reason=raw.get("corrupt_reason"),
+        )
+
+
+@dataclass(frozen=True)
+class StartupBackupsData:
+    backups_dir: str
+    total_backups: int
+    returned_backups: int
+    backups: list[StartupBackupItemData]
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> StartupBackupsData:
+        return cls(
+            backups_dir=str(raw["backups_dir"]),
+            total_backups=int(raw["total_backups"]),
+            returned_backups=int(raw["returned_backups"]),
+            backups=[StartupBackupItemData.from_dict(b) for b in raw.get("backups", [])],
         )
 
 

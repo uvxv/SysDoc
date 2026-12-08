@@ -1,5 +1,7 @@
 //! Windows platform adapter (no elevated privileges required).
 
+mod startup;
+
 use std::fs::{self, Metadata, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::os::windows::fs::MetadataExt;
@@ -7,19 +9,25 @@ use std::path::{Path, PathBuf};
 
 use sysdoc_core::{
     AvailabilityNote, CapabilitiesReport, CoreError, EnvironmentHints, PlatformDescriptor,
-    ProcessQuery, ProcessSnapshotReport, SystemInfoQuery, SystemInfoReport,
-    SystemInspectionProvider,
+    ProcessQuery, ProcessSnapshotReport, StartupKind, StartupListQuery, StartupListReport,
+    SystemInfoQuery, SystemInfoReport, SystemInspectionProvider,
 };
-use sysdoc_guard::{AllowlistedRoot, GuardError, PlatformGuardContext};
+use sysdoc_guard::{
+    AllowlistedRoot, BackupReceipt, DenyZonePolicy, GuardEngine, GuardError, PlatformGuardContext,
+    SafeStartupMutator, VerifiedExecutionToken,
+};
 
-use crate::common::{build_capabilities, collect_system_info, collect_system_processes};
+use crate::common::{build_capabilities, WarmTelemetrySession};
 use crate::keystore_fs::{env_guard_data_dir_override, PlatformFsOps};
+use crate::PlatformStartupOps;
 
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
-/// Windows implementation of `SystemInspectionProvider`, `PlatformGuardContext`, and `PlatformFsOps`.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct WindowsPlatformProvider;
+/// Windows implementation of `SystemInspectionProvider`, `PlatformGuardContext`, `PlatformFsOps`, and `PlatformStartupOps`.
+#[derive(Debug, Default)]
+pub struct WindowsPlatformProvider {
+    session: WarmTelemetrySession,
+}
 
 impl SystemInspectionProvider for WindowsPlatformProvider {
     fn capabilities(
@@ -50,11 +58,12 @@ impl SystemInspectionProvider for WindowsPlatformProvider {
             reason: "unsupported_on_windows".to_string(),
         }];
 
-        collect_system_info(query, environment, false, extra_availability)
+        self.session
+            .collect_system_info(query, environment, false, extra_availability)
     }
 
     fn system_processes(&self, query: &ProcessQuery) -> Result<ProcessSnapshotReport, CoreError> {
-        collect_system_processes(query)
+        self.session.collect_system_processes(query)
     }
 }
 
@@ -187,5 +196,35 @@ impl PlatformFsOps for WindowsPlatformProvider {
 
     fn keystore_backend_name(&self) -> &'static str {
         "windows_user_profile_acl_keyfile"
+    }
+}
+
+impl PlatformStartupOps for WindowsPlatformProvider {
+    fn discover_host_startup_entries(
+        &self,
+        query: &StartupListQuery,
+    ) -> Result<StartupListReport, CoreError> {
+        startup::discover_windows_startup(self, query)
+    }
+
+    fn validate_host_restore_target(
+        &self,
+        policy: &DenyZonePolicy,
+        kind: StartupKind,
+        location: &str,
+    ) -> Result<(), GuardError> {
+        startup::validate_windows_restore_target(self, policy, kind, location)
+    }
+
+    fn prepare_host_toggle_backup(
+        &self,
+        engine: &GuardEngine<'_>,
+        token: &VerifiedExecutionToken,
+    ) -> Result<BackupReceipt, GuardError> {
+        startup::prepare_windows_toggle_backup(self, engine, token)
+    }
+
+    fn host_startup_mutator(&self) -> Box<dyn SafeStartupMutator + '_> {
+        Box::new(startup::WindowsStartupMutator::new(self))
     }
 }

@@ -2,8 +2,8 @@
 
 use crate::error::CoreError;
 use crate::models::{
-    CapabilitiesReport, ProcessQuery, ProcessSnapshotReport, StorageAnalyzeQuery,
-    StorageAnalyzeReport, SystemInfoQuery, SystemInfoReport,
+    CapabilitiesReport, ProcessQuery, ProcessSnapshotReport, StartupListQuery, StartupListReport,
+    StorageAnalyzeQuery, StorageAnalyzeReport, SystemInfoQuery, SystemInfoReport,
 };
 
 /// Contract implemented by OS-specific inspection backends in `sysdoc-platform`.
@@ -30,4 +30,13 @@ pub trait StorageAnalysisProvider: Send + Sync {
         &self,
         query: &StorageAnalyzeQuery,
     ) -> Result<StorageAnalyzeReport, CoreError>;
+}
+
+/// Read-only cross-platform startup discovery trait implemented in `sysdoc-platform`.
+pub trait StartupInspectionProvider: Send + Sync {
+    /// Discovers user-scoped and system-scoped startup entries without mutating OS state.
+    fn list_startup_entries(
+        &self,
+        query: &StartupListQuery,
+    ) -> Result<StartupListReport, CoreError>;
 }

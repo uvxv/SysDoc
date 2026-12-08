@@ -10,6 +10,9 @@ use crate::error::GuardError;
 /// Environment variable overriding default OS clean allowlist roots (for isolated testing).
 pub const ENV_CUSTOM_CLEAN_ROOTS: &str = "SYSDOC_CUSTOM_CLEAN_ROOTS";
 
+/// Environment variable isolating Phase 3 startup discovery and user-scoped mutations to a sandbox directory.
+pub const ENV_CUSTOM_STARTUP_DIR: &str = "SYSDOC_CUSTOM_STARTUP_DIR";
+
 /// Cross-platform sensitive filename/directory segments never eligible for cleanup.
 pub const PROTECTED_PATH_SEGMENTS: &[&str] = &[
     ".git",
@@ -387,6 +390,23 @@ pub fn resolve_active_clean_roots(
         }
     }
     Ok((validated, false))
+}
+
+/// Resolves and validates `SYSDOC_CUSTOM_STARTUP_DIR` against `DenyZonePolicy`, if set.
+pub fn resolve_custom_startup_dir(
+    ctx: &dyn PlatformGuardContext,
+    policy: &DenyZonePolicy,
+) -> Result<Option<PathBuf>, GuardError> {
+    let Some(raw_env) = std::env::var_os(ENV_CUSTOM_STARTUP_DIR) else {
+        return Ok(None);
+    };
+    if raw_env.is_empty() || raw_env.to_string_lossy().trim().is_empty() {
+        return Err(GuardError::DenyZoneViolation(format!(
+            "{ENV_CUSTOM_STARTUP_DIR} is set but contains an empty path"
+        )));
+    }
+    let validated = policy.validate_allowlist_root(Path::new(&raw_env), ctx)?;
+    Ok(Some(validated))
 }
 
 /// Strips Windows `\\?\` / `\\?\UNC\` verbatim path prefixes for reliable component comparisons.

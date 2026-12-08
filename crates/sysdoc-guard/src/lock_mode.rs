@@ -38,6 +38,11 @@ impl LockMode {
         matches!(self, Self::Standard | Self::ElevatedMaintenance)
     }
 
+    /// Whether Phase 3 user-scoped reversible startup mutations are permitted under this lock mode.
+    pub const fn allows_startup_apply(self) -> bool {
+        matches!(self, Self::ElevatedMaintenance)
+    }
+
     /// Parses a lock mode string strictly.
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {

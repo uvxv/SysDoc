@@ -7,6 +7,7 @@ mod hex_util;
 pub mod keystore;
 pub mod lock_mode;
 pub mod manifest;
+pub mod startup;
 pub mod token;
 pub mod traits;
 
@@ -16,8 +17,9 @@ pub use audit::{
 };
 pub use deny_zone::{
     normalize_policy_path, path_has_component_prefix, paths_equal, resolve_active_clean_roots,
-    strip_verbatim_prefix, AllowlistedRoot, DenyZonePolicy, DenyZoneSummary, PlatformGuardContext,
-    ENV_CUSTOM_CLEAN_ROOTS, PROTECTED_PATH_SEGMENTS, PROTECTED_USER_SUBDIRS,
+    resolve_custom_startup_dir, strip_verbatim_prefix, AllowlistedRoot, DenyZonePolicy,
+    DenyZoneSummary, PlatformGuardContext, ENV_CUSTOM_CLEAN_ROOTS, ENV_CUSTOM_STARTUP_DIR,
+    PROTECTED_PATH_SEGMENTS, PROTECTED_USER_SUBDIRS,
 };
 pub use error::GuardError;
 pub use keystore::{KeyStoreStatus, SecretSigningKey, SigningKeyProvider, SIGNING_KEY_BYTES};
@@ -25,11 +27,19 @@ pub use lock_mode::{
     inspect_lock_mode, resolve_lock_mode_strict, LockMode, LockModeResolution, ENV_LOCK_MODE,
 };
 pub use manifest::{CleanupManifest, CleanupTargetKind, ManifestTarget, MANIFEST_SCHEMA_VERSION};
+pub use startup::{
+    sha256_hex_bytes, BackupReceipt, NewStartupBackup, StartupBackupFormat, StartupBackupManager,
+    StartupBackupSnapshot, StartupMutationManifest, VerifiedBackupSnapshot,
+    STARTUP_BACKUP_SCHEMA_VERSION, STARTUP_MANIFEST_SCHEMA_VERSION,
+};
 pub use token::{
     current_epoch_ms, GuardEngine, MintedPreviewToken, TokenClaims, VerifiedExecutionToken,
     DEFAULT_TOKEN_TTL_SECONDS, MAX_TOKEN_TTL_SECONDS, MIN_TOKEN_TTL_SECONDS,
 };
-pub use traits::{SafeStorageMutator, SkippedMutationItem, StorageCleanupExecution};
+pub use traits::{
+    SafeStartupMutator, SafeStorageMutator, SkippedMutationItem, StartupMutationExecution,
+    StorageCleanupExecution,
+};
 
 #[cfg(test)]
 mod tests {
@@ -55,7 +65,11 @@ mod tests {
 
     impl EnvTestGuard {
         fn acquire() -> Self {
-            Self::acquire_for(&[ENV_LOCK_MODE, ENV_CUSTOM_CLEAN_ROOTS])
+            Self::acquire_for(&[
+                ENV_LOCK_MODE,
+                ENV_CUSTOM_CLEAN_ROOTS,
+                ENV_CUSTOM_STARTUP_DIR,
+            ])
         }
 
         fn acquire_for(keys: &[&'static str]) -> Self {
@@ -478,6 +492,8 @@ mod tests {
                     custom_clean_roots_active: false,
                     token_id: Some(format!("{idx:032x}")),
                     manifest_sha256: Some("abc".to_string()),
+                    target_id: None,
+                    backup_id: None,
                     targets_attempted: 1,
                     targets_deleted: 1,
                     targets_skipped: 0,
@@ -727,5 +743,161 @@ mod tests {
         assert!(std::env::var_os(ENV_CUSTOM_CLEAN_ROOTS).is_none());
         assert_eq!(std::env::var(SENTINEL).as_deref(), Ok("intact_value"));
         std::env::remove_var(SENTINEL);
+    }
+
+    #[test]
+    fn startup_guard_enforces_elevated_maintenance_user_scope_and_hmac_backups() {
+        use sysdoc_core::{StartupAction, StartupKind, StartupScope, StartupState};
+
+        let _guard = EnvTestGuard::acquire();
+        let (_tmp, ctx, ks, _sample) = setup_sandbox();
+        let engine = GuardEngine::new(&ctx, &ks);
+
+        // 1. System-scoped or unmodifiable startup entries cannot build a toggle manifest.
+        let sys_err = StartupMutationManifest::build_toggle(
+            StartupAction::Disable,
+            "st-sys01".to_string(),
+            "SysDaemon".to_string(),
+            StartupScope::System,
+            false,
+            Some("system_scoped_read_only"),
+            StartupKind::LinuxXdgAutostart,
+            "/etc/xdg/autostart/sys.desktop".to_string(),
+            StartupState::Enabled,
+            "deadbeef".to_string(),
+        )
+        .expect_err("system scope must fail closed");
+        assert!(matches!(sys_err, GuardError::PolicyDenied(_)));
+
+        let link_err = StartupMutationManifest::build_toggle(
+            StartupAction::Disable,
+            "st-link01".to_string(),
+            "SymlinkItem".to_string(),
+            StartupScope::User,
+            false,
+            Some("symlink_target_read_only"),
+            StartupKind::LinuxXdgAutostart,
+            ctx.home_dir
+                .join(".config/autostart/link.desktop")
+                .to_string_lossy()
+                .into_owned(),
+            StartupState::Unknown,
+            "deadbeef".to_string(),
+        )
+        .expect_err("symlink entry must fail closed");
+        assert!(matches!(link_err, GuardError::PolicyDenied(_)));
+
+        // 2. Valid user-scoped manifest mints sd2. token, but apply is blocked in Standard & Locked modes!
+        let user_loc = ctx
+            .home_dir
+            .join(".config/autostart/app.desktop")
+            .to_string_lossy()
+            .into_owned();
+        let manifest = StartupMutationManifest::build_toggle(
+            StartupAction::Disable,
+            "st-user01".to_string(),
+            "UserApp".to_string(),
+            StartupScope::User,
+            true,
+            None,
+            StartupKind::LinuxXdgAutostart,
+            user_loc.clone(),
+            StartupState::Enabled,
+            "cafebabe".to_string(),
+        )
+        .expect("valid user toggle manifest");
+
+        let minted = engine
+            .mint_startup_preview_token(manifest, 300, true)
+            .expect("mint startup token");
+
+        // Default Standard mode MUST reject startup apply with LockModeBlocked.
+        let std_err = engine
+            .verify_and_mint_startup_execution_token(
+                &minted.approval_token,
+                &minted.manifest_sha256,
+                true,
+                true,
+            )
+            .expect_err("Standard mode must block startup apply");
+        assert!(matches!(std_err, GuardError::LockModeBlocked(_)));
+
+        // Locked mode MUST also reject startup apply.
+        std::env::set_var(ENV_LOCK_MODE, "locked");
+        let locked_err = engine
+            .verify_and_mint_startup_execution_token(
+                &minted.approval_token,
+                &minted.manifest_sha256,
+                true,
+                true,
+            )
+            .expect_err("Locked mode must block startup apply");
+        assert!(matches!(locked_err, GuardError::LockModeBlocked(_)));
+
+        // ElevatedMaintenance mode succeeds once, then rejects replay!
+        std::env::set_var(ENV_LOCK_MODE, "elevated_maintenance");
+        let exec_tok = engine
+            .verify_and_mint_startup_execution_token(
+                &minted.approval_token,
+                &minted.manifest_sha256,
+                true,
+                true,
+            )
+            .expect("ElevatedMaintenance must permit startup apply");
+        assert_eq!(exec_tok.startup_manifest().unwrap().entry_id, "st-user01");
+
+        let replay_err = engine
+            .verify_and_mint_startup_execution_token(
+                &minted.approval_token,
+                &minted.manifest_sha256,
+                true,
+                true,
+            )
+            .expect_err("consumed startup token must reject replay");
+        assert!(matches!(replay_err, GuardError::TokenReplayed(_)));
+
+        // 3. HMAC-authenticated backup snapshot detects both payload and metadata tampering.
+        let raw_desktop = b"[Desktop Entry]\nName=UserApp\nExec=/usr/bin/app\n".to_vec();
+        let receipt = engine
+            .backup_manager()
+            .create_and_verify_backup(NewStartupBackup {
+                entry_id: "st-user01".to_string(),
+                name: "UserApp".to_string(),
+                scope: StartupScope::User,
+                kind: StartupKind::LinuxXdgAutostart,
+                location: user_loc,
+                original_state: StartupState::Enabled,
+                format: StartupBackupFormat::RawFile,
+                reg_value_type: None,
+                raw_payload: raw_desktop.clone(),
+            })
+            .expect("create and verify backup");
+
+        let loaded = engine
+            .backup_manager()
+            .load_and_verify_backup(receipt.backup_id())
+            .expect("verify intact backup");
+        assert_eq!(loaded.raw_payload_bytes(), raw_desktop.as_slice());
+
+        // Reject path traversal backup_id
+        assert!(matches!(
+            engine.backup_manager().load_and_verify_backup("../evil"),
+            Err(GuardError::PolicyDenied(_))
+        ));
+
+        // Tamper metadata (`location`) without knowing HMAC signing key -> must fail closed!
+        let original_json = fs::read_to_string(receipt.backup_path()).unwrap();
+        let tampered_meta = original_json.replace("app.desktop", "hijacked.desktop");
+        fs::write(receipt.backup_path(), tampered_meta).unwrap();
+        let meta_err = engine
+            .backup_manager()
+            .load_and_verify_backup(receipt.backup_id())
+            .expect_err("metadata tampering must fail HMAC verification");
+        assert!(matches!(meta_err, GuardError::PolicyDenied(_)));
+
+        let (_total, listed) = engine.backup_manager().list_backups(10, None).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(!listed[0].checksum_valid);
+        assert!(listed[0].corrupt_reason.is_some());
     }
 }

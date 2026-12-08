@@ -1,10 +1,11 @@
 name: CI
 
 on:
+  workflow_dispatch:
   push:
-    branches: ["master"]
+    branches: ["phase3"]
   pull_request:
-    branches: ["master"]
+    branches: ["phase3"]
 
 jobs:
   verify:
@@ -70,18 +71,27 @@ jobs:
               root = Path(td)
               guard_dir = root / "guard"
               clean_dir = root / "clean_sandbox"
+              startup_dir = root / "startup_sandbox"
               guard_dir.mkdir()
               clean_dir.mkdir()
+              (startup_dir / "user").mkdir(parents=True)
               (clean_dir / "ci_sample.tmp").write_bytes(b"ci")
+              (startup_dir / "user" / "ci_helper.desktop").write_bytes(
+                  b"[Desktop Entry]\nType=Application\nName=CI Helper\nExec=/usr/bin/true\n"
+              )
 
               env = os.environ.copy()
               env["SYSDOC_DATA_DIR"] = str(guard_dir)
               env["SYSDOC_CUSTOM_CLEAN_ROOTS"] = str(clean_dir)
+              env["SYSDOC_CUSTOM_STARTUP_DIR"] = str(startup_dir)
 
               run(["sysdoc", "capabilities"], env)
               run(["sysdoc", "system", "info", "--no-cpu-sample"], env)
               run(["sysdoc", "system", "processes", "--limit", "5", "--sort", "cpu", "--no-cpu-sample"], env)
+              run(["sysdoc", "system", "monitor", "--iterations", "2", "--interval", "0.25", "--limit", "5"], env)
               run(["sysdoc", "guard", "status"], env)
               run(["sysdoc", "audit", "verify"], env)
               run(["sysdoc", "storage", "analyze", str(clean_dir), "--max-depth", "2", "--top", "5"], env)
               run(["sysdoc", "storage", "clean", "--dry-run", "--min-age-seconds", "0"], env)
+              run(["sysdoc", "startup", "list"], env)
+              run(["sysdoc", "startup", "backups"], env)

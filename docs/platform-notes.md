@@ -15,10 +15,12 @@ All platform-specific branching (`#[cfg(target_os = "...")]`) lives strictly ins
 | **Default Clean Allowlist** | `%TEMP%` (`user_temp`), `%LOCALAPPDATA%\SysDoc\cache` (`user_cache`) | `/tmp` (strict UID-owned only, `user_temp`), `$XDG_CACHE_HOME/{thumbnails,sysdoc}` (`user_cache`) | `std::env::temp_dir()` (`/private/var/folders/...`, `user_temp`), `~/Library/Caches/com.sysdoc.cache` (`user_cache`) |
 | **Symlink / Reparse Defense** | `file_type().is_symlink()` **plus** `FILE_ATTRIBUTE_REPARSE_POINT` (`0x0400`) covering NTFS junctions & mount points | `symlink_metadata().file_type().is_symlink()` on every path prefix | `symlink_metadata().file_type().is_symlink()` on every path prefix |
 | **System Deny-Zones** | Drive roots, `C:\Windows`, `Program Files`, `Program Files (x86)`, `ProgramData`, `Boot`, `EFI`, `Recovery`, `$Recycle.Bin` | `/`, `/bin`, `/sbin`, `/usr`, `/etc`, `/lib*`, `/boot`, `/dev`, `/proc`, `/sys`, `/run`, `/var/{lib,log}`, `/root`, `/snap`, `/opt` | `/`, `/System`, `/Library`, `/Applications`, `/usr`, `/bin`, `/sbin`, `/etc`, `/private/{etc,var/db}`, `/Volumes`, `/cores`, `/dev` |
+| **User Startup (Modifiable)** | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (paired with `StartupApproved\Run` or `SysDocDisabled\Run` fallback) & `%APPDATA%\...\Start Menu\Programs\Startup` (`.sysdoc_disabled` suffix toggle) | `$XDG_CONFIG_HOME/autostart/*.desktop` or `~/.config/autostart/*.desktop` (`Hidden=true/false` lossless edit) | `~/Library/LaunchAgents/*.plist` (`Disabled` boolean preserving XML vs `bplist00` binary encoding) |
+| **Read-Only Startup Discovery** | `HKCU\...\RunOnce`, `HKLM\...\Run` & `RunOnce` (+ `WOW6432Node`), `%ProgramData%\...\Startup`, readable Task Scheduler logon/boot XMLs (`C:\Windows\System32\Tasks`) | `/etc/xdg/autostart/*.desktop`, `~/.config/systemd/user/*.service` (+ `*.wants/`), `/etc/systemd/system/*.service` | `/Library/LaunchAgents/*.plist`, `/Library/LaunchDaemons/*.plist`, plus `macos.login_items` availability note |
 
 ---
 
-## Keystore & Privilege Notes
+## Keystore, Startup Backup & Privilege Notes
 
 1. **Windows vs. Unix Key-File Permissions:**
    - **Linux & macOS:** `crates/sysdoc-platform/src/{linux,macos}/mod.rs` create the guard directory with mode `0700` and `signing.key` via `OpenOptionsExt::mode(0o600)`. Before signing or verifying tokens, `check_key_permissions` rejects any key file whose permissions expose group or world bits (`(mode & 0o077) != 0`).
@@ -28,7 +30,12 @@ All platform-specific branching (`#[cfg(target_os = "...")]`) lives strictly ins
    - When cleaning `/tmp`, only entries owned by that effective UID are eligible, and system session/socket prefixes (`.X11-unix`, `.ICE-unix`, `.XIM-unix`, `.font-unix`, `.Test-unix`, `systemd-private-*`, `ssh-*`, `tmux-*`) are always excluded.
 3. **macOS `/var/folders` Canonicalization:**
    - macOS symlinks `/var` to `/private/var`. `storage_clean` canonicalizes allowlisted roots at scan start (`/private/var/folders/...`) so prefix containment matches reliably while still rejecting any symlink created inside the root.
-4. **Isolated Testing Overrides:**
-   - `SYSDOC_DATA_DIR` redirects the guard state directory (`signing.key`, `config.json`, `manifests/`, `consumed/`, `audit.jsonl`, `audit.lock`).
+4. **Phase 3 Startup Guardrails & Authenticated Backups:**
+   - All startup mutations (`disable`, `enable`, `restore`) require **`LockMode::ElevatedMaintenance`** (`Locked` and `Standard` fail closed with `POLICY_DENIED`, exit code `8`) and `StartupScope::User` (`modifiable == true`).
+   - Symlinks and NTFS reparse points discovered inside startup folders are marked `modifiable: false` (`"symlink_target_read_only"`), and every file write uses a sibling temp file + `sync_data()` + atomic `fs::rename` after component-wise symlink/reparse verification.
+   - Pre-mutation backup snapshots under `<guard_dir>/backups/startup/<backup_id>.json` authenticate both raw payload bytes (`payload_sha256`) and full target metadata (`entry_id`, `scope`, `kind`, `location`, `original_state`, `format`, `reg_value_type`) via `snapshot_hmac_sha256` signed with the guard signing key.
+5. **Isolated Testing Overrides:**
+   - `SYSDOC_DATA_DIR` redirects the guard state directory (`signing.key`, `config.json`, `manifests/`, `consumed/`, `backups/startup/`, `audit.jsonl`, `audit.lock`).
    - `SYSDOC_CUSTOM_CLEAN_ROOTS` **replaces** (never unions with) default OS allowlist roots, still enforcing `DenyZonePolicy` (rejecting filesystem roots, `$HOME` / `%USERPROFILE%`, `guard_data_dir`, and protected folders).
+   - `SYSDOC_CUSTOM_STARTUP_DIR` isolates startup discovery and user-scoped mutations to a `DenyZonePolicy`-validated sandbox directory (`<dir>/user/*.desktop` modifiable, `<dir>/system/*.desktop` read-only) so cross-OS CI tests never touch live host startup state.
    - `SYSDOC_LOCK_MODE` overrides `<guard_dir>/config.json` (`locked | standard | elevated_maintenance`) and fails closed on invalid values.

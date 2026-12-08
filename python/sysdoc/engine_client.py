@@ -1,15 +1,20 @@
-"""Subprocess client wrapping the headless `sysdoc-cli` Protocol v1 engine."""
+"""Subprocess clients wrapping the headless `sysdoc-cli` Protocol v1 engine (oneshot & `serve`)."""
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
+import queue
 import shutil
 import subprocess
+import threading
 import uuid
+from collections import deque
 from enum import IntEnum
 from pathlib import Path
+from types import TracebackType
 from typing import Any
 
 from sysdoc.protocol import (
@@ -19,6 +24,11 @@ from sysdoc.protocol import (
     CapabilitiesData,
     GuardStatusData,
     ResponseEnvelope,
+    SessionShutdownData,
+    StartupApplyData,
+    StartupBackupsData,
+    StartupListData,
+    StartupPreviewData,
     StorageAnalyzeData,
     StorageApplyData,
     StoragePreviewData,
@@ -42,6 +52,31 @@ class ExitCode(IntEnum):
     POLICY_DENIED = 8
     TOKEN_INVALID = 9
     AUDIT_ERROR = 10
+
+
+ERROR_CODE_TO_EXIT_CODE: dict[str, ExitCode] = {
+    "INVALID_CLI_ARGS": ExitCode.INVALID_CLI_USAGE,
+    "PAYLOAD_TOO_LARGE": ExitCode.PROTOCOL_PARSE_ERROR,
+    "MALFORMED_JSON": ExitCode.PROTOCOL_PARSE_ERROR,
+    "INVALID_REQUEST": ExitCode.PROTOCOL_PARSE_ERROR,
+    "UNSUPPORTED_PROTOCOL_VERSION": ExitCode.UNSUPPORTED_VERSION,
+    "UNKNOWN_COMMAND": ExitCode.UNKNOWN_COMMAND,
+    "INVALID_ARGUMENTS": ExitCode.INVALID_ARGUMENTS,
+    "PROVIDER_ERROR": ExitCode.EXECUTION_ERROR,
+    "INTERNAL_ERROR": ExitCode.EXECUTION_ERROR,
+    "LOCK_MODE_BLOCKED": ExitCode.POLICY_DENIED,
+    "POLICY_DENIED": ExitCode.POLICY_DENIED,
+    "DENY_ZONE_VIOLATION": ExitCode.POLICY_DENIED,
+    "UNSAFE_TARGET": ExitCode.POLICY_DENIED,
+    "CONFIRMATION_REQUIRED": ExitCode.POLICY_DENIED,
+    "TOKEN_MALFORMED": ExitCode.TOKEN_INVALID,
+    "TOKEN_SIGNATURE_INVALID": ExitCode.TOKEN_INVALID,
+    "TOKEN_EXPIRED": ExitCode.TOKEN_INVALID,
+    "TOKEN_REPLAYED": ExitCode.TOKEN_INVALID,
+    "MANIFEST_MISMATCH": ExitCode.TOKEN_INVALID,
+    "AUDIT_CHAIN_CORRUPTED": ExitCode.AUDIT_ERROR,
+    "AUDIT_WRITE_FAILED": ExitCode.AUDIT_ERROR,
+}
 
 
 class SysDocEngineError(Exception):
@@ -87,7 +122,7 @@ class EngineCommandError(SysDocEngineError):
 
 
 class EnginePolicyDeniedError(EngineCommandError):
-    """Raised when `sysdoc-guard` denies an operation due to lock mode or deny-zone rules."""
+    """Raised when `sysdoc-guard` denies an operation due to lock mode, scope, or deny-zones."""
 
 
 class EngineTokenInvalidError(EngineCommandError):
@@ -102,27 +137,33 @@ def _command_error_for_response(
     *,
     code: str,
     message: str,
-    exit_code: int,
+    exit_code: int | None,
     request_id: str | None,
     details: dict[str, Any] | None,
     stderr: str,
 ) -> EngineCommandError:
+    resolved_exit = (
+        exit_code
+        if exit_code is not None and exit_code != 0
+        else int(ERROR_CODE_TO_EXIT_CODE.get(code, ExitCode.EXECUTION_ERROR))
+    )
     kwargs: dict[str, Any] = {
         "code": code,
         "message": message,
-        "exit_code": exit_code,
+        "exit_code": resolved_exit,
         "request_id": request_id,
         "details": details,
         "stderr": stderr,
     }
-    if exit_code == ExitCode.POLICY_DENIED or code in {
+    if resolved_exit == ExitCode.POLICY_DENIED or code in {
         "LOCK_MODE_BLOCKED",
+        "POLICY_DENIED",
         "DENY_ZONE_VIOLATION",
         "UNSAFE_TARGET",
         "CONFIRMATION_REQUIRED",
     }:
         return EnginePolicyDeniedError(**kwargs)
-    if exit_code == ExitCode.TOKEN_INVALID or code in {
+    if resolved_exit == ExitCode.TOKEN_INVALID or code in {
         "TOKEN_MALFORMED",
         "TOKEN_SIGNATURE_INVALID",
         "TOKEN_EXPIRED",
@@ -130,7 +171,7 @@ def _command_error_for_response(
         "MANIFEST_MISMATCH",
     }:
         return EngineTokenInvalidError(**kwargs)
-    if exit_code == ExitCode.AUDIT_ERROR or code in {
+    if resolved_exit == ExitCode.AUDIT_ERROR or code in {
         "AUDIT_CHAIN_CORRUPTED",
         "AUDIT_WRITE_FAILED",
     }:
@@ -175,7 +216,232 @@ def resolve_engine_binary(explicit_path: Path | str | None = None) -> Path:
     )
 
 
-class EngineClient:
+def _parse_single_ndjson_line(line: str) -> ResponseEnvelope:
+    try:
+        raw_obj = json.loads(line)
+    except json.JSONDecodeError as exc:
+        raise EngineProtocolError(f"Engine stdout is not valid JSON: {exc}") from exc
+
+    if not isinstance(raw_obj, dict):
+        raise EngineProtocolError("Engine stdout JSON root must be an object")
+
+    try:
+        return ResponseEnvelope.from_dict(raw_obj)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise EngineProtocolError(
+            f"Engine response envelope failed schema validation: {exc}"
+        ) from exc
+
+
+class _TypedCommandsMixin:
+    """Typed Protocol v1 helper methods shared by `EngineClient` and `SessionEngineClient`."""
+
+    def call(
+        self,
+        command: str,
+        arguments: dict[str, Any] | None = None,
+        *,
+        request_id: str | None = None,
+    ) -> ResponseEnvelope:
+        raise NotImplementedError
+
+    # --- Phase 1 & 3A Commands ---
+
+    def get_capabilities(self) -> CapabilitiesData:
+        """Query engine capabilities."""
+        resp = self.call("capabilities", {})
+        assert resp.data is not None
+        return CapabilitiesData.from_dict(resp.data)
+
+    def get_system_info(self, *, sample_cpu_usage: bool = True) -> SystemInfoData:
+        """Query OS, CPU, memory, and disk summaries."""
+        resp = self.call("system.info", {"sample_cpu_usage": sample_cpu_usage})
+        assert resp.data is not None
+        return SystemInfoData.from_dict(resp.data)
+
+    def get_system_processes(
+        self,
+        *,
+        limit: int = 50,
+        sort_by: str = "memory_desc",
+        name_contains: str | None = None,
+        status: str | None = None,
+        min_cpu_percent: float | None = None,
+        min_memory_bytes: int | None = None,
+        sample_cpu_usage: bool = True,
+    ) -> SystemProcessesData:
+        """Query a bounded, filtered, sorted snapshot of running processes."""
+        args: dict[str, Any] = {
+            "limit": limit,
+            "sort_by": sort_by,
+            "sample_cpu_usage": sample_cpu_usage,
+        }
+        if name_contains is not None:
+            args["name_contains"] = name_contains
+        if status is not None:
+            args["status"] = status
+        if min_cpu_percent is not None:
+            args["min_cpu_percent"] = min_cpu_percent
+        if min_memory_bytes is not None:
+            args["min_memory_bytes"] = min_memory_bytes
+        resp = self.call("system.processes", args)
+        assert resp.data is not None
+        return SystemProcessesData.from_dict(resp.data)
+
+    # --- Phase 2 Guard, Audit & Storage Commands ---
+
+    def get_guard_status(self) -> GuardStatusData:
+        """Query active lock mode, keystore status, audit health, and clean roots."""
+        resp = self.call("guard.status", {})
+        assert resp.data is not None
+        return GuardStatusData.from_dict(resp.data)
+
+    def verify_audit(self) -> AuditVerifyData:
+        """Verify the hash-chained JSONL audit log."""
+        resp = self.call("audit.verify", {})
+        assert resp.data is not None
+        return AuditVerifyData.from_dict(resp.data)
+
+    def list_audit(self, *, limit: int = 50) -> AuditListData:
+        """List recent audit log entries."""
+        resp = self.call("audit.list", {"limit": limit})
+        assert resp.data is not None
+        return AuditListData.from_dict(resp.data)
+
+    def analyze_storage(
+        self,
+        *,
+        path: str | None = None,
+        max_depth: int = 4,
+        top_n: int = 20,
+        max_entries: int = 200_000,
+    ) -> StorageAnalyzeData:
+        """Run a read-only bounded storage usage analysis."""
+        args: dict[str, Any] = {
+            "max_depth": max_depth,
+            "top_n": top_n,
+            "max_entries": max_entries,
+        }
+        if path is not None:
+            args["path"] = path
+        resp = self.call("storage.analyze", args)
+        assert resp.data is not None
+        return StorageAnalyzeData.from_dict(resp.data)
+
+    def preview_storage_clean(
+        self,
+        *,
+        categories: list[str] | None = None,
+        min_age_seconds: int = 3600,
+        max_candidates: int = 5000,
+        ttl_seconds: int = 300,
+    ) -> StoragePreviewData:
+        """Discover eligible allowlisted temp/cache files and mint a signed approval token."""
+        args: dict[str, Any] = {
+            "min_age_seconds": min_age_seconds,
+            "max_candidates": max_candidates,
+            "ttl_seconds": ttl_seconds,
+        }
+        if categories:
+            args["categories"] = categories
+        resp = self.call("storage.preview", args)
+        assert resp.data is not None
+        return StoragePreviewData.from_dict(resp.data)
+
+    def apply_storage_clean(
+        self,
+        *,
+        approval_token: str,
+        manifest_sha256: str,
+        confirm: bool = True,
+    ) -> StorageApplyData:
+        """Execute token-gated safe storage cleanup."""
+        resp = self.call(
+            "storage.apply",
+            {
+                "approval_token": approval_token,
+                "manifest_sha256": manifest_sha256,
+                "confirm": confirm,
+            },
+        )
+        assert resp.data is not None
+        return StorageApplyData.from_dict(resp.data)
+
+    # --- Phase 3B/3C Startup Commands ---
+
+    def list_startup(
+        self,
+        *,
+        scope: str | None = None,
+        state: str | None = None,
+        modifiable_only: bool = False,
+    ) -> StartupListData:
+        """Discover user-scoped and system-scoped startup entries read-only."""
+        args: dict[str, Any] = {"modifiable_only": modifiable_only}
+        if scope is not None:
+            args["scope"] = scope
+        if state is not None:
+            args["state"] = state
+        resp = self.call("startup.list", args)
+        assert resp.data is not None
+        return StartupListData.from_dict(resp.data)
+
+    def preview_startup(
+        self,
+        *,
+        action: str,
+        entry_id: str | None = None,
+        backup_id: str | None = None,
+        ttl_seconds: int = 300,
+    ) -> StartupPreviewData:
+        """Preview a user-scoped startup disable, enable, or restore mutation and mint a token."""
+        args: dict[str, Any] = {
+            "action": action,
+            "ttl_seconds": ttl_seconds,
+        }
+        if entry_id is not None:
+            args["entry_id"] = entry_id
+        if backup_id is not None:
+            args["backup_id"] = backup_id
+        resp = self.call("startup.preview", args)
+        assert resp.data is not None
+        return StartupPreviewData.from_dict(resp.data)
+
+    def apply_startup(
+        self,
+        *,
+        approval_token: str,
+        manifest_sha256: str,
+        confirm: bool = True,
+    ) -> StartupApplyData:
+        """Apply a signed user-scoped startup mutation token (requires ElevatedMaintenance)."""
+        resp = self.call(
+            "startup.apply",
+            {
+                "approval_token": approval_token,
+                "manifest_sha256": manifest_sha256,
+                "confirm": confirm,
+            },
+        )
+        assert resp.data is not None
+        return StartupApplyData.from_dict(resp.data)
+
+    def list_startup_backups(
+        self,
+        *,
+        limit: int = 50,
+        entry_id: str | None = None,
+    ) -> StartupBackupsData:
+        """List startup backup snapshots with live HMAC + SHA-256 verification status."""
+        args: dict[str, Any] = {"limit": limit}
+        if entry_id is not None:
+            args["entry_id"] = entry_id
+        resp = self.call("startup.backups", args)
+        assert resp.data is not None
+        return StartupBackupsData.from_dict(resp.data)
+
+
+class EngineClient(_TypedCommandsMixin):
     """Safe one-shot NDJSON client for invoking `sysdoc-cli` without a shell."""
 
     def __init__(
@@ -277,131 +543,281 @@ class EngineClient:
             raise EngineProtocolError(
                 f"Engine stdout violated single-line NDJSON contract ({len(lines)} lines)"
             )
+        return _parse_single_ndjson_line(lines[0])
+
+
+class SessionEngineClient(_TypedCommandsMixin):
+    """Session-scoped NDJSON client wrapping `sysdoc-cli serve` with warm telemetry state."""
+
+    def __init__(
+        self,
+        *,
+        engine_bin: Path | str | None = None,
+        timeout_seconds: float = 15.0,
+    ) -> None:
+        if timeout_seconds <= 0:
+            raise ValueError("timeout_seconds must be greater than 0")
+        self._explicit_bin = engine_bin
+        self.timeout_seconds = timeout_seconds
+        self._proc: subprocess.Popen[str] | None = None
+        self._queue: queue.Queue[tuple[str, Any]] = queue.Queue()
+        self._stderr_tail: deque[str] = deque(maxlen=32)
+        self._closed = False
+        self._lock = threading.Lock()
+
+    def __enter__(self) -> SessionEngineClient:
+        self.start()
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self.close()
+
+    @property
+    def is_running(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None and not self._closed
+
+    def start(self) -> None:
+        """Spawn the `sysdoc-cli serve` worker if not already running."""
+        if self._closed:
+            raise EngineTransportError("SessionEngineClient has already been closed")
+        if self._proc is not None:
+            return
+
+        bin_path = resolve_engine_binary(self._explicit_bin)
+        try:
+            proc = subprocess.Popen(
+                [str(bin_path), "serve"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="strict",
+                bufsize=1,
+                shell=False,
+            )
+        except OSError as exc:
+            raise EngineTransportError(f"Failed to start serve worker '{bin_path}': {exc}") from exc
+
+        self._proc = proc
+        threading.Thread(
+            target=self._stdout_reader_loop,
+            args=(proc,),
+            name="sysdoc-serve-stdout",
+            daemon=True,
+        ).start()
+        threading.Thread(
+            target=self._stderr_drain_loop,
+            args=(proc,),
+            name="sysdoc-serve-stderr",
+            daemon=True,
+        ).start()
+
+    def _stdout_reader_loop(self, proc: subprocess.Popen[str]) -> None:
+        assert proc.stdout is not None
+        try:
+            while True:
+                line = proc.stdout.readline()
+                if line == "":
+                    self._queue.put(("eof", ""))
+                    break
+                self._queue.put(("line", line))
+        except BaseException as exc:  # noqa: BLE001
+            self._queue.put(("err", exc))
+
+    def _stderr_drain_loop(self, proc: subprocess.Popen[str]) -> None:
+        assert proc.stderr is not None
+        try:
+            for line in proc.stderr:
+                stripped = line.rstrip()
+                if stripped:
+                    self._stderr_tail.append(stripped)
+                    LOGGER.debug("sysdoc-cli serve stderr: %s", stripped)
+        except BaseException:  # noqa: BLE001
+            pass
+
+    def call(
+        self,
+        command: str,
+        arguments: dict[str, Any] | None = None,
+        *,
+        request_id: str | None = None,
+        timeout_seconds: float | None = None,
+    ) -> ResponseEnvelope:
+        """Send one NDJSON request over the warm `serve` pipe and validate its correlated reply."""
+        effective_timeout = self.timeout_seconds if timeout_seconds is None else timeout_seconds
+        if effective_timeout <= 0:
+            raise ValueError("timeout_seconds must be greater than 0")
+
+        with self._lock:
+            if self._closed:
+                raise EngineTransportError("SessionEngineClient is closed")
+            if self._proc is None:
+                self.start()
+            assert self._proc is not None
+            if self._proc.poll() is not None:
+                rc = self._proc.returncode
+                self.close(force=True)
+                raise EngineTransportError(
+                    f"sysdoc-cli serve worker exited unexpectedly (exit={rc})"
+                )
+
+            req_id = request_id or f"py-sess-{uuid.uuid4().hex[:12]}"
+            payload = {
+                "protocol_version": PROTOCOL_VERSION,
+                "request_id": req_id,
+                "command": command,
+                "arguments": {} if arguments is None else arguments,
+            }
+            wire_line = json.dumps(payload, separators=(",", ":"), ensure_ascii=False) + "\n"
+            return self._send_raw_line_locked(
+                wire_line,
+                expected_request_id=req_id,
+                command_label=command,
+                timeout_seconds=effective_timeout,
+            )
+
+    def _send_raw_line_locked(
+        self,
+        wire_line: str,
+        *,
+        expected_request_id: str | None,
+        command_label: str,
+        timeout_seconds: float,
+    ) -> ResponseEnvelope:
+        assert self._proc is not None and self._proc.stdin is not None
+        try:
+            self._proc.stdin.write(wire_line)
+            self._proc.stdin.flush()
+        except OSError as exc:
+            self.close(force=True)
+            raise EngineTransportError(f"Failed writing to sysdoc-cli serve stdin: {exc}") from exc
 
         try:
-            raw_obj = json.loads(lines[0])
-        except json.JSONDecodeError as exc:
-            raise EngineProtocolError(f"Engine stdout is not valid JSON: {exc}") from exc
-
-        if not isinstance(raw_obj, dict):
-            raise EngineProtocolError("Engine stdout JSON root must be an object")
-
-        try:
-            return ResponseEnvelope.from_dict(raw_obj)
-        except (KeyError, TypeError, ValueError) as exc:
-            raise EngineProtocolError(
-                f"Engine response envelope failed schema validation: {exc}"
+            kind, item = self._queue.get(timeout=timeout_seconds)
+        except queue.Empty as exc:
+            # Terminate immediately so a delayed reply cannot desynchronize future request_ids.
+            self.close(force=True)
+            raise EngineTimeoutError(
+                f"Serve session timed out after {timeout_seconds}s executing '{command_label}'"
             ) from exc
 
-    # --- Phase 1 Commands ---
+        stderr_text = "\n".join(self._stderr_tail)
+        if kind == "eof":
+            rc = self._proc.poll()
+            self.close(force=True)
+            raise EngineTransportError(
+                f"Serve worker closed stdout unexpectedly (exit={rc}, stderr={stderr_text!r})"
+            )
+        if kind == "err":
+            self.close(force=True)
+            raise EngineProtocolError(f"Failed decoding serve worker stdout: {item}") from item
 
-    def get_capabilities(self) -> CapabilitiesData:
-        """Query engine capabilities."""
-        resp = self.call("capabilities", {})
-        assert resp.data is not None
-        return CapabilitiesData.from_dict(resp.data)
+        raw_line = str(item).strip()
+        if not raw_line:
+            self.close(force=True)
+            raise EngineProtocolError("Serve worker emitted an empty stdout line")
 
-    def get_system_info(self, *, sample_cpu_usage: bool = True) -> SystemInfoData:
-        """Query OS, CPU, memory, and disk summaries."""
-        resp = self.call("system.info", {"sample_cpu_usage": sample_cpu_usage})
-        assert resp.data is not None
-        return SystemInfoData.from_dict(resp.data)
+        envelope = _parse_single_ndjson_line(raw_line)
+        if envelope.protocol_version != PROTOCOL_VERSION:
+            self.close(force=True)
+            raise EngineProtocolError(
+                f"Expected protocol_version {PROTOCOL_VERSION}, got {envelope.protocol_version}"
+            )
 
-    def get_system_processes(
-        self,
-        *,
-        limit: int = 50,
-        sort_by: str = "memory_desc",
-        name_contains: str | None = None,
-        sample_cpu_usage: bool = True,
-    ) -> SystemProcessesData:
-        """Query a bounded, sorted snapshot of running processes."""
-        args: dict[str, Any] = {
-            "limit": limit,
-            "sort_by": sort_by,
-            "sample_cpu_usage": sample_cpu_usage,
-        }
-        if name_contains is not None:
-            args["name_contains"] = name_contains
-        resp = self.call("system.processes", args)
-        assert resp.data is not None
-        return SystemProcessesData.from_dict(resp.data)
+        if envelope.status == "error":
+            err = envelope.error
+            if err is None:
+                self.close(force=True)
+                raise EngineProtocolError("Response had status='error' without an error payload")
+            raise _command_error_for_response(
+                code=err.code,
+                message=err.message,
+                exit_code=None,
+                request_id=envelope.request_id,
+                details=err.details,
+                stderr=stderr_text,
+            )
 
-    # --- Phase 2 Guard, Audit & Storage Commands ---
+        if expected_request_id is not None and envelope.request_id != expected_request_id:
+            self.close(force=True)
+            raise EngineProtocolError(
+                f"Request/response correlation mismatch in serve session: "
+                f"sent {expected_request_id!r}, got {envelope.request_id!r}"
+            )
 
-    def get_guard_status(self) -> GuardStatusData:
-        """Query active lock mode, keystore status, audit health, and clean roots."""
-        resp = self.call("guard.status", {})
-        assert resp.data is not None
-        return GuardStatusData.from_dict(resp.data)
+        if envelope.data is None:
+            self.close(force=True)
+            raise EngineProtocolError("Response had status='success' without a data object")
 
-    def verify_audit(self) -> AuditVerifyData:
-        """Verify the hash-chained JSONL audit log."""
-        resp = self.call("audit.verify", {})
-        assert resp.data is not None
-        return AuditVerifyData.from_dict(resp.data)
+        return envelope
 
-    def list_audit(self, *, limit: int = 50) -> AuditListData:
-        """List recent audit log entries."""
-        resp = self.call("audit.list", {"limit": limit})
-        assert resp.data is not None
-        return AuditListData.from_dict(resp.data)
-
-    def analyze_storage(
-        self,
-        *,
-        path: str | None = None,
-        max_depth: int = 4,
-        top_n: int = 20,
-        max_entries: int = 200_000,
-    ) -> StorageAnalyzeData:
-        """Run a read-only bounded storage usage analysis."""
-        args: dict[str, Any] = {
-            "max_depth": max_depth,
-            "top_n": top_n,
-            "max_entries": max_entries,
-        }
-        if path is not None:
-            args["path"] = path
-        resp = self.call("storage.analyze", args)
-        assert resp.data is not None
-        return StorageAnalyzeData.from_dict(resp.data)
-
-    def preview_storage_clean(
-        self,
-        *,
-        categories: list[str] | None = None,
-        min_age_seconds: int = 3600,
-        max_candidates: int = 5000,
-        ttl_seconds: int = 300,
-    ) -> StoragePreviewData:
-        """Discover eligible allowlisted temp/cache files and mint a signed approval token."""
-        args: dict[str, Any] = {
-            "min_age_seconds": min_age_seconds,
-            "max_candidates": max_candidates,
-            "ttl_seconds": ttl_seconds,
-        }
-        if categories:
-            args["categories"] = categories
-        resp = self.call("storage.preview", args)
-        assert resp.data is not None
-        return StoragePreviewData.from_dict(resp.data)
-
-    def apply_storage_clean(
-        self,
-        *,
-        approval_token: str,
-        manifest_sha256: str,
-        confirm: bool = True,
-    ) -> StorageApplyData:
-        """Execute token-gated safe storage cleanup."""
+    def shutdown(self) -> SessionShutdownData:
+        """Send an explicit `session.shutdown` request and close the worker cleanly."""
         resp = self.call(
-            "storage.apply",
-            {
-                "approval_token": approval_token,
-                "manifest_sha256": manifest_sha256,
-                "confirm": confirm,
-            },
+            "session.shutdown",
+            {},
+            timeout_seconds=min(2.0, self.timeout_seconds),
         )
         assert resp.data is not None
-        return StorageApplyData.from_dict(resp.data)
+        data = SessionShutdownData.from_dict(resp.data)
+        self.close(force=False)
+        return data
+
+    def close(self, *, force: bool = False) -> None:
+        """Gracefully shut down (or forcefully terminate) the `serve` worker process."""
+        if self._closed and self._proc is None:
+            return
+        self._closed = True
+        proc = self._proc
+        self._proc = None
+        if proc is None:
+            return
+
+        if not force and proc.poll() is None and proc.stdin is not None:
+            try:
+                shutdown_req = (
+                    json.dumps(
+                        {
+                            "protocol_version": PROTOCOL_VERSION,
+                            "request_id": f"py-shutdown-{uuid.uuid4().hex[:8]}",
+                            "command": "session.shutdown",
+                            "arguments": {},
+                        },
+                        separators=(",", ":"),
+                    )
+                    + "\n"
+                )
+                proc.stdin.write(shutdown_req)
+                proc.stdin.flush()
+                with contextlib.suppress(queue.Empty):
+                    self._queue.get(timeout=min(1.5, self.timeout_seconds))
+            except OSError:
+                pass
+
+        if proc.stdin is not None:
+            with contextlib.suppress(OSError):
+                proc.stdin.close()
+
+        if proc.poll() is None:
+            if not force:
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=2.0)
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=1.5)
+                except (OSError, subprocess.TimeoutExpired):
+                    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                        proc.kill()
+                        proc.wait(timeout=1.5)
+
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                with contextlib.suppress(OSError):
+                    stream.close()

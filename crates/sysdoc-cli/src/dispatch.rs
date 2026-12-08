@@ -1,19 +1,20 @@
-//! Stateless Protocol v1 request dispatcher (reusable by a future `serve` loop).
+//! Protocol v1 request dispatcher (shared across one-shot execution and `serve` mode).
 
 use std::time::Instant;
 
-use sysdoc_core::{CoreError, SkippedApplyItem, StorageApplyReport};
+use sysdoc_core::{CoreError, SkippedApplyItem, StartupApplyReport, StorageApplyReport};
 use sysdoc_guard::{
-    current_epoch_ms, resolve_active_clean_roots, AuditOutcomeStatus, GuardError, NewAuditRecord,
-    ENV_CUSTOM_CLEAN_ROOTS,
+    current_epoch_ms, resolve_active_clean_roots, resolve_custom_startup_dir, AuditOutcomeStatus,
+    GuardError, NewAuditRecord, ENV_CUSTOM_CLEAN_ROOTS,
 };
 use sysdoc_platform::{
-    build_guard_engine, default_keystore, run_storage_preview, storage_mutator, PlatformRuntime,
-    StoragePreviewError,
+    build_guard_engine, default_keystore, run_startup_apply_with_verified_token,
+    run_startup_backups, run_startup_list, run_startup_preview, run_storage_preview,
+    storage_mutator, PlatformRuntime, StartupOperationError, StoragePreviewError,
 };
 use sysdoc_protocol::{
-    parse_and_validate_bytes, ExitCode, ProtocolErrorCode, ResponseEnvelope, StorageApplyArgs,
-    ValidatedCommand, ValidatedRequest, PROTOCOL_VERSION,
+    parse_and_validate_bytes, ExitCode, ProtocolErrorCode, ResponseEnvelope, StartupApplyArgs,
+    StorageApplyArgs, ValidatedCommand, ValidatedRequest, ALL_SUPPORTED_COMMANDS, PROTOCOL_VERSION,
 };
 use tracing::{debug, warn};
 
@@ -22,6 +23,15 @@ pub fn handle_raw_bytes(
     runtime: &dyn PlatformRuntime,
     raw_bytes: &[u8],
 ) -> (ResponseEnvelope, ExitCode) {
+    let (resp, code, _shutdown) = handle_raw_bytes_with_session_control(runtime, raw_bytes);
+    (resp, code)
+}
+
+/// Executes a single raw JSON request payload and indicates whether `session.shutdown` was requested.
+pub fn handle_raw_bytes_with_session_control(
+    runtime: &dyn PlatformRuntime,
+    raw_bytes: &[u8],
+) -> (ResponseEnvelope, ExitCode, bool) {
     let started = Instant::now();
 
     let validated = match parse_and_validate_bytes(raw_bytes) {
@@ -38,11 +48,13 @@ pub fn handle_raw_bytes(
                 err.details,
                 false,
             );
-            return (resp, exit_code);
+            return (resp, exit_code, false);
         }
     };
 
-    handle_validated_request(runtime, validated, started)
+    let is_shutdown = matches!(validated.command, ValidatedCommand::SessionShutdown(_));
+    let (resp, code) = handle_validated_request(runtime, validated, started);
+    (resp, code, is_shutdown)
 }
 
 /// Executes a pre-validated Protocol v1 request against `runtime`.
@@ -63,21 +75,18 @@ pub fn handle_validated_request(
                     PROTOCOL_VERSION,
                 )
                 .map(|mut caps| {
-                    caps.supported_commands = vec![
-                        "capabilities".to_string(),
-                        "system.info".to_string(),
-                        "system.processes".to_string(),
-                        "guard.status".to_string(),
-                        "audit.verify".to_string(),
-                        "audit.list".to_string(),
-                        "storage.analyze".to_string(),
-                        "storage.preview".to_string(),
-                        "storage.apply".to_string(),
-                    ];
+                    caps.execution_modes = vec!["oneshot".to_string(), "serve".to_string()];
+                    caps.supported_commands = ALL_SUPPORTED_COMMANDS
+                        .iter()
+                        .map(|s| (*s).to_string())
+                        .collect();
+                    caps.feature_flags.serve_mode = true;
                     caps.feature_flags.guard_foundation = true;
                     caps.feature_flags.storage_analyze = true;
                     caps.feature_flags.storage_clean = true;
                     caps.feature_flags.audit_chain = true;
+                    caps.feature_flags.startup_inspection = true;
+                    caps.feature_flags.startup_management = true;
                     caps
                 })
                 .and_then(|data| serde_json::to_value(data).map_err(serialization_err));
@@ -94,6 +103,17 @@ pub fn handle_validated_request(
                 .system_processes(&query)
                 .and_then(|data| serde_json::to_value(data).map_err(serialization_err));
             wrap_core_result(request_id, started, result)
+        }
+        ValidatedCommand::SessionShutdown(_) => {
+            let duration_ms = started.elapsed().as_millis() as u64;
+            (
+                ResponseEnvelope::success(
+                    request_id,
+                    duration_ms,
+                    serde_json::json!({ "shutting_down": true }),
+                ),
+                ExitCode::Ok,
+            )
         }
         ValidatedCommand::StorageAnalyze(query) => {
             let result = runtime
@@ -122,6 +142,51 @@ pub fn handle_validated_request(
         }
         ValidatedCommand::StorageApply(args) => {
             handle_storage_apply(runtime, request_id, args, started)
+        }
+        ValidatedCommand::StartupList(query) => match run_startup_list(runtime, &query) {
+            Ok(report) => {
+                let result = serde_json::to_value(report).map_err(serialization_err);
+                wrap_core_result(request_id, started, result)
+            }
+            Err(StartupOperationError::Core(err)) => {
+                wrap_core_result(request_id, started, Err(err))
+            }
+            Err(StartupOperationError::Guard(err)) => wrap_guard_error(request_id, started, err),
+        },
+        ValidatedCommand::StartupPreview(query) => {
+            let keystore = default_keystore(runtime);
+            let engine = build_guard_engine(runtime, &keystore);
+            match run_startup_preview(runtime, &engine, &query) {
+                Ok(report) => {
+                    let result = serde_json::to_value(report).map_err(serialization_err);
+                    wrap_core_result(request_id, started, result)
+                }
+                Err(StartupOperationError::Core(err)) => {
+                    wrap_core_result(request_id, started, Err(err))
+                }
+                Err(StartupOperationError::Guard(err)) => {
+                    wrap_guard_error(request_id, started, err)
+                }
+            }
+        }
+        ValidatedCommand::StartupApply(args) => {
+            handle_startup_apply(runtime, request_id, args, started)
+        }
+        ValidatedCommand::StartupBackups(query) => {
+            let keystore = default_keystore(runtime);
+            let engine = build_guard_engine(runtime, &keystore);
+            match run_startup_backups(&engine, &query) {
+                Ok(report) => {
+                    let result = serde_json::to_value(report).map_err(serialization_err);
+                    wrap_core_result(request_id, started, result)
+                }
+                Err(StartupOperationError::Core(err)) => {
+                    wrap_core_result(request_id, started, Err(err))
+                }
+                Err(StartupOperationError::Guard(err)) => {
+                    wrap_guard_error(request_id, started, err)
+                }
+            }
         }
     }
 }
@@ -295,6 +360,8 @@ fn handle_storage_apply(
                 custom_clean_roots_active: custom_active,
                 token_id: Some(token_id),
                 manifest_sha256: Some(manifest_sha256),
+                target_id: None,
+                backup_id: None,
                 targets_attempted: 0,
                 targets_deleted: 0,
                 targets_skipped: 0,
@@ -325,6 +392,8 @@ fn handle_storage_apply(
         custom_clean_roots_active: custom_active,
         token_id: Some(token_id.clone()),
         manifest_sha256: Some(manifest_sha256.clone()),
+        target_id: None,
+        backup_id: None,
         targets_attempted: exec.targets_attempted,
         targets_deleted: exec.targets_deleted,
         targets_skipped: exec.targets_skipped,
@@ -354,6 +423,122 @@ fn handle_storage_apply(
                 reason: s.reason,
             })
             .collect(),
+        audit_sequence: audit_entry.sequence,
+        audit_entry_hash: audit_entry.entry_hash,
+    };
+
+    let result = serde_json::to_value(report).map_err(serialization_err);
+    wrap_core_result(request_id, started, result)
+}
+
+fn handle_startup_apply(
+    runtime: &dyn PlatformRuntime,
+    request_id: String,
+    args: StartupApplyArgs,
+    started: Instant,
+) -> (ResponseEnvelope, ExitCode) {
+    let keystore = default_keystore(runtime);
+    let engine = build_guard_engine(runtime, &keystore);
+    let policy = engine.deny_zone_policy();
+
+    let sandbox_active = match resolve_custom_startup_dir(runtime, &policy) {
+        Ok(opt) => opt.is_some(),
+        Err(guard_err) => return wrap_guard_error(request_id, started, guard_err),
+    };
+
+    let verified_token = match engine.verify_and_mint_startup_execution_token(
+        &args.approval_token,
+        &args.manifest_sha256,
+        args.confirm,
+        sandbox_active,
+    ) {
+        Ok(tok) => tok,
+        Err(guard_err) => {
+            let code = ProtocolErrorCode::from(&guard_err);
+            if !matches!(
+                code,
+                ProtocolErrorCode::AuditChainCorrupted | ProtocolErrorCode::AuditWriteFailed
+            ) {
+                engine.record_denied_attempt(
+                    &request_id,
+                    "startup.apply",
+                    None,
+                    Some(args.manifest_sha256),
+                );
+            }
+            return wrap_guard_error(request_id, started, guard_err);
+        }
+    };
+
+    let token_id = verified_token.token_id().to_string();
+    let manifest_sha256 = verified_token.manifest_sha256().to_string();
+    let lock_mode = verified_token.lock_mode();
+    let operation = verified_token.operation().to_string();
+    let (action, target_entry_id) = match verified_token.startup_manifest() {
+        Ok(m) => (m.action, m.entry_id.clone()),
+        Err(guard_err) => return wrap_guard_error(request_id, started, guard_err),
+    };
+
+    let (exec, resolved_sandbox_active) =
+        match run_startup_apply_with_verified_token(runtime, &engine, verified_token) {
+            Ok(pair) => pair,
+            Err(guard_err) => {
+                let _ = engine.audit().append_entry(NewAuditRecord {
+                    timestamp_epoch_ms: current_epoch_ms(),
+                    request_id: request_id.clone(),
+                    operation,
+                    lock_mode,
+                    custom_clean_roots_active: sandbox_active,
+                    token_id: Some(token_id),
+                    manifest_sha256: Some(manifest_sha256),
+                    target_id: Some(target_entry_id),
+                    backup_id: None,
+                    targets_attempted: 1,
+                    targets_deleted: 0,
+                    targets_skipped: 0,
+                    bytes_reclaimed: 0,
+                    status: AuditOutcomeStatus::Failed,
+                });
+                return wrap_guard_error(request_id, started, guard_err);
+            }
+        };
+
+    let audit_entry = match engine.audit().append_entry(NewAuditRecord {
+        timestamp_epoch_ms: current_epoch_ms(),
+        request_id: request_id.clone(),
+        operation,
+        lock_mode,
+        custom_clean_roots_active: resolved_sandbox_active,
+        token_id: Some(token_id.clone()),
+        manifest_sha256: Some(manifest_sha256.clone()),
+        target_id: Some(exec.entry_id.clone()),
+        backup_id: Some(exec.backup_id.clone()),
+        targets_attempted: 1,
+        targets_deleted: 1,
+        targets_skipped: 0,
+        bytes_reclaimed: 0,
+        status: AuditOutcomeStatus::Applied,
+    }) {
+        Ok(entry) => entry,
+        Err(audit_err) => return wrap_guard_error(request_id, started, audit_err),
+    };
+
+    let report = StartupApplyReport {
+        action,
+        lock_mode: lock_mode.as_str().to_string(),
+        sandbox_active: resolved_sandbox_active,
+        token_id,
+        manifest_sha256,
+        entry_id: exec.entry_id,
+        name: exec.name,
+        location: exec.location,
+        previous_state: exec.previous_state,
+        resulting_state: exec.resulting_state,
+        backup_id: exec.backup_id,
+        backup_path: exec.backup_path,
+        backup_verified: true,
+        post_check_verified: exec.post_check_verified,
+        status: "applied".to_string(),
         audit_sequence: audit_entry.sequence,
         audit_entry_hash: audit_entry.entry_hash,
     };
