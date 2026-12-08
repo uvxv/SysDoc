@@ -84,18 +84,25 @@ pub struct DenyZonePolicy {
 impl DenyZonePolicy {
     /// Builds a `DenyZonePolicy` from the active OS `PlatformGuardContext`.
     pub fn from_context(ctx: &dyn PlatformGuardContext) -> Self {
-        let guard_data_dir = strip_verbatim_prefix(&ctx.guard_data_dir());
-        let user_home_dir = ctx.user_home_dir().map(|p| strip_verbatim_prefix(&p));
-        let system_deny_roots = ctx
-            .os_system_deny_roots()
-            .into_iter()
-            .map(|p| strip_verbatim_prefix(&p))
-            .collect();
+        let case_insensitive = ctx.case_insensitive_paths();
+        let guard_data_dir = normalize_policy_path(&ctx.guard_data_dir());
+        let user_home_dir = ctx.user_home_dir().map(|p| normalize_policy_path(&p));
+
+        let mut system_deny_roots: Vec<PathBuf> = Vec::new();
+        for raw in ctx.os_system_deny_roots() {
+            let norm = normalize_policy_path(&raw);
+            if !system_deny_roots
+                .iter()
+                .any(|existing| paths_equal(existing, &norm, case_insensitive))
+            {
+                system_deny_roots.push(norm);
+            }
+        }
 
         let mut protected_user_paths = Vec::new();
         if let Some(home) = &user_home_dir {
             for sub in PROTECTED_USER_SUBDIRS {
-                protected_user_paths.push(home.join(sub));
+                push_normalized_pair(&mut protected_user_paths, &home.join(sub), case_insensitive);
             }
             for nested in [
                 &["Library", "Keychains"][..],
@@ -108,7 +115,7 @@ impl DenyZonePolicy {
                 for part in nested {
                     p.push(part);
                 }
-                protected_user_paths.push(p);
+                push_normalized_pair(&mut protected_user_paths, &p, case_insensitive);
             }
         }
 
@@ -117,7 +124,7 @@ impl DenyZonePolicy {
             user_home_dir,
             system_deny_roots,
             protected_user_paths,
-            case_insensitive: ctx.case_insensitive_paths(),
+            case_insensitive,
         }
     }
 
@@ -148,45 +155,38 @@ impl DenyZonePolicy {
     ) -> Result<PathBuf, GuardError> {
         self.check_basic_path_safety(raw_root)?;
 
-        if raw_root.exists() {
-            let is_link = ctx.is_symlink_or_reparse_point(raw_root).map_err(|err| {
-                GuardError::UnsafeTarget(format!(
-                    "failed to inspect allowlist root '{}': {err}",
-                    raw_root.display()
-                ))
-            })?;
-            if is_link {
-                return Err(GuardError::DenyZoneViolation(format!(
-                    "allowlist root '{}' must not be a symlink or reparse point",
-                    raw_root.display()
-                )));
+        let lexical_raw = lexical_normalize(raw_root);
+        let normalized = normalize_policy_path(&lexical_raw);
+
+        // Enforce deny-zones before metadata/canonicalize calls so protected roots
+        // always fail with DenyZoneViolation rather than an earlier I/O error.
+        self.check_not_root_or_home_or_deny(&normalized)?;
+        self.check_not_enclosing_guard_dir(&normalized)?;
+
+        match ctx.is_symlink_or_reparse_point(&lexical_raw) {
+            Ok(true) => Err(GuardError::DenyZoneViolation(format!(
+                "allowlist root '{}' must not be a symlink or reparse point",
+                raw_root.display()
+            ))),
+            Ok(false) => {
+                let canonical = std::fs::canonicalize(&lexical_raw)
+                    .map(|p| lexical_normalize(&p))
+                    .map_err(|err| {
+                        GuardError::UnsafeTarget(format!(
+                            "failed to canonicalize allowlist root '{}': {err}",
+                            raw_root.display()
+                        ))
+                    })?;
+                self.check_not_root_or_home_or_deny(&canonical)?;
+                self.check_not_enclosing_guard_dir(&canonical)?;
+                Ok(canonical)
             }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(normalized),
+            Err(err) => Err(GuardError::UnsafeTarget(format!(
+                "failed to inspect allowlist root '{}': {err}",
+                raw_root.display()
+            ))),
         }
-
-        let canonical = if raw_root.exists() {
-            std::fs::canonicalize(raw_root)
-                .map(|p| strip_verbatim_prefix(&p))
-                .map_err(|err| {
-                    GuardError::UnsafeTarget(format!(
-                        "failed to canonicalize allowlist root '{}': {err}",
-                        raw_root.display()
-                    ))
-                })?
-        } else {
-            strip_verbatim_prefix(raw_root)
-        };
-
-        self.check_not_root_or_home_or_deny(&canonical)?;
-
-        if path_has_component_prefix(&self.guard_data_dir, &canonical, self.case_insensitive) {
-            return Err(GuardError::DenyZoneViolation(format!(
-                "allowlist root '{}' cannot enclose guard data directory '{}'",
-                canonical.display(),
-                self.guard_data_dir.display()
-            )));
-        }
-
-        Ok(canonical)
     }
 
     /// Validates a candidate deletion target against deny-zones and strict containment inside `allowlist_root`.
@@ -196,8 +196,25 @@ impl DenyZonePolicy {
         canonical_root: &Path,
     ) -> Result<PathBuf, GuardError> {
         self.check_basic_path_safety(raw_target)?;
-        let target = strip_verbatim_prefix(raw_target);
-        let root = strip_verbatim_prefix(canonical_root);
+        let root = normalize_policy_path(canonical_root);
+        let lexical_target = lexical_normalize(raw_target);
+
+        let target = if path_has_component_prefix(&lexical_target, &root, self.case_insensitive) {
+            // Keep leaf components un-dereferenced so TOCTOU symlink swaps inside the
+            // allowlist root are caught and skipped by the mutator rather than followed.
+            lexical_target
+        } else {
+            if std::fs::symlink_metadata(&lexical_target)
+                .is_ok_and(|meta| meta.file_type().is_symlink())
+            {
+                return Err(GuardError::DenyZoneViolation(format!(
+                    "target '{}' is a symlink outside allowlist root '{}'",
+                    raw_target.display(),
+                    root.display()
+                )));
+            }
+            normalize_policy_path(&lexical_target)
+        };
 
         self.check_not_root_or_home_or_deny(&target)?;
 
@@ -222,9 +239,22 @@ impl DenyZonePolicy {
     /// Validates any path (e.g. from custom input) against deny-zones without requiring allowlist containment.
     pub fn validate_not_in_deny_zone(&self, raw_path: &Path) -> Result<PathBuf, GuardError> {
         self.check_basic_path_safety(raw_path)?;
-        let normalized = strip_verbatim_prefix(raw_path);
+        let lexical = lexical_normalize(raw_path);
+        self.check_not_root_or_home_or_deny(&lexical)?;
+        let normalized = normalize_policy_path(&lexical);
         self.check_not_root_or_home_or_deny(&normalized)?;
         Ok(normalized)
+    }
+
+    fn check_not_enclosing_guard_dir(&self, root: &Path) -> Result<(), GuardError> {
+        if path_has_component_prefix(&self.guard_data_dir, root, self.case_insensitive) {
+            return Err(GuardError::DenyZoneViolation(format!(
+                "allowlist root '{}' cannot enclose guard data directory '{}'",
+                root.display(),
+                self.guard_data_dir.display()
+            )));
+        }
+        Ok(())
     }
 
     fn check_basic_path_safety(&self, path: &Path) -> Result<(), GuardError> {
@@ -343,24 +373,17 @@ pub fn resolve_active_clean_roots(
 
     let mut validated = Vec::new();
     for root in ctx.default_clean_allowlist_roots() {
-        if root.path.exists() {
-            match policy.validate_allowlist_root(&root.path, ctx) {
-                Ok(canonical) => validated.push(AllowlistedRoot {
-                    category: root.category,
-                    path: canonical,
-                }),
-                Err(err) => {
-                    tracing::warn!(
-                        root = %root.path.display(),
-                        "skipping default clean root that failed policy validation: {err}"
-                    );
-                }
-            }
-        } else {
-            validated.push(AllowlistedRoot {
+        match policy.validate_allowlist_root(&root.path, ctx) {
+            Ok(canonical) => validated.push(AllowlistedRoot {
                 category: root.category,
-                path: strip_verbatim_prefix(&root.path),
-            });
+                path: canonical,
+            }),
+            Err(err) => {
+                tracing::warn!(
+                    root = %root.path.display(),
+                    "skipping default clean root that failed policy validation: {err}"
+                );
+            }
         }
     }
     Ok((validated, false))
@@ -369,13 +392,78 @@ pub fn resolve_active_clean_roots(
 /// Strips Windows `\\?\` / `\\?\UNC\` verbatim path prefixes for reliable component comparisons.
 pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     let raw = path.to_string_lossy();
-    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
-        return PathBuf::from(format!(r"\\{rest}"));
-    }
     if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        if rest
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"UNC\"))
+        {
+            return PathBuf::from(format!(r"\\{}", &rest[4..]));
+        }
         return PathBuf::from(rest);
     }
     path.to_path_buf()
+}
+
+/// Normalizes a policy path using deepest-existing-ancestor canonicalization with lexical fallback.
+///
+/// Strips `\\?\` / `\\?\UNC\` verbatim prefixes, normalizes separators and `.` / `..` components,
+/// and canonicalizes the deepest existing ancestor before re-appending non-existent tail segments.
+pub fn normalize_policy_path(path: &Path) -> PathBuf {
+    let lexical = lexical_normalize(path);
+    if lexical.as_os_str().is_empty() {
+        return lexical;
+    }
+
+    let mut cursor: &Path = &lexical;
+    let mut missing_tail: Vec<OsString> = Vec::new();
+
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(cursor) {
+            let mut resolved = lexical_normalize(&canon);
+            for seg in missing_tail.into_iter().rev() {
+                resolved.push(seg);
+            }
+            return resolved;
+        }
+        match (cursor.file_name(), cursor.parent()) {
+            (Some(name), Some(parent)) if !parent.as_os_str().is_empty() && parent != cursor => {
+                missing_tail.push(name.to_os_string());
+                cursor = parent;
+            }
+            _ => return lexical,
+        }
+    }
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let stripped = strip_verbatim_prefix(path);
+    let mut out = PathBuf::new();
+    for comp in stripped.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let can_pop = matches!(out.components().next_back(), Some(Component::Normal(_)));
+                if can_pop {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            Component::Normal(seg) => out.push(seg),
+        }
+    }
+    out
+}
+
+fn push_normalized_pair(target: &mut Vec<PathBuf>, raw: &Path, case_insensitive: bool) {
+    let norm = normalize_policy_path(raw);
+    target.push(norm.clone());
+    let lexical = lexical_normalize(raw);
+    if !paths_equal(&lexical, &norm, case_insensitive) {
+        target.push(lexical);
+    }
 }
 
 /// Returns true if `candidate` equals or is nested under `prefix` by full path components.
@@ -400,28 +488,27 @@ fn is_filesystem_root(path: &Path) -> bool {
 }
 
 fn normalized_components(path: &Path, case_insensitive: bool) -> Vec<OsString> {
-    let clean = strip_verbatim_prefix(path);
+    let clean = lexical_normalize(path);
     clean
         .components()
         .filter_map(|comp| match comp {
             Component::CurDir => None,
             Component::Prefix(p) => {
-                let s = p.as_os_str().to_string_lossy();
-                Some(OsString::from(if case_insensitive {
-                    s.to_ascii_lowercase()
+                let s = p.as_os_str();
+                if case_insensitive {
+                    Some(OsString::from(s.to_string_lossy().to_ascii_lowercase()))
                 } else {
-                    s.into_owned()
-                }))
+                    Some(s.to_os_string())
+                }
             }
             Component::RootDir => Some(OsString::from("/")),
             Component::ParentDir => Some(OsString::from("..")),
             Component::Normal(seg) => {
-                let s = seg.to_string_lossy();
-                Some(OsString::from(if case_insensitive {
-                    s.to_lowercase()
+                if case_insensitive {
+                    Some(OsString::from(seg.to_string_lossy().to_lowercase()))
                 } else {
-                    s.into_owned()
-                }))
+                    Some(seg.to_os_string())
+                }
             }
         })
         .collect()

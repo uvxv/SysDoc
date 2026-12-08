@@ -15,9 +15,9 @@ pub use audit::{
     NewAuditRecord, AUDIT_SCHEMA_VERSION, GENESIS_HASH,
 };
 pub use deny_zone::{
-    path_has_component_prefix, paths_equal, resolve_active_clean_roots, strip_verbatim_prefix,
-    AllowlistedRoot, DenyZonePolicy, DenyZoneSummary, PlatformGuardContext, ENV_CUSTOM_CLEAN_ROOTS,
-    PROTECTED_PATH_SEGMENTS, PROTECTED_USER_SUBDIRS,
+    normalize_policy_path, path_has_component_prefix, paths_equal, resolve_active_clean_roots,
+    strip_verbatim_prefix, AllowlistedRoot, DenyZonePolicy, DenyZoneSummary, PlatformGuardContext,
+    ENV_CUSTOM_CLEAN_ROOTS, PROTECTED_PATH_SEGMENTS, PROTECTED_USER_SUBDIRS,
 };
 pub use error::GuardError;
 pub use keystore::{KeyStoreStatus, SecretSigningKey, SigningKeyProvider, SIGNING_KEY_BYTES};
@@ -33,9 +33,11 @@ pub use traits::{SafeStorageMutator, SkippedMutationItem, StorageCleanupExecutio
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
     use std::fs;
     use std::path::{Path, PathBuf};
-    use std::sync::{Mutex, OnceLock};
+    use std::process::Command;
+    use std::sync::{Mutex, MutexGuard, OnceLock};
 
     use tempfile::TempDir;
 
@@ -44,6 +46,66 @@ mod tests {
     fn env_lock() -> &'static Mutex<()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
         LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    struct EnvTestGuard {
+        _lock: MutexGuard<'static, ()>,
+        saved_vars: Vec<(&'static str, Option<OsString>)>,
+    }
+
+    impl EnvTestGuard {
+        fn acquire() -> Self {
+            Self::acquire_for(&[ENV_LOCK_MODE, ENV_CUSTOM_CLEAN_ROOTS])
+        }
+
+        fn acquire_for(keys: &[&'static str]) -> Self {
+            let lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+            let mut saved_vars = Vec::with_capacity(keys.len());
+            for &key in keys {
+                saved_vars.push((key, std::env::var_os(key)));
+                std::env::remove_var(key);
+            }
+            Self {
+                _lock: lock,
+                saved_vars,
+            }
+        }
+    }
+
+    impl Drop for EnvTestGuard {
+        fn drop(&mut self) {
+            for (key, prev) in &self.saved_vars {
+                match prev {
+                    Some(val) => std::env::set_var(key, val),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    fn create_dir_alias(alias: &Path, target: &Path) {
+        let output = if cfg!(windows) {
+            Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(alias)
+                .arg(target)
+                .output()
+                .expect("run cmd mklink /J")
+        } else {
+            Command::new("ln")
+                .arg("-s")
+                .arg(target)
+                .arg(alias)
+                .output()
+                .expect("run ln -s")
+        };
+        assert!(
+            output.status.success(),
+            "failed to create directory alias '{}' -> '{}': {}",
+            alias.display(),
+            target.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     struct MockGuardContext {
@@ -161,9 +223,7 @@ mod tests {
 
     #[test]
     fn valid_preview_token_mints_sealed_token_once_then_rejects_replay() {
-        let _guard = env_lock().lock().unwrap();
-        std::env::remove_var(ENV_LOCK_MODE);
-        std::env::remove_var(ENV_CUSTOM_CLEAN_ROOTS);
+        let _guard = EnvTestGuard::acquire();
 
         let (_tmp, ctx, ks, sample_file) = setup_sandbox();
         let engine = GuardEngine::new(&ctx, &ks);
@@ -205,9 +265,7 @@ mod tests {
 
     #[test]
     fn forged_hmac_signature_is_rejected() {
-        let _guard = env_lock().lock().unwrap();
-        std::env::remove_var(ENV_LOCK_MODE);
-        std::env::remove_var(ENV_CUSTOM_CLEAN_ROOTS);
+        let _guard = EnvTestGuard::acquire();
 
         let (_tmp, ctx, ks, sample_file) = setup_sandbox();
         let engine = GuardEngine::new(&ctx, &ks);
@@ -241,9 +299,7 @@ mod tests {
 
     #[test]
     fn manifest_tampering_is_rejected() {
-        let _guard = env_lock().lock().unwrap();
-        std::env::remove_var(ENV_LOCK_MODE);
-        std::env::remove_var(ENV_CUSTOM_CLEAN_ROOTS);
+        let _guard = EnvTestGuard::acquire();
 
         let (_tmp, ctx, ks, sample_file) = setup_sandbox();
         let engine = GuardEngine::new(&ctx, &ks);
@@ -276,9 +332,7 @@ mod tests {
 
     #[test]
     fn expired_token_is_rejected() {
-        let _guard = env_lock().lock().unwrap();
-        std::env::remove_var(ENV_LOCK_MODE);
-        std::env::remove_var(ENV_CUSTOM_CLEAN_ROOTS);
+        let _guard = EnvTestGuard::acquire();
 
         let (_tmp, ctx, ks, sample_file) = setup_sandbox();
         let engine = GuardEngine::new(&ctx, &ks);
@@ -308,9 +362,7 @@ mod tests {
 
     #[test]
     fn lock_mode_locked_and_malformed_configs_fail_closed() {
-        let _guard = env_lock().lock().unwrap();
-        std::env::remove_var(ENV_LOCK_MODE);
-        std::env::remove_var(ENV_CUSTOM_CLEAN_ROOTS);
+        let _guard = EnvTestGuard::acquire();
 
         let (_tmp, ctx, ks, sample_file) = setup_sandbox();
         let engine = GuardEngine::new(&ctx, &ks);
@@ -358,8 +410,7 @@ mod tests {
 
     #[test]
     fn deny_zone_rejects_system_user_sensitive_traversal_and_root_itself() {
-        let _guard = env_lock().lock().unwrap();
-        std::env::remove_var(ENV_CUSTOM_CLEAN_ROOTS);
+        let _guard = EnvTestGuard::acquire();
 
         let (_tmp, ctx, _ks, _sample) = setup_sandbox();
         let policy = DenyZonePolicy::from_context(&ctx);
@@ -406,9 +457,7 @@ mod tests {
 
     #[test]
     fn audit_chain_detects_missing_empty_modified_deleted_and_reordered_entries() {
-        let _guard = env_lock().lock().unwrap();
-        std::env::remove_var(ENV_LOCK_MODE);
-        std::env::remove_var(ENV_CUSTOM_CLEAN_ROOTS);
+        let _guard = EnvTestGuard::acquire();
 
         let (_tmp, ctx, ks, sample_file) = setup_sandbox();
         let logger = AuditLogger::new(&ctx.guard_dir);
@@ -510,5 +559,173 @@ mod tests {
         let empty_report = logger.verify_chain().unwrap();
         assert!(!empty_report.valid);
         assert_eq!(empty_report.first_invalid_sequence, Some(0));
+    }
+
+    #[test]
+    fn deny_zone_normalizes_aliased_and_symlinked_roots_bidirectionally() {
+        let _guard = EnvTestGuard::acquire();
+
+        let tmp = TempDir::new().unwrap();
+        let real_base = tmp.path().join("real_base");
+        let alias_base = tmp.path().join("alias_base");
+
+        let real_home = real_base.join("home");
+        let real_guard = real_base.join("guard");
+        let real_sys = real_base.join("system_protected");
+        let real_clean = real_base.join("clean_temp");
+        fs::create_dir_all(&real_home).unwrap();
+        fs::create_dir_all(&real_guard).unwrap();
+        fs::create_dir_all(&real_sys).unwrap();
+        fs::create_dir_all(&real_clean).unwrap();
+        fs::write(real_clean.join("old.tmp"), b"hello").unwrap();
+
+        create_dir_alias(&alias_base, &real_base);
+
+        let canonical_base = normalize_policy_path(&real_base);
+        let canonical_home = normalize_policy_path(&real_home);
+        let canonical_guard = normalize_policy_path(&real_guard);
+        let canonical_sys = normalize_policy_path(&real_sys);
+        let canonical_clean = normalize_policy_path(&real_clean);
+
+        let aliased_home = alias_base.join("home");
+        let aliased_guard = alias_base.join("guard");
+        let aliased_sys = alias_base.join("system_protected");
+        let aliased_clean = alias_base.join("clean_temp");
+
+        assert_ne!(aliased_home, canonical_home);
+        assert_eq!(normalize_policy_path(&aliased_home), canonical_home);
+
+        // 1. Context configured with uncanonicalized / aliased roots (mirrors CI 8.3 or /var symlink)
+        let ctx_aliased = MockGuardContext {
+            guard_dir: aliased_guard.clone(),
+            home_dir: aliased_home.clone(),
+            system_deny: vec![aliased_sys.clone()],
+            clean_roots: vec![AllowlistedRoot {
+                category: "user_temp".to_string(),
+                path: canonical_clean.clone(),
+            }],
+        };
+        let policy_aliased = DenyZonePolicy::from_context(&ctx_aliased);
+
+        assert!(matches!(
+            policy_aliased.validate_allowlist_root(&aliased_home, &ctx_aliased),
+            Err(GuardError::DenyZoneViolation(_))
+        ));
+        assert!(matches!(
+            policy_aliased.validate_allowlist_root(&canonical_home, &ctx_aliased),
+            Err(GuardError::DenyZoneViolation(_))
+        ));
+        assert!(matches!(
+            policy_aliased
+                .validate_not_in_deny_zone(&aliased_home.join("Documents").join("tax.pdf")),
+            Err(GuardError::DenyZoneViolation(_))
+        ));
+        assert!(matches!(
+            policy_aliased
+                .validate_not_in_deny_zone(&canonical_home.join("Documents").join("tax.pdf")),
+            Err(GuardError::DenyZoneViolation(_))
+        ));
+        assert!(matches!(
+            policy_aliased.validate_not_in_deny_zone(&canonical_guard.join("audit.jsonl")),
+            Err(GuardError::DenyZoneViolation(_))
+        ));
+        assert!(matches!(
+            policy_aliased.validate_not_in_deny_zone(&canonical_sys.join("kernel.dll")),
+            Err(GuardError::DenyZoneViolation(_))
+        ));
+        assert!(matches!(
+            policy_aliased.validate_allowlist_root(&canonical_base, &ctx_aliased),
+            Err(GuardError::DenyZoneViolation(_))
+        ));
+
+        // 2. Context configured with canonical roots rejecting aliased candidates
+        let ctx_canonical = MockGuardContext {
+            guard_dir: canonical_guard.clone(),
+            home_dir: canonical_home.clone(),
+            system_deny: vec![canonical_sys.clone()],
+            clean_roots: vec![AllowlistedRoot {
+                category: "user_temp".to_string(),
+                path: canonical_clean.clone(),
+            }],
+        };
+        let policy_canonical = DenyZonePolicy::from_context(&ctx_canonical);
+
+        assert!(matches!(
+            policy_canonical.validate_allowlist_root(&aliased_home, &ctx_canonical),
+            Err(GuardError::DenyZoneViolation(_))
+        ));
+        assert!(matches!(
+            policy_canonical
+                .validate_not_in_deny_zone(&aliased_home.join("Documents").join("tax.pdf")),
+            Err(GuardError::DenyZoneViolation(_))
+        ));
+        assert!(matches!(
+            policy_canonical.validate_not_in_deny_zone(&aliased_guard.join("audit.jsonl")),
+            Err(GuardError::DenyZoneViolation(_))
+        ));
+        assert!(matches!(
+            policy_canonical.validate_not_in_deny_zone(&aliased_sys.join("kernel.dll")),
+            Err(GuardError::DenyZoneViolation(_))
+        ));
+        assert!(matches!(
+            policy_canonical.validate_allowlist_root(&alias_base, &ctx_canonical),
+            Err(GuardError::DenyZoneViolation(_))
+        ));
+
+        // Clean root via aliased ancestor resolves to canonical_clean and enforces root/target bounds
+        let resolved_clean = policy_canonical
+            .validate_allowlist_root(&aliased_clean, &ctx_canonical)
+            .expect("aliased ancestor clean dir should resolve to canonical_clean");
+        assert_eq!(resolved_clean, canonical_clean);
+        assert!(matches!(
+            policy_canonical.validate_target_within_root(&aliased_clean, &canonical_clean),
+            Err(GuardError::DenyZoneViolation(_))
+        ));
+        assert!(policy_canonical
+            .validate_target_within_root(&aliased_clean.join("old.tmp"), &canonical_clean)
+            .is_ok());
+
+        // Verbatim prefix stripping and lexical fallback on non-existent roots
+        if cfg!(windows) {
+            let verbatim_home = PathBuf::from(format!(r"\\?\{}", canonical_home.display()));
+            assert!(matches!(
+                policy_canonical.validate_allowlist_root(&verbatim_home, &ctx_canonical),
+                Err(GuardError::DenyZoneViolation(_))
+            ));
+        }
+        let missing_sub = aliased_home.join("nonexistent_parent").join("leaf");
+        assert_eq!(
+            normalize_policy_path(&missing_sub),
+            canonical_home.join("nonexistent_parent").join("leaf")
+        );
+    }
+
+    #[test]
+    fn env_test_guard_recovers_poisoned_lock_and_restores_env_vars_on_panic() {
+        const SENTINEL: &str = "SYSDOC_GUARD_TEST_POISON_SENTINEL";
+
+        {
+            let _outer = EnvTestGuard::acquire_for(&[]);
+            std::env::set_var(SENTINEL, "intact_value");
+        }
+
+        let handle = std::thread::spawn(move || {
+            let _inner =
+                EnvTestGuard::acquire_for(&[ENV_LOCK_MODE, ENV_CUSTOM_CLEAN_ROOTS, SENTINEL]);
+            std::env::set_var(ENV_LOCK_MODE, "poisoned_mode");
+            std::env::set_var(ENV_CUSTOM_CLEAN_ROOTS, "poisoned_root");
+            std::env::set_var(SENTINEL, "clobbered");
+            panic!("intentional test panic to poison env_lock");
+        });
+        assert!(handle.join().is_err());
+
+        // Acquiring after a thread panic must recover instead of cascading PoisonError,
+        // and Drop must have restored every tracked env var during unwinding.
+        let _recovered = EnvTestGuard::acquire();
+        assert!(env_lock().is_poisoned());
+        assert!(std::env::var_os(ENV_LOCK_MODE).is_none());
+        assert!(std::env::var_os(ENV_CUSTOM_CLEAN_ROOTS).is_none());
+        assert_eq!(std::env::var(SENTINEL).as_deref(), Ok("intact_value"));
+        std::env::remove_var(SENTINEL);
     }
 }
