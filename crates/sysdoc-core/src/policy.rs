@@ -1,7 +1,10 @@
 //! Platform-independent safety and query bounds policies.
 
 use crate::error::CoreError;
-use crate::models::{ProcessQuery, StorageAnalyzeQuery, StoragePreviewQuery};
+use crate::models::{
+    ProcessQuery, StartupAction, StartupBackupsQuery, StartupPreviewQuery, StorageAnalyzeQuery,
+    StoragePreviewQuery,
+};
 
 /// Default number of process records returned when `limit` is omitted.
 pub const DEFAULT_PROCESS_LIMIT: u32 = 50;
@@ -39,7 +42,34 @@ pub const DEFAULT_AUDIT_LIST_LIMIT: u32 = 50;
 pub const MIN_AUDIT_LIST_LIMIT: u32 = 1;
 pub const MAX_AUDIT_LIST_LIMIT: u32 = 200;
 
-/// Validates a `ProcessQuery` against Phase 1 safety and resource bounds.
+/// Canonical process status filter values accepted by `system.processes`.
+pub const ALLOWED_PROCESS_STATUS_FILTERS: &[&str] = &[
+    "running",
+    "run",
+    "sleeping",
+    "sleep",
+    "disk_sleep",
+    "idle",
+    "stopped",
+    "stop",
+    "suspended",
+    "zombie",
+    "dead",
+    "tracing",
+    "parked",
+    "lock_blocked",
+    "wakekill",
+    "waking",
+    "unknown",
+];
+
+/// Defaults and bounds for `startup.backups` and `startup.preview`.
+pub const DEFAULT_STARTUP_BACKUPS_LIMIT: u32 = 50;
+pub const MIN_STARTUP_BACKUPS_LIMIT: u32 = 1;
+pub const MAX_STARTUP_BACKUPS_LIMIT: u32 = 200;
+pub const MAX_STARTUP_ID_CHARS: usize = 128;
+
+/// Validates a `ProcessQuery` against Phase 1 + Phase 3A safety and resource bounds.
 pub fn validate_process_query(query: &ProcessQuery) -> Result<(), CoreError> {
     if query.limit < MIN_PROCESS_LIMIT || query.limit > MAX_PROCESS_LIMIT {
         return Err(CoreError::InvalidQuery(format!(
@@ -53,6 +83,24 @@ pub fn validate_process_query(query: &ProcessQuery) -> Result<(), CoreError> {
         if char_count > MAX_NAME_FILTER_CHARS {
             return Err(CoreError::InvalidQuery(format!(
                 "name_contains must be at most {MAX_NAME_FILTER_CHARS} characters, got {char_count}"
+            )));
+        }
+    }
+
+    if let Some(status) = &query.status {
+        let normalized = status.trim().to_ascii_lowercase();
+        if normalized.is_empty() || !ALLOWED_PROCESS_STATUS_FILTERS.contains(&normalized.as_str()) {
+            return Err(CoreError::InvalidQuery(format!(
+                "unsupported process status filter '{status}'; allowed: {}",
+                ALLOWED_PROCESS_STATUS_FILTERS.join(", ")
+            )));
+        }
+    }
+
+    if let Some(min_cpu) = query.min_cpu_percent {
+        if !min_cpu.is_finite() || !(0.0..=100.0).contains(&min_cpu) {
+            return Err(CoreError::InvalidQuery(format!(
+                "min_cpu_percent must be a finite number between 0.0 and 100.0, got {min_cpu}"
             )));
         }
     }
@@ -138,6 +186,73 @@ pub fn validate_audit_list_limit(limit: u32) -> Result<(), CoreError> {
     Ok(())
 }
 
+/// Validates arguments for `startup.preview`.
+pub fn validate_startup_preview_query(query: &StartupPreviewQuery) -> Result<(), CoreError> {
+    if !(1..=900).contains(&query.ttl_seconds) {
+        return Err(CoreError::InvalidQuery(format!(
+            "ttl_seconds must be between 1 and 900, got {}",
+            query.ttl_seconds
+        )));
+    }
+
+    match query.action {
+        StartupAction::Disable | StartupAction::Enable => {
+            if query.backup_id.is_some() {
+                return Err(CoreError::InvalidQuery(format!(
+                    "backup_id must not be set when action is '{}'",
+                    query.action.as_str()
+                )));
+            }
+            validate_required_identifier(query.entry_id.as_deref(), "entry_id")?;
+        }
+        StartupAction::Restore => {
+            if query.entry_id.is_some() {
+                return Err(CoreError::InvalidQuery(
+                    "entry_id must not be set when action is 'restore'".to_string(),
+                ));
+            }
+            validate_required_identifier(query.backup_id.as_deref(), "backup_id")?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Validates arguments for `startup.backups`.
+pub fn validate_startup_backups_query(query: &StartupBackupsQuery) -> Result<(), CoreError> {
+    if !(MIN_STARTUP_BACKUPS_LIMIT..=MAX_STARTUP_BACKUPS_LIMIT).contains(&query.limit) {
+        return Err(CoreError::InvalidQuery(format!(
+            "limit must be between {MIN_STARTUP_BACKUPS_LIMIT} and {MAX_STARTUP_BACKUPS_LIMIT}, got {}",
+            query.limit
+        )));
+    }
+    if let Some(entry_id) = &query.entry_id {
+        validate_required_identifier(Some(entry_id.as_str()), "entry_id")?;
+    }
+    Ok(())
+}
+
+fn validate_required_identifier(raw: Option<&str>, field_name: &str) -> Result<(), CoreError> {
+    let Some(val) = raw else {
+        return Err(CoreError::InvalidQuery(format!(
+            "{field_name} is required and must be a non-empty string"
+        )));
+    };
+    let trimmed = val.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(CoreError::InvalidQuery(format!(
+            "{field_name} must be a non-empty string without null bytes"
+        )));
+    }
+    let count = trimmed.chars().count();
+    if count > MAX_STARTUP_ID_CHARS {
+        return Err(CoreError::InvalidQuery(format!(
+            "{field_name} must be at most {MAX_STARTUP_ID_CHARS} characters, got {count}"
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -149,6 +264,9 @@ mod tests {
             limit: DEFAULT_PROCESS_LIMIT,
             sort_by: ProcessSortField::MemoryDesc,
             name_contains: Some("rust".to_string()),
+            status: Some("running".to_string()),
+            min_cpu_percent: Some(5.0),
+            min_memory_bytes: Some(1024),
             sample_cpu_usage: true,
         };
         assert!(validate_process_query(&query).is_ok());
@@ -160,8 +278,8 @@ mod tests {
             let query = ProcessQuery {
                 limit: bad_limit,
                 sort_by: ProcessSortField::MemoryDesc,
-                name_contains: None,
                 sample_cpu_usage: false,
+                ..ProcessQuery::default()
             };
             assert!(validate_process_query(&query).is_err());
         }
@@ -175,6 +293,7 @@ mod tests {
             sort_by: ProcessSortField::NameAsc,
             name_contains: Some(at_limit),
             sample_cpu_usage: false,
+            ..ProcessQuery::default()
         };
         assert!(validate_process_query(&ok_query).is_ok());
 
@@ -184,7 +303,25 @@ mod tests {
             sort_by: ProcessSortField::NameAsc,
             name_contains: Some(over_limit),
             sample_cpu_usage: false,
+            ..ProcessQuery::default()
         };
         assert!(validate_process_query(&err_query).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_process_status_and_cpu_bounds() {
+        let bad_status = ProcessQuery {
+            status: Some("bogus_state".to_string()),
+            ..ProcessQuery::default()
+        };
+        assert!(validate_process_query(&bad_status).is_err());
+
+        for bad_cpu in [-0.1_f32, 100.1_f32, f32::NAN, f32::INFINITY] {
+            let q = ProcessQuery {
+                min_cpu_percent: Some(bad_cpu),
+                ..ProcessQuery::default()
+            };
+            assert!(validate_process_query(&q).is_err());
+        }
     }
 }

@@ -55,8 +55,9 @@ pub enum ProtocolErrorCode {
     InvalidArguments,
     ProviderError,
     InternalError,
-    // Phase 2 Policy Denied (Exit 8)
+    // Phase 2 + Phase 3 Policy Denied (Exit 8)
     LockModeBlocked,
+    PolicyDenied,
     DenyZoneViolation,
     UnsafeTarget,
     ConfirmationRequired,
@@ -84,6 +85,7 @@ impl ProtocolErrorCode {
             Self::InvalidArguments => ExitCode::InvalidArguments,
             Self::ProviderError | Self::InternalError => ExitCode::ExecutionError,
             Self::LockModeBlocked
+            | Self::PolicyDenied
             | Self::DenyZoneViolation
             | Self::UnsafeTarget
             | Self::ConfirmationRequired => ExitCode::PolicyDenied,
@@ -101,6 +103,7 @@ impl From<&GuardError> for ProtocolErrorCode {
     fn from(err: &GuardError) -> Self {
         match err {
             GuardError::LockModeBlocked(_) => Self::LockModeBlocked,
+            GuardError::PolicyDenied(_) => Self::PolicyDenied,
             GuardError::DenyZoneViolation(_) => Self::DenyZoneViolation,
             GuardError::UnsafeTarget(_) => Self::UnsafeTarget,
             GuardError::ConfirmationRequired(_) => Self::ConfirmationRequired,

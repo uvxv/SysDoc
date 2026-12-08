@@ -33,6 +33,10 @@ pub struct FeatureFlags {
     pub storage_clean: bool,
     #[serde(default)]
     pub audit_chain: bool,
+    #[serde(default)]
+    pub startup_inspection: bool,
+    #[serde(default)]
+    pub startup_management: bool,
 }
 
 /// Response payload for the `capabilities` command.
@@ -152,11 +156,17 @@ pub enum ProcessSortField {
 }
 
 /// Query options for `system.processes`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProcessQuery {
     pub limit: u32,
     pub sort_by: ProcessSortField,
     pub name_contains: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub min_cpu_percent: Option<f32>,
+    #[serde(default)]
+    pub min_memory_bytes: Option<u64>,
     pub sample_cpu_usage: bool,
 }
 
@@ -166,6 +176,9 @@ impl Default for ProcessQuery {
             limit: DEFAULT_PROCESS_LIMIT,
             sort_by: ProcessSortField::MemoryDesc,
             name_contains: None,
+            status: None,
+            min_cpu_percent: None,
+            min_memory_bytes: None,
             sample_cpu_usage: true,
         }
     }
@@ -195,6 +208,7 @@ pub struct ProcessSummary {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProcessSnapshotReport {
     pub total_process_count: u32,
+    pub matched_process_count: u32,
     pub returned_process_count: u32,
     pub processes: Vec<ProcessSummary>,
     pub availability: Vec<AvailabilityNote>,
@@ -323,6 +337,224 @@ pub struct StorageApplyReport {
     pub audit_entry_hash: String,
 }
 
+/// Ownership and privilege scope of a discovered startup entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartupScope {
+    User,
+    System,
+}
+
+impl StartupScope {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::System => "system",
+        }
+    }
+}
+
+/// Effective enabled/disabled lifecycle state of a startup entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartupState {
+    Enabled,
+    Disabled,
+    Unknown,
+}
+
+impl StartupState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Enabled => "enabled",
+            Self::Disabled => "disabled",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// OS-specific or sandbox mechanism backing a startup entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartupKind {
+    WindowsRegistryRun,
+    WindowsRegistryRunOnce,
+    WindowsStartupFolder,
+    WindowsScheduledTask,
+    LinuxXdgAutostart,
+    LinuxSystemdUserUnit,
+    LinuxSystemdSystemUnit,
+    MacosLaunchAgent,
+    MacosLaunchDaemon,
+}
+
+impl StartupKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WindowsRegistryRun => "windows_registry_run",
+            Self::WindowsRegistryRunOnce => "windows_registry_run_once",
+            Self::WindowsStartupFolder => "windows_startup_folder",
+            Self::WindowsScheduledTask => "windows_scheduled_task",
+            Self::LinuxXdgAutostart => "linux_xdg_autostart",
+            Self::LinuxSystemdUserUnit => "linux_systemd_user_unit",
+            Self::LinuxSystemdSystemUnit => "linux_systemd_system_unit",
+            Self::MacosLaunchAgent => "macos_launch_agent",
+            Self::MacosLaunchDaemon => "macos_launch_daemon",
+        }
+    }
+}
+
+/// Supported user-scoped startup mutation actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartupAction {
+    Disable,
+    Enable,
+    Restore,
+}
+
+impl StartupAction {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Disable => "disable",
+            Self::Enable => "enable",
+            Self::Restore => "restore",
+        }
+    }
+
+    pub const fn operation_name(self) -> &'static str {
+        match self {
+            Self::Disable => "startup.disable",
+            Self::Enable => "startup.enable",
+            Self::Restore => "startup.restore",
+        }
+    }
+}
+
+/// Platform-independent representation of a discovered OS or sandbox startup entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartupEntry {
+    pub entry_id: String,
+    pub name: String,
+    pub scope: StartupScope,
+    pub kind: StartupKind,
+    pub state: StartupState,
+    pub command: Option<String>,
+    pub location: String,
+    pub modifiable: bool,
+    pub unmodifiable_reason: Option<String>,
+    pub source_description: String,
+    pub effect_summary: String,
+    pub content_sha256: String,
+}
+
+/// Filter options for `startup.list`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartupListQuery {
+    pub scope: Option<StartupScope>,
+    pub state: Option<StartupState>,
+    pub modifiable_only: bool,
+}
+
+/// Response payload for `startup.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartupListReport {
+    pub sandbox_active: bool,
+    pub total_count: u32,
+    pub returned_count: u32,
+    pub modifiable_count: u32,
+    pub entries: Vec<StartupEntry>,
+    pub availability_notes: Vec<AvailabilityNote>,
+}
+
+/// Query options for `startup.preview`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartupPreviewQuery {
+    pub action: StartupAction,
+    pub entry_id: Option<String>,
+    pub backup_id: Option<String>,
+    pub ttl_seconds: u64,
+}
+
+/// Response payload for `startup.preview`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartupPreviewReport {
+    pub action: StartupAction,
+    pub lock_mode: String,
+    pub lock_mode_allows_apply: bool,
+    pub sandbox_active: bool,
+    pub entry_id: String,
+    pub name: String,
+    pub scope: StartupScope,
+    pub kind: StartupKind,
+    pub location: String,
+    pub current_state: Option<StartupState>,
+    pub proposed_state: StartupState,
+    pub backup_id: Option<String>,
+    pub will_create_backup: bool,
+    pub diff_summary: String,
+    pub approval_token: String,
+    pub token_id: String,
+    pub manifest_sha256: String,
+    pub issued_at_epoch_ms: u64,
+    pub expires_at_epoch_ms: u64,
+}
+
+/// Response payload for `startup.apply`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartupApplyReport {
+    pub action: StartupAction,
+    pub lock_mode: String,
+    pub sandbox_active: bool,
+    pub token_id: String,
+    pub manifest_sha256: String,
+    pub entry_id: String,
+    pub name: String,
+    pub location: String,
+    pub previous_state: Option<StartupState>,
+    pub resulting_state: StartupState,
+    pub backup_id: String,
+    pub backup_path: String,
+    pub backup_verified: bool,
+    pub post_check_verified: bool,
+    pub status: String,
+    pub audit_sequence: u64,
+    pub audit_entry_hash: String,
+}
+
+/// Query options for `startup.backups`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartupBackupsQuery {
+    pub limit: u32,
+    pub entry_id: Option<String>,
+}
+
+/// Single verified or flagged backup entry returned by `startup.backups`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartupBackupItem {
+    pub backup_id: String,
+    pub created_epoch_ms: u64,
+    pub entry_id: String,
+    pub name: String,
+    pub scope: StartupScope,
+    pub kind: StartupKind,
+    pub location: String,
+    pub original_state: StartupState,
+    pub payload_sha256: String,
+    pub snapshot_hmac_sha256: String,
+    pub checksum_valid: bool,
+    pub corrupt_reason: Option<String>,
+}
+
+/// Response payload for `startup.backups`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartupBackupsReport {
+    pub backups_dir: String,
+    pub total_backups: u32,
+    pub returned_backups: u32,
+    pub backups: Vec<StartupBackupItem>,
+}
+
 /// Computes a percentage rounded to two decimal places when `total > 0`.
 pub fn compute_usage_percent(used: u64, total: u64) -> Option<f32> {
     if total == 0 {
@@ -333,11 +565,11 @@ pub fn compute_usage_percent(used: u64, total: u64) -> Option<f32> {
     Some(rounded.clamp(0.0, 100.0) as f32)
 }
 
-/// Filters, sorts, and limits process snapshots deterministically.
-pub fn filter_and_sort_processes(
+/// Filters, sorts, and limits process snapshots deterministically, returning `(returned, matched_count)`.
+pub fn filter_sort_and_count_processes(
     mut processes: Vec<ProcessSummary>,
     query: &ProcessQuery,
-) -> Vec<ProcessSummary> {
+) -> (Vec<ProcessSummary>, u32) {
     if let Some(needle) = query
         .name_contains
         .as_deref()
@@ -348,9 +580,51 @@ pub fn filter_and_sort_processes(
         processes.retain(|proc_item| proc_item.name.to_lowercase().contains(&needle_lower));
     }
 
+    if let Some(status_filter) = query
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let normalized_filter = status_filter.to_ascii_lowercase();
+        processes.retain(|proc_item| process_status_matches(&proc_item.status, &normalized_filter));
+    }
+
+    if let Some(min_cpu) = query.min_cpu_percent {
+        processes.retain(|proc_item| {
+            proc_item
+                .cpu_usage_percent
+                .is_some_and(|cpu| cpu >= min_cpu)
+        });
+    }
+
+    if let Some(min_mem) = query.min_memory_bytes {
+        processes.retain(|proc_item| proc_item.memory_rss_bytes >= min_mem);
+    }
+
+    let matched_count = processes.len() as u32;
     processes.sort_by(|a, b| compare_processes(a, b, query.sort_by));
     processes.truncate(query.limit as usize);
-    processes
+    (processes, matched_count)
+}
+
+/// Filters, sorts, and limits process snapshots deterministically.
+pub fn filter_and_sort_processes(
+    processes: Vec<ProcessSummary>,
+    query: &ProcessQuery,
+) -> Vec<ProcessSummary> {
+    filter_sort_and_count_processes(processes, query).0
+}
+
+/// Matches a normalized `ProcessSummary::status` against a lowercase filter token or alias.
+pub fn process_status_matches(actual_status: &str, normalized_filter: &str) -> bool {
+    let actual = actual_status.trim().to_ascii_lowercase();
+    match normalized_filter {
+        "running" | "run" => actual == "run" || actual == "running",
+        "sleeping" | "sleep" => actual == "sleep" || actual == "disk_sleep" || actual == "sleeping",
+        "stopped" | "stop" => actual == "stop" || actual == "suspended" || actual == "stopped",
+        other => actual == other,
+    }
 }
 
 fn compare_processes(
@@ -420,6 +694,7 @@ mod tests {
             sort_by: ProcessSortField::PidAsc,
             name_contains: Some("café".to_string()),
             sample_cpu_usage: true,
+            ..ProcessQuery::default()
         };
         let matched_latin = filter_and_sort_processes(items.clone(), &query_latin);
         assert_eq!(matched_latin.len(), 1);
@@ -430,10 +705,34 @@ mod tests {
             sort_by: ProcessSortField::PidAsc,
             name_contains: Some("日本語".to_string()),
             sample_cpu_usage: true,
+            ..ProcessQuery::default()
         };
         let matched_cjk = filter_and_sort_processes(items, &query_cjk);
         assert_eq!(matched_cjk.len(), 1);
         assert_eq!(matched_cjk[0].pid, 30);
+    }
+
+    #[test]
+    fn filters_processes_by_status_cpu_memory_and_reports_matched_count() {
+        let mut idle_proc = sample_proc(11, "idle-worker", 50, Some(0.2));
+        idle_proc.status = "sleep".to_string();
+        let busy_a = sample_proc(22, "busy-a", 500, Some(12.5));
+        let busy_b = sample_proc(33, "busy-b", 900, Some(45.0));
+
+        let query = ProcessQuery {
+            limit: 1,
+            sort_by: ProcessSortField::CpuDesc,
+            status: Some("running".to_string()),
+            min_cpu_percent: Some(10.0),
+            min_memory_bytes: Some(400),
+            sample_cpu_usage: true,
+            ..ProcessQuery::default()
+        };
+        let (returned, matched_count) =
+            filter_sort_and_count_processes(vec![idle_proc, busy_a, busy_b], &query);
+        assert_eq!(matched_count, 2);
+        assert_eq!(returned.len(), 1);
+        assert_eq!(returned[0].pid, 33);
     }
 
     #[test]

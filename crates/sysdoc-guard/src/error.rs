@@ -9,6 +9,9 @@ pub enum GuardError {
     #[error("operation blocked by lock mode: {0}")]
     LockModeBlocked(String),
 
+    #[error("security policy denied operation: {0}")]
+    PolicyDenied(String),
+
     #[error("deny-zone policy violation: {0}")]
     DenyZoneViolation(String),
 

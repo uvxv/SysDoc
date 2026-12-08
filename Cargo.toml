@@ -34,6 +34,8 @@ subtle = "2.6.1"
 zeroize = { version = "1.9.2", default-features = false, features = ["std"] }
 getrandom = "0.4.3"
 walkdir = "3.0.0"
+plist = { version = "1.10.5", default-features = false }
+winreg = "0.56.0"
 
 sysdoc-core = { path = "crates/sysdoc-core" }
 sysdoc-guard = { path = "crates/sysdoc-guard" }

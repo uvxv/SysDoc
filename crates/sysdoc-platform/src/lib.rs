@@ -4,6 +4,8 @@
 
 mod common;
 mod keystore_fs;
+mod startup_common;
+mod startup_sandbox;
 mod storage_analyze;
 mod storage_clean;
 
@@ -17,12 +19,25 @@ mod macos;
 mod windows;
 
 use sysdoc_core::{
-    CoreError, StorageAnalysisProvider, StorageAnalyzeQuery, StorageAnalyzeReport,
-    StoragePreviewQuery, StoragePreviewReport, SystemInspectionProvider,
+    validate_startup_backups_query, validate_startup_preview_query, CoreError, StartupAction,
+    StartupBackupsQuery, StartupBackupsReport, StartupInspectionProvider, StartupKind,
+    StartupListQuery, StartupListReport, StartupPreviewQuery, StartupPreviewReport,
+    StorageAnalysisProvider, StorageAnalyzeQuery, StorageAnalyzeReport, StoragePreviewQuery,
+    StoragePreviewReport, SystemInspectionProvider,
 };
-use sysdoc_guard::{GuardEngine, PlatformGuardContext, SafeStorageMutator, SigningKeyProvider};
+use sysdoc_guard::{
+    resolve_custom_startup_dir, BackupReceipt, DenyZonePolicy, GuardEngine, GuardError,
+    PlatformGuardContext, SafeStartupMutator, SafeStorageMutator, SigningKeyProvider,
+    StartupMutationExecution, StartupMutationManifest, VerifiedExecutionToken,
+};
 
 pub use keystore_fs::{FsSigningKeyStore, PlatformFsOps};
+pub use startup_common::{
+    compute_file_content_sha256, compute_registry_content_sha256, compute_startup_entry_id,
+    parse_launchd_plist_bytes, parse_systemd_service_bytes, parse_xdg_desktop_bytes,
+    set_launchd_plist_disabled, set_xdg_desktop_disabled, ParsedDesktopEntry, ParsedLaunchdPlist,
+    ParsedSystemdUnit, StartupOperationError,
+};
 pub use storage_analyze::analyze_storage_with_ops;
 pub use storage_clean::{preview_storage_cleanup, PlatformStorageCleaner, StoragePreviewError};
 
@@ -35,14 +50,44 @@ pub use macos::MacosPlatformProvider;
 #[cfg(target_os = "windows")]
 pub use windows::WindowsPlatformProvider;
 
-/// Composite OS runtime bundle exposing Phase 1 inspection + Phase 2 guard/storage providers.
+/// OS-specific startup discovery and reversible user-scoped mutation operations.
+pub trait PlatformStartupOps: PlatformFsOps {
+    /// Discovers host OS startup entries when `SYSDOC_CUSTOM_STARTUP_DIR` is not active.
+    fn discover_host_startup_entries(
+        &self,
+        query: &StartupListQuery,
+    ) -> Result<StartupListReport, CoreError>;
+
+    /// Validates that a backup `kind` + `location` resolves inside a safe user-scoped startup boundary.
+    fn validate_host_restore_target(
+        &self,
+        policy: &DenyZonePolicy,
+        kind: StartupKind,
+        location: &str,
+    ) -> Result<(), GuardError>;
+
+    /// Verifies live TOCTOU `content_sha256` and writes/verifies a pre-mutation `BackupReceipt`.
+    fn prepare_host_toggle_backup(
+        &self,
+        engine: &GuardEngine<'_>,
+        token: &VerifiedExecutionToken,
+    ) -> Result<BackupReceipt, GuardError>;
+
+    /// Returns the OS-specific `SafeStartupMutator`.
+    fn host_startup_mutator(&self) -> Box<dyn SafeStartupMutator + '_>;
+}
+
+/// Composite OS runtime bundle exposing Phase 1–3 inspection, guard, storage, and startup providers.
 pub trait PlatformRuntime:
-    SystemInspectionProvider + StorageAnalysisProvider + PlatformFsOps
+    SystemInspectionProvider + StorageAnalysisProvider + StartupInspectionProvider + PlatformStartupOps
 {
 }
 
 impl<T> PlatformRuntime for T where
-    T: SystemInspectionProvider + StorageAnalysisProvider + PlatformFsOps
+    T: SystemInspectionProvider
+        + StorageAnalysisProvider
+        + StartupInspectionProvider
+        + PlatformStartupOps
 {
 }
 
@@ -76,24 +121,63 @@ impl StorageAnalysisProvider for MacosPlatformProvider {
     }
 }
 
+#[cfg(target_os = "windows")]
+impl StartupInspectionProvider for WindowsPlatformProvider {
+    fn list_startup_entries(
+        &self,
+        query: &StartupListQuery,
+    ) -> Result<StartupListReport, CoreError> {
+        run_startup_list(self, query).map_err(|err| match err {
+            StartupOperationError::Core(c) => c,
+            StartupOperationError::Guard(g) => CoreError::from(g),
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl StartupInspectionProvider for LinuxPlatformProvider {
+    fn list_startup_entries(
+        &self,
+        query: &StartupListQuery,
+    ) -> Result<StartupListReport, CoreError> {
+        run_startup_list(self, query).map_err(|err| match err {
+            StartupOperationError::Core(c) => c,
+            StartupOperationError::Guard(g) => CoreError::from(g),
+        })
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl StartupInspectionProvider for MacosPlatformProvider {
+    fn list_startup_entries(
+        &self,
+        query: &StartupListQuery,
+    ) -> Result<StartupListReport, CoreError> {
+        run_startup_list(self, query).map_err(|err| match err {
+            StartupOperationError::Core(c) => c,
+            StartupOperationError::Guard(g) => CoreError::from(g),
+        })
+    }
+}
+
 /// Returns the default unprivileged `SystemInspectionProvider` for the current host OS.
 pub fn default_provider() -> Box<dyn SystemInspectionProvider> {
     default_runtime()
 }
 
-/// Returns the composite Phase 1 + Phase 2 runtime for the current host OS.
+/// Returns the composite Phase 1–3 runtime for the current host OS.
 pub fn default_runtime() -> Box<dyn PlatformRuntime> {
     #[cfg(target_os = "windows")]
     {
-        Box::new(WindowsPlatformProvider)
+        Box::new(WindowsPlatformProvider::default())
     }
     #[cfg(target_os = "linux")]
     {
-        Box::new(LinuxPlatformProvider)
+        Box::new(LinuxPlatformProvider::default())
     }
     #[cfg(target_os = "macos")]
     {
-        Box::new(MacosPlatformProvider)
+        Box::new(MacosPlatformProvider::default())
     }
     #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     {
@@ -128,6 +212,283 @@ pub fn storage_mutator(runtime: &dyn PlatformFsOps) -> Box<dyn SafeStorageMutato
     Box::new(PlatformStorageCleaner::new(runtime))
 }
 
+/// Executes `startup.list`, enforcing `DenyZonePolicy` when `SYSDOC_CUSTOM_STARTUP_DIR` is set.
+pub fn run_startup_list(
+    runtime: &dyn PlatformStartupOps,
+    query: &StartupListQuery,
+) -> Result<StartupListReport, StartupOperationError> {
+    let policy = DenyZonePolicy::from_context(runtime);
+    if let Some(sandbox_root) = resolve_custom_startup_dir(runtime, &policy)? {
+        return Ok(startup_sandbox::list_sandbox_startup_entries(
+            runtime,
+            &sandbox_root,
+            query,
+        ));
+    }
+    Ok(runtime.discover_host_startup_entries(query)?)
+}
+
+/// Executes `startup.preview`, validating user-scope modifiability or backup HMAC/SHA-256 + boundary safety
+/// before minting a signed `sd2.` approval token.
+pub fn run_startup_preview(
+    runtime: &dyn PlatformStartupOps,
+    engine: &GuardEngine<'_>,
+    query: &StartupPreviewQuery,
+) -> Result<StartupPreviewReport, StartupOperationError> {
+    validate_startup_preview_query(query)?;
+
+    let policy = engine.deny_zone_policy();
+    let sandbox_opt = resolve_custom_startup_dir(runtime, &policy)?;
+    let sandbox_active = sandbox_opt.is_some();
+
+    match query.action {
+        StartupAction::Disable | StartupAction::Enable => {
+            let wanted_id = query.entry_id.as_deref().map(str::trim).unwrap_or_default();
+            let list_report = match &sandbox_opt {
+                Some(root) => startup_sandbox::list_sandbox_startup_entries(
+                    runtime,
+                    root,
+                    &StartupListQuery::default(),
+                ),
+                None => runtime.discover_host_startup_entries(&StartupListQuery::default())?,
+            };
+
+            let entry = list_report
+                .entries
+                .into_iter()
+                .find(|e| e.entry_id == wanted_id)
+                .ok_or_else(|| {
+                    CoreError::InvalidQuery(format!("unknown startup entry_id '{wanted_id}'"))
+                })?;
+
+            let manifest = StartupMutationManifest::build_toggle(
+                query.action,
+                entry.entry_id.clone(),
+                entry.name.clone(),
+                entry.scope,
+                entry.modifiable,
+                entry.unmodifiable_reason.as_deref(),
+                entry.kind,
+                entry.location.clone(),
+                entry.state,
+                entry.content_sha256.clone(),
+            )?;
+
+            // Re-validate target path against DenyZonePolicy and user startup directory boundary.
+            if let Some(sandbox_root) = &sandbox_opt {
+                startup_sandbox::validate_sandbox_restore_location(
+                    runtime,
+                    &policy,
+                    sandbox_root,
+                    &manifest.location,
+                )?;
+            } else {
+                runtime.validate_host_restore_target(&policy, manifest.kind, &manifest.location)?;
+            }
+
+            let proposed_state = manifest.target_post_state;
+            let diff_summary = format!(
+                "Will {} user startup entry '{}' ({}) from '{}' to '{}' after creating a verified backup snapshot.",
+                query.action.as_str(),
+                entry.name,
+                entry.location,
+                entry.state.as_str(),
+                proposed_state.as_str()
+            );
+
+            let minted =
+                engine.mint_startup_preview_token(manifest, query.ttl_seconds, sandbox_active)?;
+            Ok(StartupPreviewReport {
+                action: query.action,
+                lock_mode: minted.lock_mode.as_str().to_string(),
+                lock_mode_allows_apply: minted.lock_mode.allows_startup_apply(),
+                sandbox_active,
+                entry_id: entry.entry_id,
+                name: entry.name,
+                scope: entry.scope,
+                kind: entry.kind,
+                location: entry.location,
+                current_state: Some(entry.state),
+                proposed_state,
+                backup_id: None,
+                will_create_backup: true,
+                diff_summary,
+                approval_token: minted.approval_token,
+                token_id: minted.token_id,
+                manifest_sha256: minted.manifest_sha256,
+                issued_at_epoch_ms: minted.issued_at_epoch_ms,
+                expires_at_epoch_ms: minted.expires_at_epoch_ms,
+            })
+        }
+        StartupAction::Restore => {
+            let backup_id = query
+                .backup_id
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or_default();
+            let verified = engine.backup_manager().load_and_verify_backup(backup_id)?;
+            let snap = verified.snapshot();
+
+            if let Some(sandbox_root) = &sandbox_opt {
+                startup_sandbox::validate_sandbox_restore_location(
+                    runtime,
+                    &policy,
+                    sandbox_root,
+                    &snap.location,
+                )?;
+            } else {
+                runtime.validate_host_restore_target(&policy, snap.kind, &snap.location)?;
+            }
+
+            let current_state = match &sandbox_opt {
+                Some(root) => startup_sandbox::list_sandbox_startup_entries(
+                    runtime,
+                    root,
+                    &StartupListQuery::default(),
+                )
+                .entries
+                .into_iter()
+                .find(|e| e.entry_id == snap.entry_id)
+                .map(|e| e.state),
+                None => runtime
+                    .discover_host_startup_entries(&StartupListQuery::default())
+                    .ok()
+                    .and_then(|rep| {
+                        rep.entries
+                            .into_iter()
+                            .find(|e| e.entry_id == snap.entry_id)
+                            .map(|e| e.state)
+                    }),
+            };
+
+            let manifest = StartupMutationManifest::build_restore(&verified)?;
+            let diff_summary = format!(
+                "Will restore user startup entry '{}' ({}) from verified backup '{}' to original state '{}'.",
+                snap.name,
+                snap.location,
+                snap.backup_id,
+                snap.original_state.as_str()
+            );
+
+            let entry_id = snap.entry_id.clone();
+            let name = snap.name.clone();
+            let scope = snap.scope;
+            let kind = snap.kind;
+            let location = snap.location.clone();
+            let proposed_state = snap.original_state;
+            let snap_backup_id = snap.backup_id.clone();
+
+            let minted =
+                engine.mint_startup_preview_token(manifest, query.ttl_seconds, sandbox_active)?;
+            Ok(StartupPreviewReport {
+                action: StartupAction::Restore,
+                lock_mode: minted.lock_mode.as_str().to_string(),
+                lock_mode_allows_apply: minted.lock_mode.allows_startup_apply(),
+                sandbox_active,
+                entry_id,
+                name,
+                scope,
+                kind,
+                location,
+                current_state,
+                proposed_state,
+                backup_id: Some(snap_backup_id),
+                will_create_backup: false,
+                diff_summary,
+                approval_token: minted.approval_token,
+                token_id: minted.token_id,
+                manifest_sha256: minted.manifest_sha256,
+                issued_at_epoch_ms: minted.issued_at_epoch_ms,
+                expires_at_epoch_ms: minted.expires_at_epoch_ms,
+            })
+        }
+    }
+}
+
+/// Executes the backup-first or verified-restore mutation for `startup.apply` after token verification.
+pub fn run_startup_apply_with_verified_token(
+    runtime: &dyn PlatformStartupOps,
+    engine: &GuardEngine<'_>,
+    token: VerifiedExecutionToken,
+) -> Result<(StartupMutationExecution, bool), GuardError> {
+    let policy = engine.deny_zone_policy();
+    let sandbox_opt = resolve_custom_startup_dir(runtime, &policy)?;
+    let sandbox_active = sandbox_opt.is_some();
+    let action = token.startup_manifest()?.action;
+
+    match action {
+        StartupAction::Disable | StartupAction::Enable => match sandbox_opt {
+            Some(sandbox_root) => {
+                let receipt = startup_sandbox::prepare_sandbox_toggle_backup(
+                    runtime,
+                    engine,
+                    &sandbox_root,
+                    &token,
+                )?;
+                let mutator = startup_sandbox::SandboxStartupMutator::new(runtime, sandbox_root);
+                let exec = mutator.apply_startup_toggle(token, receipt)?;
+                Ok((exec, sandbox_active))
+            }
+            None => {
+                let receipt = runtime.prepare_host_toggle_backup(engine, &token)?;
+                let mutator = runtime.host_startup_mutator();
+                let exec = mutator.apply_startup_toggle(token, receipt)?;
+                Ok((exec, sandbox_active))
+            }
+        },
+        StartupAction::Restore => {
+            let backup_id = token
+                .startup_manifest()?
+                .backup_id
+                .clone()
+                .unwrap_or_default();
+            let verified_backup = engine.backup_manager().load_and_verify_backup(&backup_id)?;
+            match sandbox_opt {
+                Some(sandbox_root) => {
+                    startup_sandbox::validate_sandbox_restore_location(
+                        runtime,
+                        &policy,
+                        &sandbox_root,
+                        &verified_backup.snapshot().location,
+                    )?;
+                    let mutator =
+                        startup_sandbox::SandboxStartupMutator::new(runtime, sandbox_root);
+                    let exec = mutator.apply_startup_restore(token, verified_backup)?;
+                    Ok((exec, sandbox_active))
+                }
+                None => {
+                    runtime.validate_host_restore_target(
+                        &policy,
+                        verified_backup.snapshot().kind,
+                        &verified_backup.snapshot().location,
+                    )?;
+                    let mutator = runtime.host_startup_mutator();
+                    let exec = mutator.apply_startup_restore(token, verified_backup)?;
+                    Ok((exec, sandbox_active))
+                }
+            }
+        }
+    }
+}
+
+/// Executes read-only `startup.backups` inventory with live HMAC + SHA-256 verification.
+pub fn run_startup_backups(
+    engine: &GuardEngine<'_>,
+    query: &StartupBackupsQuery,
+) -> Result<StartupBackupsReport, StartupOperationError> {
+    validate_startup_backups_query(query)?;
+    let mgr = engine.backup_manager();
+    let backups_dir = mgr.backups_dir().to_string_lossy().into_owned();
+    let (total_backups, backups) = mgr.list_backups(query.limit, query.entry_id.as_deref())?;
+    let returned_backups = backups.len() as u32;
+    Ok(StartupBackupsReport {
+        backups_dir,
+        total_backups,
+        returned_backups,
+        backups,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -144,10 +505,19 @@ mod tests {
 
         assert_eq!(caps.protocol_version, 1);
         assert!(!caps.requires_elevation);
-        assert_eq!(
-            caps.supported_commands,
-            vec!["capabilities", "system.info", "system.processes"]
-        );
+        assert_eq!(caps.execution_modes, vec!["oneshot", "serve"]);
+        assert!(caps.feature_flags.serve_mode);
+        assert!(caps.feature_flags.startup_inspection);
+        assert!(caps.feature_flags.startup_management);
+        assert!(caps
+            .supported_commands
+            .contains(&"session.shutdown".to_string()));
+        assert!(caps
+            .supported_commands
+            .contains(&"startup.list".to_string()));
+        assert!(caps
+            .supported_commands
+            .contains(&"startup.apply".to_string()));
     }
 
     #[test]
@@ -191,12 +561,13 @@ mod tests {
             .system_processes(&ProcessQuery {
                 limit: 5,
                 sort_by: ProcessSortField::CpuDesc,
-                name_contains: None,
                 sample_cpu_usage: true,
+                ..ProcessQuery::default()
             })
             .expect("system_processes should succeed");
 
         assert!(snapshot.total_process_count > 0);
+        assert!(snapshot.matched_process_count >= snapshot.returned_process_count);
         assert!(snapshot.returned_process_count <= 5);
         assert_eq!(
             snapshot.processes.len() as u32,

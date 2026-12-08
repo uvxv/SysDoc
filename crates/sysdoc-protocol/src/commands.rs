@@ -2,17 +2,41 @@
 
 use serde::{Deserialize, Serialize};
 use sysdoc_core::{
-    ProcessQuery, ProcessSortField, StorageAnalyzeQuery, StoragePreviewQuery, SystemInfoQuery,
+    ProcessQuery, ProcessSortField, StartupAction, StartupBackupsQuery, StartupListQuery,
+    StartupPreviewQuery, StorageAnalyzeQuery, StoragePreviewQuery, SystemInfoQuery,
     DEFAULT_ANALYZE_MAX_DEPTH, DEFAULT_ANALYZE_MAX_ENTRIES, DEFAULT_ANALYZE_TOP_N,
     DEFAULT_AUDIT_LIST_LIMIT, DEFAULT_PREVIEW_MAX_CANDIDATES, DEFAULT_PREVIEW_MIN_AGE_SECONDS,
-    DEFAULT_PROCESS_LIMIT,
+    DEFAULT_PROCESS_LIMIT, DEFAULT_STARTUP_BACKUPS_LIMIT,
 };
 use sysdoc_guard::{ManifestTarget, DEFAULT_TOKEN_TTL_SECONDS};
+
+/// Canonical list of all Protocol v1 commands supported in Phase 1–3.
+pub const ALL_SUPPORTED_COMMANDS: &[&str] = &[
+    "capabilities",
+    "system.info",
+    "system.processes",
+    "session.shutdown",
+    "guard.status",
+    "audit.verify",
+    "audit.list",
+    "storage.analyze",
+    "storage.preview",
+    "storage.apply",
+    "startup.list",
+    "startup.preview",
+    "startup.apply",
+    "startup.backups",
+];
 
 /// Arguments for the `capabilities` command (`{}`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CapabilitiesArgs {}
+
+/// Arguments for the `session.shutdown` command (`{}`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionShutdownArgs {}
 
 /// Arguments for the `system.info` command.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,7 +63,7 @@ impl From<SystemInfoArgs> for SystemInfoQuery {
 }
 
 /// Arguments for the `system.processes` command.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SystemProcessesArgs {
     #[serde(default = "default_limit")]
@@ -48,6 +72,12 @@ pub struct SystemProcessesArgs {
     pub sort_by: ProcessSortField,
     #[serde(default)]
     pub name_contains: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub min_cpu_percent: Option<f32>,
+    #[serde(default)]
+    pub min_memory_bytes: Option<u64>,
     #[serde(default = "default_true")]
     pub sample_cpu_usage: bool,
 }
@@ -58,6 +88,9 @@ impl Default for SystemProcessesArgs {
             limit: DEFAULT_PROCESS_LIMIT,
             sort_by: ProcessSortField::MemoryDesc,
             name_contains: None,
+            status: None,
+            min_cpu_percent: None,
+            min_memory_bytes: None,
             sample_cpu_usage: true,
         }
     }
@@ -69,6 +102,9 @@ impl From<SystemProcessesArgs> for ProcessQuery {
             limit: args.limit,
             sort_by: args.sort_by,
             name_contains: args.name_contains,
+            status: args.status,
+            min_cpu_percent: args.min_cpu_percent,
+            min_memory_bytes: args.min_memory_bytes,
             sample_cpu_usage: args.sample_cpu_usage,
         }
     }
@@ -183,22 +219,101 @@ pub struct StorageApplyArgs {
     pub targets: Option<Vec<ManifestTarget>>,
 }
 
+/// Arguments for `startup.list`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StartupListArgs {
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub modifiable_only: bool,
+}
+
+/// Arguments for `startup.preview`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StartupPreviewArgs {
+    pub action: StartupAction,
+    #[serde(default)]
+    pub entry_id: Option<String>,
+    #[serde(default)]
+    pub backup_id: Option<String>,
+    #[serde(default = "default_ttl_seconds")]
+    pub ttl_seconds: u64,
+}
+
+impl From<StartupPreviewArgs> for StartupPreviewQuery {
+    fn from(args: StartupPreviewArgs) -> Self {
+        Self {
+            action: args.action,
+            entry_id: args.entry_id,
+            backup_id: args.backup_id,
+            ttl_seconds: args.ttl_seconds,
+        }
+    }
+}
+
+/// Arguments for `startup.apply`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StartupApplyArgs {
+    pub approval_token: String,
+    pub manifest_sha256: String,
+    #[serde(default = "default_true")]
+    pub confirm: bool,
+}
+
+/// Arguments for `startup.backups`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StartupBackupsArgs {
+    #[serde(default = "default_startup_backups_limit")]
+    pub limit: u32,
+    #[serde(default)]
+    pub entry_id: Option<String>,
+}
+
+impl Default for StartupBackupsArgs {
+    fn default() -> Self {
+        Self {
+            limit: DEFAULT_STARTUP_BACKUPS_LIMIT,
+            entry_id: None,
+        }
+    }
+}
+
+impl From<StartupBackupsArgs> for StartupBackupsQuery {
+    fn from(args: StartupBackupsArgs) -> Self {
+        Self {
+            limit: args.limit,
+            entry_id: args.entry_id,
+        }
+    }
+}
+
 /// Validated Protocol v1 command ready for execution.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ValidatedCommand {
     Capabilities(CapabilitiesArgs),
     SystemInfo(SystemInfoQuery),
     SystemProcesses(ProcessQuery),
+    SessionShutdown(SessionShutdownArgs),
     GuardStatus(GuardStatusArgs),
     AuditVerify(AuditVerifyArgs),
     AuditList(AuditListArgs),
     StorageAnalyze(StorageAnalyzeQuery),
     StoragePreview(StoragePreviewQuery),
     StorageApply(StorageApplyArgs),
+    StartupList(StartupListQuery),
+    StartupPreview(StartupPreviewQuery),
+    StartupApply(StartupApplyArgs),
+    StartupBackups(StartupBackupsQuery),
 }
 
 /// Validated request carrying correlation metadata and typed command query.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ValidatedRequest {
     pub request_id: String,
     pub command: ValidatedCommand,
@@ -238,4 +353,8 @@ const fn default_max_candidates() -> u32 {
 
 const fn default_ttl_seconds() -> u64 {
     DEFAULT_TOKEN_TTL_SECONDS
+}
+
+const fn default_startup_backups_limit() -> u32 {
+    DEFAULT_STARTUP_BACKUPS_LIMIT
 }

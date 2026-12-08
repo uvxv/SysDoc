@@ -6,9 +6,10 @@ pub mod exit_codes;
 pub mod validation;
 
 pub use commands::{
-    AuditListArgs, AuditVerifyArgs, CapabilitiesArgs, GuardStatusArgs, StorageAnalyzeArgs,
+    AuditListArgs, AuditVerifyArgs, CapabilitiesArgs, GuardStatusArgs, SessionShutdownArgs,
+    StartupApplyArgs, StartupBackupsArgs, StartupListArgs, StartupPreviewArgs, StorageAnalyzeArgs,
     StorageApplyArgs, StoragePreviewArgs, SystemInfoArgs, SystemProcessesArgs, ValidatedCommand,
-    ValidatedRequest,
+    ValidatedRequest, ALL_SUPPORTED_COMMANDS,
 };
 pub use envelope::{
     ProtocolErrorPayload, RequestEnvelope, ResponseEnvelope, ResponseStatus, MAX_REQUEST_BYTES,

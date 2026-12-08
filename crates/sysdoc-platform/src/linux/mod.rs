@@ -1,5 +1,7 @@
 //! Linux platform adapter (supports native hosts, containers, and WSL).
 
+mod startup;
+
 use std::fs::{self, DirBuilder, Metadata, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -7,12 +9,17 @@ use std::path::{Path, PathBuf};
 
 use sysdoc_core::{
     CapabilitiesReport, CoreError, EnvironmentHints, PlatformDescriptor, ProcessQuery,
-    ProcessSnapshotReport, SystemInfoQuery, SystemInfoReport, SystemInspectionProvider,
+    ProcessSnapshotReport, StartupKind, StartupListQuery, StartupListReport, SystemInfoQuery,
+    SystemInfoReport, SystemInspectionProvider,
 };
-use sysdoc_guard::{AllowlistedRoot, GuardError, PlatformGuardContext};
+use sysdoc_guard::{
+    AllowlistedRoot, BackupReceipt, DenyZonePolicy, GuardEngine, GuardError, PlatformGuardContext,
+    SafeStartupMutator, VerifiedExecutionToken,
+};
 
-use crate::common::{build_capabilities, collect_system_info, collect_system_processes};
+use crate::common::{build_capabilities, WarmTelemetrySession};
 use crate::keystore_fs::{env_guard_data_dir_override, PlatformFsOps};
+use crate::PlatformStartupOps;
 
 const RESERVED_TMP_PREFIXES: &[&str] = &[
     ".X11-unix",
@@ -25,9 +32,11 @@ const RESERVED_TMP_PREFIXES: &[&str] = &[
     "tmux-",
 ];
 
-/// Linux implementation of `SystemInspectionProvider`, `PlatformGuardContext`, and `PlatformFsOps`.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct LinuxPlatformProvider;
+/// Linux implementation of `SystemInspectionProvider`, `PlatformGuardContext`, `PlatformFsOps`, and `PlatformStartupOps`.
+#[derive(Debug, Default)]
+pub struct LinuxPlatformProvider {
+    session: WarmTelemetrySession,
+}
 
 impl SystemInspectionProvider for LinuxPlatformProvider {
     fn capabilities(
@@ -54,11 +63,12 @@ impl SystemInspectionProvider for LinuxPlatformProvider {
             is_container: Some(detect_container()),
         };
 
-        collect_system_info(query, environment, true, Vec::new())
+        self.session
+            .collect_system_info(query, environment, true, Vec::new())
     }
 
     fn system_processes(&self, query: &ProcessQuery) -> Result<ProcessSnapshotReport, CoreError> {
-        collect_system_processes(query)
+        self.session.collect_system_processes(query)
     }
 }
 
@@ -214,6 +224,36 @@ impl PlatformFsOps for LinuxPlatformProvider {
 
     fn keystore_backend_name(&self) -> &'static str {
         "linux_0600_keyfile"
+    }
+}
+
+impl PlatformStartupOps for LinuxPlatformProvider {
+    fn discover_host_startup_entries(
+        &self,
+        query: &StartupListQuery,
+    ) -> Result<StartupListReport, CoreError> {
+        startup::discover_linux_startup(self, query)
+    }
+
+    fn validate_host_restore_target(
+        &self,
+        policy: &DenyZonePolicy,
+        kind: StartupKind,
+        location: &str,
+    ) -> Result<(), GuardError> {
+        startup::validate_linux_restore_target(self, policy, kind, location).map(|_| ())
+    }
+
+    fn prepare_host_toggle_backup(
+        &self,
+        engine: &GuardEngine<'_>,
+        token: &VerifiedExecutionToken,
+    ) -> Result<BackupReceipt, GuardError> {
+        startup::prepare_linux_toggle_backup(self, engine, token)
+    }
+
+    fn host_startup_mutator(&self) -> Box<dyn SafeStartupMutator + '_> {
+        Box::new(startup::LinuxStartupMutator::new(self))
     }
 }
 

@@ -1,25 +1,38 @@
-"""CLI entrypoint for `sysdoc` (Phase 1 + Phase 2)."""
+"""CLI entrypoint for `sysdoc` (Phase 1, Phase 2 & Phase 3)."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
+import time
 from collections.abc import Sequence
 
-from sysdoc.engine_client import EngineClient, ExitCode, SysDocEngineError
+from sysdoc.engine_client import (
+    EngineClient,
+    ExitCode,
+    SessionEngineClient,
+    SysDocEngineError,
+)
 from sysdoc.formatters import (
     format_audit_list,
     format_audit_verify,
     format_bytes,
     format_capabilities,
     format_guard_status,
+    format_monitor_tick,
+    format_startup_apply,
+    format_startup_backups,
+    format_startup_list,
+    format_startup_preview,
     format_storage_analyze,
     format_storage_apply,
     format_storage_preview,
     format_system_info,
     format_system_processes,
 )
+from sysdoc.protocol import SystemInfoData, SystemProcessesData
 
 SORT_ALIASES = {
     "memory": "memory_desc",
@@ -57,8 +70,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Emit raw Protocol v1 JSON response envelope.",
     )
 
-    # system {info, processes}
-    sys_parser = subparsers.add_parser("system", help="Read-only system inspection commands.")
+    # system {info, processes, monitor}
+    sys_parser = subparsers.add_parser(
+        "system", help="Read-only system inspection and live monitoring commands."
+    )
     sys_sub = sys_parser.add_subparsers(dest="system_command", required=True)
 
     info_parser = sys_sub.add_parser("info", help="Display OS, CPU, memory, and disk summaries.")
@@ -89,9 +104,29 @@ def build_parser() -> argparse.ArgumentParser:
     )
     proc_parser.add_argument(
         "--filter",
+        "--name",
         dest="name_contains",
         default=None,
         help="Case-insensitive substring filter on process name.",
+    )
+    proc_parser.add_argument(
+        "--status",
+        default=None,
+        help="Filter by process status (e.g., running, sleeping, idle, zombie, unknown).",
+    )
+    proc_parser.add_argument(
+        "--min-cpu",
+        type=float,
+        dest="min_cpu_percent",
+        default=None,
+        help="Minimum normalized CPU usage percentage (0.0..100.0).",
+    )
+    proc_parser.add_argument(
+        "--min-memory",
+        type=int,
+        dest="min_memory_bytes",
+        default=None,
+        help="Minimum resident memory (RSS) in bytes.",
     )
     proc_parser.add_argument(
         "--no-cpu-sample",
@@ -103,6 +138,63 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         dest="as_json",
         help="Emit raw Protocol v1 JSON response envelope.",
+    )
+
+    mon_parser = sys_sub.add_parser(
+        "monitor",
+        help="Poll live read-only CPU, memory, and process telemetry via a warm serve session.",
+    )
+    mon_parser.add_argument(
+        "--interval",
+        type=float,
+        default=1.0,
+        help="Polling interval in seconds (>= 0.2, default: 1.0).",
+    )
+    mon_parser.add_argument(
+        "--iterations",
+        type=int,
+        default=None,
+        help="Optional finite number of polling ticks (omit to run until Ctrl+C).",
+    )
+    mon_parser.add_argument(
+        "--limit",
+        type=int,
+        default=20,
+        help="Maximum processes per tick (1..1000, default: 20).",
+    )
+    mon_parser.add_argument(
+        "--sort",
+        choices=tuple(SORT_ALIASES.keys()),
+        default="cpu",
+        help="Sort order (default: cpu).",
+    )
+    mon_parser.add_argument(
+        "--name",
+        "--filter",
+        dest="name_contains",
+        default=None,
+        help="Case-insensitive substring filter on process name.",
+    )
+    mon_parser.add_argument("--status", default=None, help="Filter by process status.")
+    mon_parser.add_argument(
+        "--min-cpu",
+        type=float,
+        dest="min_cpu_percent",
+        default=None,
+        help="Minimum normalized CPU usage percentage.",
+    )
+    mon_parser.add_argument(
+        "--min-memory",
+        type=int,
+        dest="min_memory_bytes",
+        default=None,
+        help="Minimum resident memory (RSS) in bytes.",
+    )
+    mon_parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit one compact NDJSON snapshot line per tick.",
     )
 
     # guard {status}
@@ -166,7 +258,74 @@ def build_parser() -> argparse.ArgumentParser:
     )
     clean_parser.add_argument("--json", action="store_true", dest="as_json")
 
+    # startup {list, disable, enable, backups, restore}
+    startup_parser = subparsers.add_parser(
+        "startup",
+        help="Inspect startup items and perform backup-first, reversible user-scoped edits.",
+    )
+    startup_sub = startup_parser.add_subparsers(dest="startup_command", required=True)
+
+    st_list = startup_sub.add_parser("list", help="List user-scoped and system startup entries.")
+    st_list.add_argument(
+        "--scope",
+        choices=("user", "system", "all"),
+        default="all",
+        help="Filter by entry scope (default: all).",
+    )
+    st_list.add_argument(
+        "--state",
+        choices=("enabled", "disabled", "unknown", "all"),
+        default="all",
+        help="Filter by entry state (default: all).",
+    )
+    st_list.add_argument(
+        "--modifiable-only",
+        action="store_true",
+        help="Only include user-scoped modifiable entries.",
+    )
+    st_list.add_argument("--json", action="store_true", dest="as_json")
+
+    for toggle_cmd in ("disable", "enable"):
+        t_parser = startup_sub.add_parser(
+            toggle_cmd,
+            help=f"Preview or apply reversible user-scoped startup {toggle_cmd}.",
+        )
+        t_parser.add_argument("entry_id", help="Target startup entry_id from `startup list`.")
+        _add_startup_mutation_flags(t_parser)
+
+    st_backups = startup_sub.add_parser(
+        "backups", help="List startup backup snapshots and verify HMAC/SHA-256 integrity."
+    )
+    st_backups.add_argument("--limit", type=int, default=50)
+    st_backups.add_argument("--entry-id", default=None)
+    st_backups.add_argument("--json", action="store_true", dest="as_json")
+
+    st_restore = startup_sub.add_parser(
+        "restore", help="Preview or restore a user startup entry from a verified backup_id."
+    )
+    st_restore.add_argument("backup_id", help="Target backup_id from `startup backups`.")
+    _add_startup_mutation_flags(st_restore)
+
     return parser
+
+
+def _add_startup_mutation_flags(sub_parser: argparse.ArgumentParser) -> None:
+    grp = sub_parser.add_mutually_exclusive_group(required=True)
+    grp.add_argument("--dry-run", action="store_true", help="Preview change and mint sd2. token.")
+    grp.add_argument(
+        "--apply",
+        action="store_true",
+        help="Apply startup mutation (requires elevated_maintenance lock mode).",
+    )
+    sub_parser.add_argument("--ttl-seconds", type=int, default=300)
+    sub_parser.add_argument("--approval-token", default=None)
+    sub_parser.add_argument("--manifest-sha256", default=None)
+    sub_parser.add_argument(
+        "--yes",
+        action="store_true",
+        help="Confirm applying an explicit --approval-token in non-interactive mode.",
+    )
+    sub_parser.add_argument("--json", action="store_true", dest="as_json")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -175,6 +334,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     try:
+        if args.top_command == "system" and args.system_command == "monitor":
+            return _handle_system_monitor(args)
+
         client = EngineClient(
             engine_bin=args.engine_bin,
             timeout_seconds=args.timeout,
@@ -196,27 +358,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         if args.top_command == "system" and args.system_command == "processes":
-            sample_cpu = not args.no_cpu_sample
-            sort_by = SORT_ALIASES[args.sort]
-            proc_args: dict[str, object] = {
-                "limit": args.limit,
-                "sort_by": sort_by,
-                "sample_cpu_usage": sample_cpu,
-            }
-            if args.name_contains is not None:
-                proc_args["name_contains"] = args.name_contains
-
-            if args.as_json:
-                _print_json_envelope(client.call("system.processes", proc_args))
-            else:
-                snapshot = client.get_system_processes(
-                    limit=args.limit,
-                    sort_by=sort_by,
-                    name_contains=args.name_contains,
-                    sample_cpu_usage=sample_cpu,
-                )
-                print(format_system_processes(snapshot))
-            return 0
+            return _handle_system_processes(client, args)
 
         if args.top_command == "guard" and args.guard_command == "status":
             if args.as_json:
@@ -231,6 +373,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.top_command == "storage":
             return _handle_storage(client, args)
 
+        if args.top_command == "startup":
+            return _handle_startup(client, args)
+
         parser.error("Unknown command")
         return 2
     except SysDocEngineError as exc:
@@ -239,6 +384,92 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ValueError as exc:
         print(f"sysdoc error: {exc}", file=sys.stderr)
         return 2
+
+
+def _build_process_query_args(args: argparse.Namespace, *, sample_cpu: bool) -> dict[str, object]:
+    proc_args: dict[str, object] = {
+        "limit": args.limit,
+        "sort_by": SORT_ALIASES[args.sort],
+        "sample_cpu_usage": sample_cpu,
+    }
+    if args.name_contains is not None:
+        proc_args["name_contains"] = args.name_contains
+    if args.status is not None:
+        proc_args["status"] = args.status
+    if args.min_cpu_percent is not None:
+        proc_args["min_cpu_percent"] = args.min_cpu_percent
+    if args.min_memory_bytes is not None:
+        proc_args["min_memory_bytes"] = args.min_memory_bytes
+    return proc_args
+
+
+def _handle_system_processes(client: EngineClient, args: argparse.Namespace) -> int:
+    sample_cpu = not args.no_cpu_sample
+    proc_args = _build_process_query_args(args, sample_cpu=sample_cpu)
+    if args.as_json:
+        _print_json_envelope(client.call("system.processes", proc_args))
+    else:
+        snapshot = client.get_system_processes(
+            limit=args.limit,
+            sort_by=SORT_ALIASES[args.sort],
+            name_contains=args.name_contains,
+            status=args.status,
+            min_cpu_percent=args.min_cpu_percent,
+            min_memory_bytes=args.min_memory_bytes,
+            sample_cpu_usage=sample_cpu,
+        )
+        print(format_system_processes(snapshot))
+    return 0
+
+
+def _handle_system_monitor(args: argparse.Namespace) -> int:
+    if not math.isfinite(args.interval) or args.interval < 0.2:
+        print("sysdoc error: --interval must be >= 0.2 seconds.", file=sys.stderr)
+        return 2
+    if args.iterations is not None and args.iterations < 1:
+        print("sysdoc error: --iterations must be >= 1 when specified.", file=sys.stderr)
+        return 2
+
+    proc_args = _build_process_query_args(args, sample_cpu=True)
+
+    try:
+        with SessionEngineClient(
+            engine_bin=args.engine_bin,
+            timeout_seconds=args.timeout,
+        ) as session:
+            iteration = 0
+            while True:
+                iteration += 1
+                info_env = session.call("system.info", {"sample_cpu_usage": True})
+                proc_env = session.call("system.processes", proc_args)
+                assert info_env.data is not None and proc_env.data is not None
+
+                if args.as_json:
+                    tick_obj = {
+                        "protocol_version": 1,
+                        "status": "success",
+                        "iteration": iteration,
+                        "timestamp_epoch_ms": proc_env.timestamp_epoch_ms,
+                        "system": info_env.data,
+                        "processes": proc_env.data,
+                    }
+                    print(
+                        json.dumps(tick_obj, separators=(",", ":"), ensure_ascii=False),
+                        flush=True,
+                    )
+                else:
+                    if iteration > 1:
+                        print()
+                    info_model = SystemInfoData.from_dict(info_env.data)
+                    proc_model = SystemProcessesData.from_dict(proc_env.data)
+                    print(format_monitor_tick(iteration, info_model, proc_model), flush=True)
+
+                if args.iterations is not None and iteration >= args.iterations:
+                    break
+                time.sleep(args.interval)
+    except KeyboardInterrupt:
+        return 0
+    return 0
 
 
 def _handle_audit(client: EngineClient, args: argparse.Namespace) -> int:
@@ -353,7 +584,6 @@ def _handle_storage_apply(client: EngineClient, args: argparse.Namespace) -> int
             print(format_storage_apply(applied))
         return 0
 
-    # Interactive two-step flow without pre-supplied --approval-token
     if not sys.stdin.isatty():
         print(
             "sysdoc error: --apply in non-interactive mode requires --approval-token, "
@@ -417,6 +647,167 @@ def _handle_storage_apply(client: EngineClient, args: argparse.Namespace) -> int
             confirm=True,
         )
         print(format_storage_apply(applied))
+    return 0
+
+
+def _handle_startup(client: EngineClient, args: argparse.Namespace) -> int:
+    cmd = args.startup_command
+    if cmd == "list":
+        req_args: dict[str, object] = {
+            "scope": args.scope,
+            "state": args.state,
+            "modifiable_only": args.modifiable_only,
+        }
+        if args.as_json:
+            _print_json_envelope(client.call("startup.list", req_args))
+        else:
+            report = client.list_startup(
+                scope=args.scope,
+                state=args.state,
+                modifiable_only=args.modifiable_only,
+            )
+            print(format_startup_list(report))
+        return 0
+
+    if cmd == "backups":
+        b_args: dict[str, object] = {"limit": args.limit}
+        if args.entry_id is not None:
+            b_args["entry_id"] = args.entry_id
+        if args.as_json:
+            _print_json_envelope(client.call("startup.backups", b_args))
+        else:
+            backups = client.list_startup_backups(limit=args.limit, entry_id=args.entry_id)
+            print(format_startup_backups(backups))
+        return 0
+
+    if cmd in ("disable", "enable", "restore"):
+        entry_id = getattr(args, "entry_id", None)
+        backup_id = getattr(args, "backup_id", None)
+        if args.dry_run:
+            p_args: dict[str, object] = {
+                "action": cmd,
+                "ttl_seconds": args.ttl_seconds,
+            }
+            if entry_id is not None:
+                p_args["entry_id"] = entry_id
+            if backup_id is not None:
+                p_args["backup_id"] = backup_id
+            if args.as_json:
+                _print_json_envelope(client.call("startup.preview", p_args))
+            else:
+                preview = client.preview_startup(
+                    action=cmd,
+                    entry_id=entry_id,
+                    backup_id=backup_id,
+                    ttl_seconds=args.ttl_seconds,
+                )
+                print(format_startup_preview(preview))
+            return 0
+
+        if args.apply:
+            return _handle_startup_apply(client, args, action=cmd)
+
+    return 2
+
+
+def _handle_startup_apply(
+    client: EngineClient,
+    args: argparse.Namespace,
+    *,
+    action: str,
+) -> int:
+    if args.approval_token is not None:
+        if not args.manifest_sha256:
+            print(
+                "sysdoc error: --manifest-sha256 is required when --approval-token is passed.",
+                file=sys.stderr,
+            )
+            return 2
+        if not args.yes:
+            if not sys.stdin.isatty():
+                print(
+                    "sysdoc error: non-interactive --apply requires --yes alongside "
+                    "--approval-token and --manifest-sha256.",
+                    file=sys.stderr,
+                )
+                return 2
+            reply = _prompt_confirmation(
+                f"Type 'yes' to apply startup {action} manifest {args.manifest_sha256}: "
+            )
+            if reply != "yes":
+                print("Startup mutation aborted; no changes were applied.")
+                return 1
+
+        if args.as_json:
+            envelope = client.call(
+                "startup.apply",
+                {
+                    "approval_token": args.approval_token,
+                    "manifest_sha256": args.manifest_sha256,
+                    "confirm": True,
+                },
+            )
+            _print_json_envelope(envelope)
+        else:
+            applied = client.apply_startup(
+                approval_token=args.approval_token,
+                manifest_sha256=args.manifest_sha256,
+                confirm=True,
+            )
+            print(format_startup_apply(applied))
+        return 0
+
+    if not sys.stdin.isatty():
+        print(
+            "sysdoc error: --apply in non-interactive mode requires --approval-token, "
+            "--manifest-sha256, and --yes (run --dry-run first to inspect changes).",
+            file=sys.stderr,
+        )
+        return 2
+
+    entry_id = getattr(args, "entry_id", None)
+    backup_id = getattr(args, "backup_id", None)
+    preview = client.preview_startup(
+        action=action,
+        entry_id=entry_id,
+        backup_id=backup_id,
+        ttl_seconds=args.ttl_seconds,
+    )
+
+    if not preview.lock_mode_allows_apply:
+        print(
+            f"sysdoc error: lock mode '{preview.lock_mode}' blocks startup mutations "
+            "(elevated_maintenance required).",
+            file=sys.stderr,
+        )
+        return int(ExitCode.POLICY_DENIED)
+
+    print(format_startup_preview(preview))
+    print()
+    reply = _prompt_confirmation(
+        f"Type 'yes' to {action} user startup entry '{preview.name}' ({preview.entry_id}): "
+    )
+    if reply != "yes":
+        print("Startup mutation aborted; no changes were applied.")
+        return 1
+
+    if args.as_json:
+        envelope = client.call(
+            "startup.apply",
+            {
+                "approval_token": preview.approval_token,
+                "manifest_sha256": preview.manifest_sha256,
+                "confirm": True,
+            },
+        )
+        _print_json_envelope(envelope)
+    else:
+        applied = client.apply_startup(
+            approval_token=preview.approval_token,
+            manifest_sha256=preview.manifest_sha256,
+            confirm=True,
+        )
+        print(format_startup_apply(applied))
     return 0
 
 

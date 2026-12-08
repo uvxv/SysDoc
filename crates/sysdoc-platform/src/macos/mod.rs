@@ -1,5 +1,7 @@
 //! macOS platform adapter (no elevated privileges required).
 
+mod startup;
+
 use std::fs::{self, DirBuilder, Metadata, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -7,16 +9,23 @@ use std::path::{Path, PathBuf};
 
 use sysdoc_core::{
     CapabilitiesReport, CoreError, EnvironmentHints, PlatformDescriptor, ProcessQuery,
-    ProcessSnapshotReport, SystemInfoQuery, SystemInfoReport, SystemInspectionProvider,
+    ProcessSnapshotReport, StartupKind, StartupListQuery, StartupListReport, SystemInfoQuery,
+    SystemInfoReport, SystemInspectionProvider,
 };
-use sysdoc_guard::{AllowlistedRoot, GuardError, PlatformGuardContext};
+use sysdoc_guard::{
+    AllowlistedRoot, BackupReceipt, DenyZonePolicy, GuardEngine, GuardError, PlatformGuardContext,
+    SafeStartupMutator, VerifiedExecutionToken,
+};
 
-use crate::common::{build_capabilities, collect_system_info, collect_system_processes};
+use crate::common::{build_capabilities, WarmTelemetrySession};
 use crate::keystore_fs::{env_guard_data_dir_override, PlatformFsOps};
+use crate::PlatformStartupOps;
 
-/// macOS implementation of `SystemInspectionProvider`, `PlatformGuardContext`, and `PlatformFsOps`.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct MacosPlatformProvider;
+/// macOS implementation of `SystemInspectionProvider`, `PlatformGuardContext`, `PlatformFsOps`, and `PlatformStartupOps`.
+#[derive(Debug, Default)]
+pub struct MacosPlatformProvider {
+    session: WarmTelemetrySession,
+}
 
 impl SystemInspectionProvider for MacosPlatformProvider {
     fn capabilities(
@@ -43,11 +52,12 @@ impl SystemInspectionProvider for MacosPlatformProvider {
             is_container: Some(false),
         };
 
-        collect_system_info(query, environment, true, Vec::new())
+        self.session
+            .collect_system_info(query, environment, true, Vec::new())
     }
 
     fn system_processes(&self, query: &ProcessQuery) -> Result<ProcessSnapshotReport, CoreError> {
-        collect_system_processes(query)
+        self.session.collect_system_processes(query)
     }
 }
 
@@ -186,5 +196,35 @@ impl PlatformFsOps for MacosPlatformProvider {
 
     fn keystore_backend_name(&self) -> &'static str {
         "macos_0600_keyfile"
+    }
+}
+
+impl PlatformStartupOps for MacosPlatformProvider {
+    fn discover_host_startup_entries(
+        &self,
+        query: &StartupListQuery,
+    ) -> Result<StartupListReport, CoreError> {
+        startup::discover_macos_startup(self, query)
+    }
+
+    fn validate_host_restore_target(
+        &self,
+        policy: &DenyZonePolicy,
+        kind: StartupKind,
+        location: &str,
+    ) -> Result<(), GuardError> {
+        startup::validate_macos_restore_target(self, policy, kind, location).map(|_| ())
+    }
+
+    fn prepare_host_toggle_backup(
+        &self,
+        engine: &GuardEngine<'_>,
+        token: &VerifiedExecutionToken,
+    ) -> Result<BackupReceipt, GuardError> {
+        startup::prepare_macos_toggle_backup(self, engine, token)
+    }
+
+    fn host_startup_mutator(&self) -> Box<dyn SafeStartupMutator + '_> {
+        Box::new(startup::MacosStartupMutator::new(self))
     }
 }

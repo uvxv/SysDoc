@@ -6,15 +6,18 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::commands::{
-    AuditListArgs, AuditVerifyArgs, CapabilitiesArgs, GuardStatusArgs, StorageAnalyzeArgs,
+    AuditListArgs, AuditVerifyArgs, CapabilitiesArgs, GuardStatusArgs, SessionShutdownArgs,
+    StartupApplyArgs, StartupBackupsArgs, StartupListArgs, StartupPreviewArgs, StorageAnalyzeArgs,
     StorageApplyArgs, StoragePreviewArgs, SystemInfoArgs, SystemProcessesArgs, ValidatedCommand,
-    ValidatedRequest,
+    ValidatedRequest, ALL_SUPPORTED_COMMANDS,
 };
 use crate::envelope::{MAX_REQUEST_BYTES, MAX_REQUEST_ID_CHARS, PROTOCOL_VERSION};
 use crate::exit_codes::ProtocolErrorCode;
 use sysdoc_core::{
-    validate_audit_list_limit, validate_process_query, validate_storage_analyze_query,
-    validate_storage_preview_query, ProcessQuery, StorageAnalyzeQuery, StoragePreviewQuery,
+    validate_audit_list_limit, validate_process_query, validate_startup_backups_query,
+    validate_startup_preview_query, validate_storage_analyze_query, validate_storage_preview_query,
+    ProcessQuery, StartupBackupsQuery, StartupListQuery, StartupPreviewQuery, StartupScope,
+    StartupState, StorageAnalyzeQuery, StoragePreviewQuery,
 };
 
 /// Structured validation failure preserving best-effort `request_id` correlation.
@@ -297,23 +300,99 @@ fn validate_command_and_args(
             }
             Ok(ValidatedCommand::StorageApply(parsed))
         }
+        "session.shutdown" => {
+            let parsed: SessionShutdownArgs = serde_json::from_value(args_value)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            Ok(ValidatedCommand::SessionShutdown(parsed))
+        }
+        "startup.list" => {
+            let parsed: StartupListArgs = serde_json::from_value(args_value)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            let scope = match parsed
+                .scope
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+            {
+                None => None,
+                Some(s) if s == "all" => None,
+                Some(s) if s == "user" => Some(StartupScope::User),
+                Some(s) if s == "system" => Some(StartupScope::System),
+                Some(other) => {
+                    return Err(invalid_args_err(
+                        command_name,
+                        request_id,
+                        format!("scope must be 'user', 'system', or 'all', got '{other}'"),
+                    ));
+                }
+            };
+            let state = match parsed
+                .state
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+            {
+                None => None,
+                Some(s) if s == "all" => None,
+                Some(s) if s == "enabled" => Some(StartupState::Enabled),
+                Some(s) if s == "disabled" => Some(StartupState::Disabled),
+                Some(s) if s == "unknown" => Some(StartupState::Unknown),
+                Some(other) => {
+                    return Err(invalid_args_err(
+                        command_name,
+                        request_id,
+                        format!(
+                            "state must be 'enabled', 'disabled', 'unknown', or 'all', got '{other}'"
+                        ),
+                    ));
+                }
+            };
+            Ok(ValidatedCommand::StartupList(StartupListQuery {
+                scope,
+                state,
+                modifiable_only: parsed.modifiable_only,
+            }))
+        }
+        "startup.preview" => {
+            let parsed: StartupPreviewArgs = serde_json::from_value(args_value)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            let query: StartupPreviewQuery = parsed.into();
+            validate_startup_preview_query(&query)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            Ok(ValidatedCommand::StartupPreview(query))
+        }
+        "startup.apply" => {
+            let parsed: StartupApplyArgs = serde_json::from_value(args_value)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            if parsed.approval_token.trim().is_empty() {
+                return Err(invalid_args_err(
+                    command_name,
+                    request_id,
+                    "approval_token must be non-empty".to_string(),
+                ));
+            }
+            if parsed.manifest_sha256.trim().is_empty() {
+                return Err(invalid_args_err(
+                    command_name,
+                    request_id,
+                    "manifest_sha256 must be non-empty".to_string(),
+                ));
+            }
+            Ok(ValidatedCommand::StartupApply(parsed))
+        }
+        "startup.backups" => {
+            let parsed: StartupBackupsArgs = serde_json::from_value(args_value)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            let query: StartupBackupsQuery = parsed.into();
+            validate_startup_backups_query(&query)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            Ok(ValidatedCommand::StartupBackups(query))
+        }
         unknown => Err(ValidationError::new(
             ProtocolErrorCode::UnknownCommand,
             format!("Unknown protocol command '{unknown}'"),
             Some(request_id.to_string()),
             Some(serde_json::json!({
                 "command": unknown,
-                "supported_commands": [
-                    "capabilities",
-                    "system.info",
-                    "system.processes",
-                    "guard.status",
-                    "audit.verify",
-                    "audit.list",
-                    "storage.analyze",
-                    "storage.preview",
-                    "storage.apply"
-                ]
+                "supported_commands": ALL_SUPPORTED_COMMANDS
             })),
         )),
     }
@@ -450,6 +529,46 @@ mod tests {
         assert_eq!(
             ProtocolErrorCode::AuditChainCorrupted.exit_code(),
             ExitCode::AuditError
+        );
+    }
+
+    #[test]
+    fn validates_phase3_session_process_filters_and_startup_commands() {
+        let shutdown = r#"{"protocol_version":1,"request_id":"sh-1","command":"session.shutdown"}"#;
+        let parsed_sh = parse_and_validate_str(shutdown).expect("session.shutdown valid");
+        assert!(matches!(
+            parsed_sh.command,
+            ValidatedCommand::SessionShutdown(_)
+        ));
+
+        let proc_filters = r#"{"protocol_version":1,"request_id":"pf-1","command":"system.processes","arguments":{"limit":10,"status":"running","min_cpu_percent":2.5,"min_memory_bytes":4096}}"#;
+        let parsed_pf = parse_and_validate_str(proc_filters).expect("phase3 process filters valid");
+        match parsed_pf.command {
+            ValidatedCommand::SystemProcesses(q) => {
+                assert_eq!(q.status.as_deref(), Some("running"));
+                assert_eq!(q.min_cpu_percent, Some(2.5));
+                assert_eq!(q.min_memory_bytes, Some(4096));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let st_list = r#"{"protocol_version":1,"request_id":"sl-1","command":"startup.list","arguments":{"scope":"user","state":"enabled","modifiable_only":true}}"#;
+        assert!(matches!(
+            parse_and_validate_str(st_list)
+                .expect("startup.list valid")
+                .command,
+            ValidatedCommand::StartupList(_)
+        ));
+
+        // startup.preview restore requires backup_id and forbids entry_id -> exit 6
+        let bad_restore = r#"{"protocol_version":1,"request_id":"sr-bad","command":"startup.preview","arguments":{"action":"restore","entry_id":"st-123"}}"#;
+        let err = parse_and_validate_str(bad_restore).expect_err("restore with entry_id must fail");
+        assert_eq!(err.code, ProtocolErrorCode::InvalidArguments);
+        assert_eq!(err.code.exit_code(), ExitCode::InvalidArguments);
+
+        assert_eq!(
+            ProtocolErrorCode::PolicyDenied.exit_code(),
+            ExitCode::PolicyDenied
         );
     }
 }

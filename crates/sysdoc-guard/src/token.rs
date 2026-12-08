@@ -11,12 +11,16 @@ use sha2::Sha256;
 use subtle::ConstantTimeEq;
 
 use crate::audit::{AuditLogger, AuditOutcomeStatus, NewAuditRecord};
-use crate::deny_zone::{resolve_active_clean_roots, DenyZonePolicy, PlatformGuardContext};
+use crate::deny_zone::{
+    resolve_active_clean_roots, DenyZonePolicy, PlatformGuardContext, ENV_CUSTOM_CLEAN_ROOTS,
+    ENV_CUSTOM_STARTUP_DIR,
+};
 use crate::error::GuardError;
 use crate::hex_util::{decode_hex, encode_hex};
 use crate::keystore::{KeyStoreStatus, SigningKeyProvider};
 use crate::lock_mode::{inspect_lock_mode, resolve_lock_mode_strict, LockMode, LockModeResolution};
 use crate::manifest::{CleanupManifest, ManifestTarget};
+use crate::startup::{StartupBackupManager, StartupMutationManifest};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -56,21 +60,27 @@ pub struct MintedPreviewToken {
     pub custom_clean_roots_active: bool,
 }
 
-/// Sealed, unforgeable, move-only capability token required by `SafeStorageMutator`.
+#[derive(Debug)]
+enum VerifiedTokenPayload {
+    StorageCleanup(CleanupManifest),
+    StartupMutation(StartupMutationManifest),
+}
+
+/// Sealed, unforgeable, move-only capability token required by `SafeStorageMutator` and `SafeStartupMutator`.
 ///
-/// Only `GuardEngine::verify_and_mint_execution_token` can construct this type.
+/// Only `GuardEngine` verification methods can construct this type.
 #[derive(Debug)]
 pub struct VerifiedExecutionToken {
     token_id: String,
     operation: String,
     lock_mode: LockMode,
-    manifest: CleanupManifest,
+    payload: VerifiedTokenPayload,
     manifest_sha256: String,
     custom_clean_roots_active: bool,
 }
 
 impl VerifiedExecutionToken {
-    fn new(
+    fn new_storage(
         token_id: String,
         operation: String,
         lock_mode: LockMode,
@@ -82,9 +92,27 @@ impl VerifiedExecutionToken {
             token_id,
             operation,
             lock_mode,
-            manifest,
+            payload: VerifiedTokenPayload::StorageCleanup(manifest),
             manifest_sha256,
             custom_clean_roots_active,
+        }
+    }
+
+    fn new_startup(
+        token_id: String,
+        operation: String,
+        lock_mode: LockMode,
+        manifest: StartupMutationManifest,
+        manifest_sha256: String,
+        sandbox_active: bool,
+    ) -> Self {
+        Self {
+            token_id,
+            operation,
+            lock_mode,
+            payload: VerifiedTokenPayload::StartupMutation(manifest),
+            manifest_sha256,
+            custom_clean_roots_active: sandbox_active,
         }
     }
 
@@ -101,7 +129,21 @@ impl VerifiedExecutionToken {
     }
 
     pub fn manifest(&self) -> &CleanupManifest {
-        &self.manifest
+        match &self.payload {
+            VerifiedTokenPayload::StorageCleanup(m) => m,
+            VerifiedTokenPayload::StartupMutation(_) => {
+                panic!("VerifiedExecutionToken::manifest() called on a startup mutation token")
+            }
+        }
+    }
+
+    pub fn startup_manifest(&self) -> Result<&StartupMutationManifest, GuardError> {
+        match &self.payload {
+            VerifiedTokenPayload::StartupMutation(m) => Ok(m),
+            VerifiedTokenPayload::StorageCleanup(_) => Err(GuardError::TokenMalformed(
+                "expected startup mutation token payload, got storage cleanup payload".to_string(),
+            )),
+        }
     }
 
     pub fn manifest_sha256(&self) -> &str {
@@ -157,6 +199,11 @@ impl<'a> GuardEngine<'a> {
     /// Builds the active `DenyZonePolicy` for this platform context.
     pub fn deny_zone_policy(&self) -> DenyZonePolicy {
         DenyZonePolicy::from_context(self.ctx)
+    }
+
+    /// Returns the HMAC-authenticated startup backup manager bound to this guard directory & keystore.
+    pub fn backup_manager(&self) -> StartupBackupManager<'a> {
+        StartupBackupManager::new(&self.guard_dir, self.keystore)
     }
 
     /// Mints a signed HMAC-SHA256 Preview approval token and persists its canonical manifest.
@@ -443,13 +490,284 @@ impl<'a> GuardEngine<'a> {
             }
         }
 
-        Ok(VerifiedExecutionToken::new(
+        Ok(VerifiedExecutionToken::new_storage(
             claims.token_id,
             claims.op,
             lock_res.effective_mode,
             manifest,
             claims.manifest_sha256,
             custom_clean_roots_active,
+        ))
+    }
+
+    /// Mints a signed `sd2.` HMAC-SHA256 Preview token for a user-scoped startup mutation.
+    pub fn mint_startup_preview_token(
+        &self,
+        manifest: StartupMutationManifest,
+        ttl_seconds: u64,
+        sandbox_active: bool,
+    ) -> Result<MintedPreviewToken, GuardError> {
+        if !(MIN_TOKEN_TTL_SECONDS..=MAX_TOKEN_TTL_SECONDS).contains(&ttl_seconds) {
+            return Err(GuardError::TokenMalformed(format!(
+                "ttl_seconds must be between {MIN_TOKEN_TTL_SECONDS} and {MAX_TOKEN_TTL_SECONDS}, got {ttl_seconds}"
+            )));
+        }
+
+        manifest.validate_invariants()?;
+        let manifest_sha256 = manifest.sha256_hex()?;
+        let lock_res = inspect_lock_mode(&self.guard_dir);
+
+        let (key, _status) = self.keystore.load_or_create_signing_key()?;
+        let mut id_bytes = [0u8; TOKEN_ID_BYTES];
+        getrandom::fill(&mut id_bytes).map_err(|err| {
+            GuardError::KeyStoreFailure(format!("failed to generate token_id: {err}"))
+        })?;
+        let token_id = encode_hex(&id_bytes);
+
+        let now_ms = current_epoch_ms();
+        let expires_ms = now_ms.saturating_add(ttl_seconds.saturating_mul(1000));
+
+        let claims = TokenClaims {
+            v: TOKEN_CLAIMS_VERSION,
+            token_id: token_id.clone(),
+            op: manifest.operation.clone(),
+            lock_mode: lock_res.effective_mode,
+            manifest_sha256: manifest_sha256.clone(),
+            issued_at_epoch_ms: now_ms,
+            expires_at_epoch_ms: expires_ms,
+        };
+
+        let claims_json = serde_json::to_vec(&claims).map_err(|err| {
+            GuardError::TokenMalformed(format!("failed to serialize token claims: {err}"))
+        })?;
+        let payload_hex = encode_hex(&claims_json);
+        let signing_input = format!("{TOKEN_PREFIX}.{payload_hex}");
+
+        let mut mac = HmacSha256::new_from_slice(key.as_bytes()).map_err(|err| {
+            GuardError::KeyStoreFailure(format!("failed to initialize HMAC: {err}"))
+        })?;
+        mac.update(signing_input.as_bytes());
+        let tag_hex = encode_hex(&mac.finalize().into_bytes());
+        let approval_token = format!("{signing_input}.{tag_hex}");
+
+        self.persist_pending_startup_manifest(&token_id, &manifest)?;
+
+        Ok(MintedPreviewToken {
+            approval_token,
+            token_id,
+            manifest_sha256,
+            issued_at_epoch_ms: now_ms,
+            expires_at_epoch_ms: expires_ms,
+            lock_mode: lock_res.effective_mode,
+            custom_clean_roots_active: sandbox_active,
+        })
+    }
+
+    /// Validates `LockMode::ElevatedMaintenance`, pre-mutation `audit.jsonl` integrity,
+    /// `sd2.` HMAC-SHA256 signature, TTL, `StartupMutationManifest` SHA-256, and `StartupScope::User`,
+    /// consuming the token atomically before returning a sealed `VerifiedExecutionToken`.
+    pub fn verify_and_mint_startup_execution_token(
+        &self,
+        approval_token: &str,
+        expected_manifest_sha256: &str,
+        confirm: bool,
+        sandbox_active: bool,
+    ) -> Result<VerifiedExecutionToken, GuardError> {
+        self.verify_and_mint_startup_execution_token_at(
+            approval_token,
+            expected_manifest_sha256,
+            confirm,
+            sandbox_active,
+            current_epoch_ms(),
+        )
+    }
+
+    /// Deterministic clock-injected variant of `verify_and_mint_startup_execution_token`.
+    pub fn verify_and_mint_startup_execution_token_at(
+        &self,
+        approval_token: &str,
+        expected_manifest_sha256: &str,
+        confirm: bool,
+        sandbox_active: bool,
+        now_epoch_ms: u64,
+    ) -> Result<VerifiedExecutionToken, GuardError> {
+        if !confirm {
+            return Err(GuardError::ConfirmationRequired(
+                "startup apply requests must include confirm=true".to_string(),
+            ));
+        }
+
+        // 1. Strict fail-closed lock mode check: MUST be ElevatedMaintenance.
+        let lock_res = resolve_lock_mode_strict(&self.guard_dir)?;
+        if !lock_res.effective_mode.allows_startup_apply() {
+            return Err(GuardError::LockModeBlocked(format!(
+                "lock mode '{}' blocks startup mutations; ElevatedMaintenance is required",
+                lock_res.effective_mode.as_str()
+            )));
+        }
+
+        // 2. Pre-mutation audit log integrity gate (exit code 10 before any mutation).
+        let audit_check = self.audit.verify_chain()?;
+        if !audit_check.valid {
+            return Err(GuardError::AuditChainCorrupted(
+                audit_check
+                    .failure_reason
+                    .unwrap_or_else(|| "audit log integrity check failed".to_string()),
+            ));
+        }
+
+        // 3. Parse token structure and verify constant-time HMAC-SHA256 signature.
+        let parts: Vec<&str> = approval_token.trim().split('.').collect();
+        if parts.len() != 3 || parts[0] != TOKEN_PREFIX {
+            return Err(GuardError::TokenMalformed(
+                "token must follow format 'sd2.<payload_hex>.<signature_hex>'".to_string(),
+            ));
+        }
+        let payload_hex = parts[1];
+        let sig_hex = parts[2];
+
+        let provided_sig = decode_hex(sig_hex).map_err(|_| {
+            GuardError::TokenMalformed("token signature is not valid hex".to_string())
+        })?;
+        if provided_sig.len() != 32 {
+            return Err(GuardError::TokenSignatureInvalid(
+                "token signature must be 32 bytes (HMAC-SHA256)".to_string(),
+            ));
+        }
+
+        let (key, _status) = self.keystore.load_or_create_signing_key()?;
+        let signing_input = format!("{TOKEN_PREFIX}.{payload_hex}");
+        let mut mac = HmacSha256::new_from_slice(key.as_bytes()).map_err(|err| {
+            GuardError::KeyStoreFailure(format!("failed to initialize HMAC: {err}"))
+        })?;
+        mac.update(signing_input.as_bytes());
+        let expected_sig = mac.finalize().into_bytes();
+
+        if !bool::from(expected_sig.as_slice().ct_eq(&provided_sig)) {
+            return Err(GuardError::TokenSignatureInvalid(
+                "HMAC-SHA256 signature verification failed".to_string(),
+            ));
+        }
+
+        // 4. Decode and validate claims.
+        let payload_bytes = decode_hex(payload_hex).map_err(|_| {
+            GuardError::TokenMalformed("token payload is not valid hex".to_string())
+        })?;
+        let claims: TokenClaims = serde_json::from_slice(&payload_bytes).map_err(|err| {
+            GuardError::TokenMalformed(format!("malformed token claims JSON: {err}"))
+        })?;
+
+        if claims.v != TOKEN_CLAIMS_VERSION {
+            return Err(GuardError::TokenMalformed(format!(
+                "unsupported token claims version {}",
+                claims.v
+            )));
+        }
+        if !is_valid_token_id(&claims.token_id) {
+            return Err(GuardError::TokenMalformed(
+                "token_id is not a valid 32-char lowercase hex identifier".to_string(),
+            ));
+        }
+        if !matches!(
+            claims.op.as_str(),
+            "startup.disable" | "startup.enable" | "startup.restore"
+        ) {
+            return Err(GuardError::TokenMalformed(format!(
+                "token operation '{}' is not a valid startup mutation command",
+                claims.op
+            )));
+        }
+
+        // 5. Expiry check.
+        if claims.expires_at_epoch_ms
+            > claims
+                .issued_at_epoch_ms
+                .saturating_add(MAX_TOKEN_TTL_SECONDS * 1000)
+        {
+            return Err(GuardError::TokenMalformed(
+                "token expires_at exceeds maximum allowed TTL".to_string(),
+            ));
+        }
+        if now_epoch_ms > claims.expires_at_epoch_ms {
+            return Err(GuardError::TokenExpired(format!(
+                "token '{}' expired at {} ms (now {} ms)",
+                claims.token_id, claims.expires_at_epoch_ms, now_epoch_ms
+            )));
+        }
+
+        // 6. Replay check prior to loading manifest.
+        let consumed_path = self.consumed_marker_path(&claims.token_id);
+        if consumed_path.exists() {
+            return Err(GuardError::TokenReplayed(format!(
+                "token '{}' has already been consumed",
+                claims.token_id
+            )));
+        }
+
+        // 7. Verify manifest_sha256 binding and startup invariants.
+        if !expected_manifest_sha256
+            .trim()
+            .eq_ignore_ascii_case(&claims.manifest_sha256)
+        {
+            return Err(GuardError::ManifestMismatch(
+                "provided manifest_sha256 does not match signed approval token".to_string(),
+            ));
+        }
+
+        let manifest = self.load_pending_startup_manifest(&claims.token_id)?;
+        let recomputed_sha = manifest.sha256_hex()?;
+        if recomputed_sha != claims.manifest_sha256 {
+            return Err(GuardError::ManifestMismatch(format!(
+                "computed startup manifest digest '{recomputed_sha}' does not match signed digest '{}'",
+                claims.manifest_sha256
+            )));
+        }
+        if manifest.operation != claims.op {
+            return Err(GuardError::ManifestMismatch(format!(
+                "startup manifest operation '{}' does not match token claims '{}'",
+                manifest.operation, claims.op
+            )));
+        }
+
+        // 8. Kernel-atomic single-use replay marker creation.
+        let consumed_dir = self.guard_dir.join("consumed");
+        fs::create_dir_all(&consumed_dir).map_err(|err| {
+            GuardError::KeyStoreFailure(format!(
+                "failed to create consumed token ledger '{}': {err}",
+                consumed_dir.display()
+            ))
+        })?;
+
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&consumed_path)
+        {
+            Ok(mut marker) => {
+                let _ = writeln!(marker, "{now_epoch_ms}");
+                let _ = marker.sync_data();
+            }
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                return Err(GuardError::TokenReplayed(format!(
+                    "token '{}' has already been consumed",
+                    claims.token_id
+                )));
+            }
+            Err(err) => {
+                return Err(GuardError::KeyStoreFailure(format!(
+                    "failed to persist consumed token marker '{}': {err}",
+                    consumed_path.display()
+                )));
+            }
+        }
+
+        Ok(VerifiedExecutionToken::new_startup(
+            claims.token_id,
+            claims.op,
+            lock_res.effective_mode,
+            manifest,
+            claims.manifest_sha256,
+            sandbox_active,
         ))
     }
 
@@ -462,8 +780,8 @@ impl<'a> GuardEngine<'a> {
         manifest_sha256: Option<String>,
     ) {
         let lock_res = inspect_lock_mode(&self.guard_dir);
-        let custom_active = std::env::var_os(crate::deny_zone::ENV_CUSTOM_CLEAN_ROOTS)
-            .is_some_and(|v| !v.is_empty());
+        let custom_active = std::env::var_os(ENV_CUSTOM_CLEAN_ROOTS).is_some_and(|v| !v.is_empty())
+            || std::env::var_os(ENV_CUSTOM_STARTUP_DIR).is_some_and(|v| !v.is_empty());
 
         let record = NewAuditRecord {
             timestamp_epoch_ms: current_epoch_ms(),
@@ -473,6 +791,8 @@ impl<'a> GuardEngine<'a> {
             custom_clean_roots_active: custom_active,
             token_id,
             manifest_sha256,
+            target_id: None,
+            backup_id: None,
             targets_attempted: 0,
             targets_deleted: 0,
             targets_skipped: 0,
@@ -487,6 +807,10 @@ impl<'a> GuardEngine<'a> {
 
     fn manifests_dir(&self) -> PathBuf {
         self.guard_dir.join("manifests")
+    }
+
+    fn startup_manifests_dir(&self) -> PathBuf {
+        self.guard_dir.join("startup_manifests")
     }
 
     fn consumed_marker_path(&self, token_id: &str) -> PathBuf {
@@ -532,6 +856,52 @@ impl<'a> GuardEngine<'a> {
         serde_json::from_slice(&bytes).map_err(|err| {
             GuardError::ManifestMismatch(format!(
                 "pending manifest for token '{token_id}' is corrupted: {err}"
+            ))
+        })
+    }
+
+    fn persist_pending_startup_manifest(
+        &self,
+        token_id: &str,
+        manifest: &StartupMutationManifest,
+    ) -> Result<(), GuardError> {
+        let dir = self.startup_manifests_dir();
+        fs::create_dir_all(&dir).map_err(|err| {
+            GuardError::KeyStoreFailure(format!(
+                "failed to create startup manifests directory '{}': {err}",
+                dir.display()
+            ))
+        })?;
+        prune_stale_manifests(&dir);
+
+        let path = dir.join(format!("{token_id}.json"));
+        let bytes = serde_json::to_vec(manifest).map_err(|err| {
+            GuardError::ManifestMismatch(format!("failed to serialize startup manifest: {err}"))
+        })?;
+        fs::write(&path, bytes).map_err(|err| {
+            GuardError::KeyStoreFailure(format!(
+                "failed to persist pending startup manifest '{}': {err}",
+                path.display()
+            ))
+        })?;
+        Ok(())
+    }
+
+    fn load_pending_startup_manifest(
+        &self,
+        token_id: &str,
+    ) -> Result<StartupMutationManifest, GuardError> {
+        let path = self
+            .startup_manifests_dir()
+            .join(format!("{token_id}.json"));
+        let bytes = fs::read(&path).map_err(|err| {
+            GuardError::ManifestMismatch(format!(
+                "pending startup manifest for token '{token_id}' is missing or unreadable: {err}"
+            ))
+        })?;
+        serde_json::from_slice(&bytes).map_err(|err| {
+            GuardError::ManifestMismatch(format!(
+                "pending startup manifest for token '{token_id}' is corrupted: {err}"
             ))
         })
     }

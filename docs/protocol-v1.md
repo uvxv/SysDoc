@@ -23,28 +23,39 @@ SysDoc splits its runtime into a **headless Rust system engine (`sysdoc-cli`)** 
 
 ## 2. Engine Invocation Modes (`sysdoc-cli`)
 
-All invocation modes normalize into a canonical `RequestEnvelope` and execute through the same stateless dispatcher (`dispatch::handle_raw_bytes`), allowing a future session-scoped `serve` mode to reuse the exact same request/response schema over an NDJSON loop.
+All invocation modes normalize into a canonical `RequestEnvelope` and execute through the same dispatcher (`dispatch::handle_raw_bytes`), supporting both stateless one-shot execution and a warm session-scoped `serve` worker loop over NDJSON pipes.
 
-1. **Pipe NDJSON mode (canonical machine interface):**
+1. **Session-scoped NDJSON worker mode (Phase 3A):**
+   ```text
+   sysdoc-cli serve
+   ```
+   - Keeps `sysinfo::System` warm in memory across requests so consecutive `system.info` / `system.processes` polls avoid repeated ~200 ms cold-start CPU sampling sleeps.
+   - Reads `\n` / `\r\n`-delimited NDJSON frames up to `MAX_REQUEST_BYTES` (`1_048_576` bytes) per line; oversized or malformed lines return structured errors and drain cleanly without crashing the session.
+   - Flushes one compact NDJSON `ResponseEnvelope` line per request and exits `0` cleanly on `session.shutdown` or `stdin` EOF. (`--pretty` is rejected in `serve` mode with exit code `2`.)
+2. **Pipe NDJSON one-shot mode:**
    ```text
    sysdoc-cli --stdin
    ```
    *(Also selected automatically when `stdin` is non-interactive and no `--request-json` or subcommand is passed.)*
-2. **Inline JSON mode:**
+3. **Inline JSON mode:**
    ```text
    sysdoc-cli --request-json '{"protocol_version":1,"request_id":"req-1","command":"capabilities","arguments":{}}'
    ```
-3. **Subcommand-to-request adapters:**
+4. **Subcommand-to-request adapters:**
    - `sysdoc-cli capabilities [--request-id <ID>]`
    - `sysdoc-cli system-info [--request-id <ID>] [--no-cpu-sample]`
-   - `sysdoc-cli system-processes [--request-id <ID>] [--limit <N>] [--sort-by <SORT>] [--name-contains <STR>] [--no-cpu-sample]`
+   - `sysdoc-cli system-processes [--request-id <ID>] [--limit <N>] [--sort-by <SORT>] [--name-contains <STR>] [--status <STATUS>] [--min-cpu-percent <PCT>] [--min-memory-bytes <BYTES>] [--no-cpu-sample]`
    - `sysdoc-cli guard-status [--request-id <ID>]`
    - `sysdoc-cli audit-verify [--request-id <ID>]`
    - `sysdoc-cli audit-list [--limit <N>] [--request-id <ID>]`
    - `sysdoc-cli storage-analyze [--path <DIR>] [--max-depth <N>] [--top-n <N>] [--max-entries <N>] [--request-id <ID>]`
    - `sysdoc-cli storage-preview [--category <CAT>] [--min-age-seconds <S>] [--max-candidates <N>] [--ttl-seconds <S>] [--request-id <ID>]`
    - `sysdoc-cli storage-apply --approval-token <TOK> --manifest-sha256 <HASH> [--confirm] [--request-id <ID>]`
-4. **Debugging flags (manual inspection only):**
+   - `sysdoc-cli startup-list [--scope <user|system|all>] [--state <enabled|disabled|unknown|all>] [--modifiable-only] [--request-id <ID>]`
+   - `sysdoc-cli startup-preview --action <disable|enable|restore> [--entry-id <ID>] [--backup-id <ID>] [--ttl-seconds <S>] [--request-id <ID>]`
+   - `sysdoc-cli startup-apply --approval-token <TOK> --manifest-sha256 <HASH> [--confirm] [--request-id <ID>]`
+   - `sysdoc-cli startup-backups [--limit <N>] [--entry-id <ID>] [--request-id <ID>]`
+5. **Debugging flags (manual one-shot inspection only):**
    - `--pretty`: Pretty-prints JSON output on `stdout` (Python clients must not use `--pretty`).
    - `--log-level <error|warn|info|debug|trace>` (or `SYSDOC_LOG`): Controls `stderr` logging verbosity.
 
@@ -63,7 +74,7 @@ All invocation modes normalize into a canonical `RequestEnvelope` and execute th
 ```
 - `protocol_version` (`u32`, required): Must be `1`.
 - `request_id` (`string`, required): Non-empty correlation ID, max 128 Unicode scalar characters.
-- `command` (`string`, required): `"capabilities"`, `"system.info"`, `"system.processes"`, `"guard.status"`, `"audit.verify"`, `"audit.list"`, `"storage.analyze"`, `"storage.preview"`, or `"storage.apply"`.
+- `command` (`string`, required): One of `"capabilities"`, `"system.info"`, `"system.processes"`, `"session.shutdown"`, `"guard.status"`, `"audit.verify"`, `"audit.list"`, `"storage.analyze"`, `"storage.preview"`, `"storage.apply"`, `"startup.list"`, `"startup.preview"`, `"startup.apply"`, or `"startup.backups"`.
 - `arguments` (`object`, optional, defaults to `{}`): Command-specific parameters.
 
 ### Success Response Envelope
@@ -200,7 +211,10 @@ Every Protocol v1 response uses `"status": "success" | "error"` as its canonical
   - `limit` (`u32`, optional, default `50`, valid range `1..=1000`)
   - `sort_by` (`string`, optional, default `"memory_desc"`; one of `"memory_desc"`, `"cpu_desc"`, `"pid_asc"`, `"name_asc"`)
   - `name_contains` (`string | null`, optional, default `null`; case-insensitive Unicode substring filter, max 256 Unicode scalar characters)
-  - `sample_cpu_usage` (`bool`, optional, default `true`): When `true`, performs a **two-snapshot refresh separated by `sysinfo::MINIMUM_CPU_UPDATE_INTERVAL`** (~200 ms) so per-process CPU metrics reflect active usage rather than initial zero ticks.
+  - `status` (`string | null`, optional, default `null`; case-insensitive status filter: `"running"`/`"run"`, `"sleeping"`/`"sleep"`/`"disk_sleep"`, `"idle"`, `"stopped"`/`"stop"`/`"suspended"`, `"zombie"`, `"dead"`, `"tracing"`, `"parked"`, `"lock_blocked"`, `"wakekill"`, `"waking"`, `"unknown"`)
+  - `min_cpu_percent` (`f32 | null`, optional, default `null`; finite value in `0.0..=100.0`)
+  - `min_memory_bytes` (`u64 | null`, optional, default `null`; filters `memory_rss_bytes >= min_memory_bytes`)
+  - `sample_cpu_usage` (`bool`, optional, default `true`): When `true`, performs a two-snapshot refresh separated by `sysinfo::MINIMUM_CPU_UPDATE_INTERVAL` (~200 ms) on cold start or reuses the warm `serve` session baseline immediately.
 - **Per-process field semantics:**
   - `cpu_usage_percent`: Normalized to **`0.0..=100.0` across all logical cores** (`(raw_sysinfo_cpu / logical_core_count.max(1)).clamp(0.0, 100.0)`), matching the `0.0..=100.0` scale of `cpu.global_usage_percent`. Serialized as `null` when `sample_cpu_usage: false`.
   - `user_id`: OS-native user identifier string — a Windows Security Identifier (SID, e.g., `"S-1-5-21-..."`) on Windows, or a numeric UID string (e.g., `"1000"`) on Linux and macOS. Serialized as `null` when restricted or unavailable.
@@ -209,6 +223,7 @@ Every Protocol v1 response uses `"status": "success" | "error"` as its canonical
 ```json
 {
   "total_process_count": 184,
+  "matched_process_count": 42,
   "returned_process_count": 1,
   "processes": [
     {
@@ -248,7 +263,7 @@ Defined identically in `crates/sysdoc-protocol/src/exit_codes.rs` and `python/sy
 | `5` | `UNKNOWN_COMMAND` | `UNKNOWN_COMMAND` | `command` is not a recognized Protocol v1 command. |
 | `6` | `INVALID_ARGUMENTS` | `INVALID_ARGUMENTS` | Command `arguments` violate type, unknown-field, or range constraints. |
 | `7` | `EXECUTION_ERROR` | `PROVIDER_ERROR`, `INTERNAL_ERROR` | Runtime inspection failure inside the platform provider or I/O transport. |
-| `8` | `POLICY_DENIED` | `LOCK_MODE_BLOCKED`, `DENY_ZONE_VIOLATION`, `UNSAFE_TARGET`, `CONFIRMATION_REQUIRED` | Guard blocked operation due to lock mode, deny-zone boundary, symlink/reparse target, or missing confirmation. |
+| `8` | `POLICY_DENIED` | `LOCK_MODE_BLOCKED`, `POLICY_DENIED`, `DENY_ZONE_VIOLATION`, `UNSAFE_TARGET`, `CONFIRMATION_REQUIRED` | Guard blocked operation due to lock mode, non-user/read-only startup scope, deny-zone boundary, symlink/reparse target, TOCTOU/backup integrity failure, or missing confirmation. |
 | `9` | `TOKEN_INVALID` | `TOKEN_MALFORMED`, `TOKEN_SIGNATURE_INVALID`, `TOKEN_EXPIRED`, `TOKEN_REPLAYED`, `MANIFEST_MISMATCH` | Approval token failed structure, constant-time HMAC-SHA256, TTL, single-use replay, or manifest digest verification. |
 | `10` | `AUDIT_ERROR` | `AUDIT_CHAIN_CORRUPTED`, `AUDIT_WRITE_FAILED` | Hash-chained JSONL audit log failed integrity verification or atomic append. |
 
@@ -280,3 +295,28 @@ Defined identically in `crates/sysdoc-protocol/src/exit_codes.rs` and `python/sy
 ### F. `storage.apply`
 - **Arguments:** `{ "approval_token": string, "manifest_sha256": string, "confirm": bool, "targets"?: ManifestTarget[] }` (`deny_unknown_fields`)
 - **Behavior:** Fails closed unless `confirm == true`, lock mode permits mutations, existing audit chain passes verification, constant-time HMAC-SHA256 verification succeeds, token is unexpired, manifest SHA-256 matches, all targets pass `DenyZonePolicy`, and kernel-atomic `create_new(true)` replay marker `<guard_dir>/consumed/<token_id>.used` succeeds. Performs component-wise pre-delete symlink/reparse & `size_bytes`/`modified_epoch_ms` TOCTOU re-validation, deletes regular files first and empty directories deepest-first (never `remove_dir_all`), post-verifies deletion, and appends a file-locked (`std::fs::File::lock`) hash-chained audit record.
+
+---
+
+## 7. Phase 3 Commands (Session Control & Safe User-Scoped Startup Management)
+
+### A. `session.shutdown`
+- **Arguments:** `{}` (`deny_unknown_fields`)
+- **Returns:** `{ "shutting_down": true }` and terminates the active `sysdoc-cli serve` session cleanly with exit code `0`.
+
+### B. `startup.list`
+- **Arguments:** `{ "scope"?: "user" | "system" | "all", "state"?: "enabled" | "disabled" | "unknown" | "all", "modifiable_only"?: bool }` (`deny_unknown_fields`)
+- **Returns:** `{ sandbox_active, total_count, returned_count, modifiable_count, entries: StartupEntry[], availability_notes: AvailabilityNote[] }`.
+- Every `StartupEntry` exposes `entry_id` (`st-<16_hex>`), `name`, `scope` (`"user" | "system"`), `kind`, `state` (`"enabled" | "disabled" | "unknown"`), `command`, `location`, `modifiable`, `unmodifiable_reason` (e.g. `"system_scoped_read_only"`, `"symlink_target_read_only"`, `"systemd_unit_read_only"`, `"scheduled_task_read_only"`), `source_description`, `effect_summary`, and `content_sha256`.
+
+### C. `startup.preview`
+- **Arguments:** `{ "action": "disable" | "enable" | "restore", "entry_id"?: string, "backup_id"?: string, "ttl_seconds"?: 1..=900 (default 300) }` (`deny_unknown_fields`)
+- **Behavior:** Read-only. Rejects `StartupScope::System`, `modifiable == false`, symlink/reparse targets, or corrupted backups fail-closed with `POLICY_DENIED` (exit `8`) **without** minting a token. Mints `sd2.<claims_hex>.<hmac_sha256_hex>` bound to canonical `StartupMutationManifest` SHA-256 and reports `lock_mode_allows_apply` (`true` only when `lock_mode == "elevated_maintenance"`).
+
+### D. `startup.apply`
+- **Arguments:** `{ "approval_token": string, "manifest_sha256": string, "confirm"?: bool (default true) }` (`deny_unknown_fields`)
+- **Behavior:** Requires `LockMode::ElevatedMaintenance` (`Locked` and `Standard` fail closed with `LOCK_MODE_BLOCKED`, exit `8`), verifies `audit.jsonl` integrity chain before mutating (exit `10`), verifies constant-time `sd2.` HMAC-SHA256 + TTL + single-use replay marker (exit `9`), re-verifies TOCTOU `content_sha256` and symlink/deny-zone safety, writes and reads back an HMAC-SHA256 + SHA-256 authenticated backup snapshot under `<guard_dir>/backups/startup/<backup_id>.json` (`BackupReceipt`) **before** any OS edit (or verifies `VerifiedBackupSnapshot` and writes verbatim raw bytes on `restore`), post-verifies resulting state, and appends a hash-chained `audit.jsonl` record binding `target_id` and `backup_id`.
+
+### E. `startup.backups`
+- **Arguments:** `{ "limit"?: 1..=200 (default 50), "entry_id"?: string }` (`deny_unknown_fields`)
+- **Returns:** `{ backups_dir, total_backups, returned_backups, backups }` (newest first), verifying both `snapshot_hmac_sha256` and `payload_sha256` on each snapshot (`checksum_valid: bool`, `corrupt_reason: string | null`).

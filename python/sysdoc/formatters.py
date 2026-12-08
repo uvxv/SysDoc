@@ -7,6 +7,10 @@ from sysdoc.protocol import (
     AuditVerifyData,
     CapabilitiesData,
     GuardStatusData,
+    StartupApplyData,
+    StartupBackupsData,
+    StartupListData,
+    StartupPreviewData,
     StorageAnalyzeData,
     StorageApplyData,
     StoragePreviewData,
@@ -145,11 +149,14 @@ def format_system_info(info: SystemInfoData) -> str:
 
 def format_system_processes(snapshot: SystemProcessesData) -> str:
     """Render a process snapshot table safely across Unicode names and optional metrics."""
+    count_desc = (
+        f"{snapshot.returned_process_count} of {snapshot.matched_process_count} matched / "
+        f"{snapshot.total_process_count} total"
+        if snapshot.matched_process_count != snapshot.total_process_count
+        else f"{snapshot.returned_process_count} of {snapshot.total_process_count} total"
+    )
     lines = [
-        (
-            f"Processes (showing {snapshot.returned_process_count} of "
-            f"{snapshot.total_process_count} total)"
-        ),
+        f"Processes (showing {count_desc})",
         "=" * 78,
         f"{'PID':>8}  {'CPU%':>6}  {'RSS':>10}  {'STATUS':<10}  {'NAME'}",
         f"{'-' * 8}  {'-' * 6}  {'-' * 10}  {'-' * 10}  {'-' * 28}",
@@ -253,10 +260,15 @@ def format_audit_list(report: AuditListData) -> str:
         lines.append("No audit entries recorded yet.")
         return "\n".join(lines)
     for entry in report.entries:
+        extra = ""
+        if entry.target_id:
+            extra += f"  target={entry.target_id}"
+        if entry.backup_id:
+            extra += f"  backup={entry.backup_id}"
         lines.append(
             f"seq={entry.sequence}  status={entry.status:<7}  op={entry.operation}  "
             f"mode={entry.lock_mode}  deleted={entry.targets_deleted}/{entry.targets_attempted}  "
-            f"reclaimed={format_bytes(entry.bytes_reclaimed)}"
+            f"reclaimed={format_bytes(entry.bytes_reclaimed)}{extra}"
         )
     return "\n".join(lines)
 
@@ -357,3 +369,143 @@ def _fmt_opt_bool(value: bool | None) -> str:
     if value is None:
         return "unknown"
     return "yes" if value else "no"
+
+
+# --- Phase 3 Monitor & Startup Formatters ---
+
+
+def format_monitor_tick(
+    iteration: int,
+    info: SystemInfoData,
+    procs: SystemProcessesData,
+) -> str:
+    """Render one live monitor frame combining CPU/memory telemetry and top processes."""
+    cpu_pct = (
+        f"{info.cpu.global_usage_percent:.1f}%"
+        if info.cpu.global_usage_percent is not None
+        else "N/A"
+    )
+    mem_pct = (
+        f"{info.memory.usage_percent:.1f}%" if info.memory.usage_percent is not None else "N/A"
+    )
+    header = (
+        f"[Tick #{iteration}] CPU: {cpu_pct}  |  RAM: {format_bytes(info.memory.used_bytes)} / "
+        f"{format_bytes(info.memory.total_bytes)} ({mem_pct})  |  "
+        f"Uptime: {format_duration_seconds(info.os.uptime_seconds)}"
+    )
+    return f"{header}\n{format_system_processes(procs)}"
+
+
+def format_startup_list(report: StartupListData) -> str:
+    """Render discovered user-scoped and system-scoped startup entries."""
+    sandbox_tag = " [SANDBOX]" if report.sandbox_active else ""
+    lines = [
+        (
+            f"Startup Entries{sandbox_tag} (showing {report.returned_count} of "
+            f"{report.total_count} total, {report.modifiable_count} modifiable)"
+        ),
+        "=" * 88,
+    ]
+    if not report.entries:
+        lines.append("No startup entries matched the filter criteria.")
+    else:
+        for item in report.entries:
+            mod_label = (
+                "modifiable"
+                if item.modifiable
+                else f"read-only ({item.unmodifiable_reason or 'restricted'})"
+            )
+            lines.extend(
+                [
+                    f"[{item.entry_id}] {item.name}  ({item.scope} | {item.state} | {mod_label})",
+                    f"  Kind    : {item.kind}",
+                    f"  Location: {item.location}",
+                    f"  Command : {item.command or 'N/A'}",
+                    f"  Source  : {item.source_description}",
+                    f"  Effect  : {item.effect_summary}",
+                ]
+            )
+
+    if report.availability_notes:
+        lines.append("")
+        lines.append("Availability Notes")
+        lines.append("------------------")
+        for note in report.availability_notes:
+            lines.append(f"- {note.field}: {note.reason}")
+
+    return "\n".join(lines)
+
+
+def format_startup_preview(preview: StartupPreviewData) -> str:
+    """Render dry-run startup mutation preview and signed approval token metadata."""
+    cur_state = preview.current_state or "absent"
+    apply_note = "yes" if preview.lock_mode_allows_apply else "no (requires elevated_maintenance)"
+    backup_note = "yes" if preview.will_create_backup else "no (restoring existing backup)"
+    lines = [
+        f"Startup Mutation Preview ({preview.action.upper()} - Dry-Run)",
+        "=" * 54,
+        f"Entry ID          : {preview.entry_id}",
+        f"Name              : {preview.name}",
+        f"Scope / Kind      : {preview.scope} / {preview.kind}",
+        f"Location          : {preview.location}",
+        f"State Transition  : {cur_state} -> {preview.proposed_state}",
+        f"Lock Mode         : {preview.lock_mode}",
+        f"Apply Permitted   : {apply_note}",
+        f"Sandbox Active    : {'yes' if preview.sandbox_active else 'no'}",
+        f"Backup Before Edit: {backup_note}",
+    ]
+    if preview.backup_id:
+        lines.append(f"Source Backup ID  : {preview.backup_id}")
+    lines.extend(
+        [
+            f"Summary           : {preview.diff_summary}",
+            f"Manifest SHA-256  : {preview.manifest_sha256}",
+            f"Approval Token    : {preview.approval_token}",
+            f"Expires Epoch ms  : {preview.expires_at_epoch_ms}",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def format_startup_apply(result: StartupApplyData) -> str:
+    """Render startup mutation execution outcome, backup receipt, and audit hash linkage."""
+    prev_state = result.previous_state or "absent"
+    lines = [
+        f"Startup Mutation Applied ({result.action.upper()})",
+        "=" * 44,
+        f"Status             : {result.status}",
+        f"Entry ID           : {result.entry_id} ({result.name})",
+        f"Location           : {result.location}",
+        f"State Transition   : {prev_state} -> {result.resulting_state}",
+        f"Lock Mode          : {result.lock_mode}",
+        f"Backup ID          : {result.backup_id}",
+        f"Backup Path        : {result.backup_path}",
+        f"Backup Verified    : {'yes' if result.backup_verified else 'NO'}",
+        f"Post-Check Verified: {'yes' if result.post_check_verified else 'NO'}",
+        f"Audit Sequence     : {result.audit_sequence}",
+        f"Audit Entry Hash   : {result.audit_entry_hash}",
+    ]
+    return "\n".join(lines)
+
+
+def format_startup_backups(report: StartupBackupsData) -> str:
+    """Render startup backup snapshots and cryptographic HMAC/SHA-256 integrity status."""
+    lines = [
+        f"Startup Backups (showing {report.returned_backups} of {report.total_backups})",
+        f"Directory: {report.backups_dir}",
+        "=" * 88,
+    ]
+    if not report.backups:
+        lines.append("No startup backups recorded yet.")
+        return "\n".join(lines)
+
+    for item in report.backups:
+        integrity = "VALID" if item.checksum_valid else "CORRUPT"
+        lines.append(
+            f"[{item.backup_id}] {integrity:<7}  entry={item.entry_id}  "
+            f"orig_state={item.original_state:<8}  name={item.name}"
+        )
+        lines.append(f"  Location: {item.location}")
+        if item.corrupt_reason:
+            lines.append(f"  Error   : {item.corrupt_reason}")
+    return "\n".join(lines)

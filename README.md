@@ -5,11 +5,11 @@ Cross-platform system utility and developer-environment manager built with a **h
 ## Architecture (5-Crate Graph + Python CLI)
 
 1. `crates/sysdoc-core`: Platform-independent domain models, traits, errors, and bounds policies (zero crypto dependencies).
-2. `crates/sysdoc-guard`: Security gate — sealed `VerifiedExecutionToken`, lock modes (`Locked`, `Standard`, `ElevatedMaintenance`), immutable deny-zones, HMAC-SHA256 Preview -> Apply tokens, atomic replay ledger, and `File::lock`-guarded hash-chained JSONL audit log.
-3. `crates/sysdoc-platform`: OS adapters isolated behind `#[cfg(target_os = "...")]` (`windows/`, `linux/`, `macos/`), read-only `walkdir` storage analyzer, and TOCTOU-revalidating token-gated storage cleaner.
-4. `crates/sysdoc-protocol`: Protocol v1 envelopes (`"status": "success" | "error"`), strict validation, and exit codes (`0`, `2..=10`).
-5. `crates/sysdoc-cli`: Headless Protocol v1 binary (`--stdin`, `--request-json`, subcommands, `stderr`-only logs).
-6. `python/sysdoc/`: Standard-library `engine_client.py` subprocess wrapper and `sysdoc` CLI.
+2. `crates/sysdoc-guard`: Security gate — sealed `VerifiedExecutionToken` & `BackupReceipt`, lock modes (`Locked`, `Standard`, `ElevatedMaintenance`), immutable deny-zones, HMAC-SHA256 Preview -> Apply `sd2.` tokens, atomic replay ledger, HMAC-authenticated startup backup snapshots, and `File::lock`-guarded hash-chained JSONL audit log.
+3. `crates/sysdoc-platform`: OS adapters isolated behind `#[cfg(target_os = "...")]` (`windows/`, `linux/`, `macos/`), warm session telemetry (`WarmTelemetrySession`), read-only `walkdir` storage analyzer, TOCTOU-revalidating storage cleaner, and cross-OS startup discovery + reversible user-scoped startup mutators.
+4. `crates/sysdoc-protocol`: Protocol v1 envelopes (`"status": "success" | "error"`), strict validation across 14 commands, and canonical exit codes (`0`, `2..=10`).
+5. `crates/sysdoc-cli`: Headless Protocol v1 binary supporting one-shot (`--stdin`, `--request-json`, subcommands) and session-scoped `serve` worker modes (`stderr`-only logs).
+6. `python/sysdoc/`: Standard-library `EngineClient` & `SessionEngineClient` subprocess wrappers and `sysdoc` CLI.
 
 ## Build & Run
 
@@ -22,10 +22,11 @@ python -m venv .venv
 # Windows: .venv\Scripts\python -m pip install -e ".[dev]"
 # Linux/macOS: .venv/bin/python -m pip install -e ".[dev]"
 
-# Phase 1 System Intelligence
+# Phase 1 & 3A System Intelligence + Live Monitor
 sysdoc capabilities
 sysdoc system info
-sysdoc system processes --limit 10 --sort cpu
+sysdoc system processes --limit 10 --sort cpu --status running
+sysdoc system monitor --interval 1.0 --iterations 5 --limit 10 --sort cpu
 
 # Phase 2 Guard, Audit & Safe Storage Maintenance
 sysdoc guard status
@@ -34,7 +35,17 @@ sysdoc audit list --limit 20
 sysdoc storage analyze . --max-depth 4 --top 10
 sysdoc storage clean --dry-run
 sysdoc storage clean --apply
+
+# Phase 3B/3C Startup Inspection & Reversible User-Scoped Edits (ElevatedMaintenance required for --apply)
+sysdoc startup list
+sysdoc startup disable <entry_id> --dry-run
+SYSDOC_LOCK_MODE=elevated_maintenance sysdoc startup disable <entry_id> --apply
+sysdoc startup enable <entry_id> --dry-run
+sysdoc startup backups
+SYSDOC_LOCK_MODE=elevated_maintenance sysdoc startup restore <backup_id> --apply
 ```
+
+See [`docs/protocol-v1.md`](docs/protocol-v1.md), [`docs/platform-notes.md`](docs/platform-notes.md), and [`docs/sysdoc-system-guide.md`](docs/sysdoc-system-guide.md) for complete protocol schemas, OS security boundaries, and operational workflows.
 
 ## Verification Gates
 
