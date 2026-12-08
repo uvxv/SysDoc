@@ -3,9 +3,9 @@ name: CI
 on:
   workflow_dispatch:
   push:
-    branches: ["phase3"]
+    branches: ["master"]
   pull_request:
-    branches: ["phase3"]
+    branches: ["master"]
 
 jobs:
   verify:
