@@ -1,0 +1,424 @@
+//! Stateless Protocol v1 request dispatcher (reusable by a future `serve` loop).
+
+use std::time::Instant;
+
+use sysdoc_core::{CoreError, SkippedApplyItem, StorageApplyReport};
+use sysdoc_guard::{
+    current_epoch_ms, resolve_active_clean_roots, AuditOutcomeStatus, GuardError, NewAuditRecord,
+    ENV_CUSTOM_CLEAN_ROOTS,
+};
+use sysdoc_platform::{
+    build_guard_engine, default_keystore, run_storage_preview, storage_mutator, PlatformRuntime,
+    StoragePreviewError,
+};
+use sysdoc_protocol::{
+    parse_and_validate_bytes, ExitCode, ProtocolErrorCode, ResponseEnvelope, StorageApplyArgs,
+    ValidatedCommand, ValidatedRequest, PROTOCOL_VERSION,
+};
+use tracing::{debug, warn};
+
+/// Executes a single raw JSON request payload against `runtime`.
+pub fn handle_raw_bytes(
+    runtime: &dyn PlatformRuntime,
+    raw_bytes: &[u8],
+) -> (ResponseEnvelope, ExitCode) {
+    let started = Instant::now();
+
+    let validated = match parse_and_validate_bytes(raw_bytes) {
+        Ok(req) => req,
+        Err(err) => {
+            let duration_ms = started.elapsed().as_millis() as u64;
+            let exit_code = err.code.exit_code();
+            warn!(code = ?err.code, "request validation failed: {}", err.message);
+            let resp = ResponseEnvelope::error(
+                err.request_id,
+                duration_ms,
+                err.code,
+                err.message,
+                err.details,
+                false,
+            );
+            return (resp, exit_code);
+        }
+    };
+
+    handle_validated_request(runtime, validated, started)
+}
+
+/// Executes a pre-validated Protocol v1 request against `runtime`.
+pub fn handle_validated_request(
+    runtime: &dyn PlatformRuntime,
+    request: ValidatedRequest,
+    started: Instant,
+) -> (ResponseEnvelope, ExitCode) {
+    let request_id = request.request_id;
+    debug!(request_id = %request_id, "dispatching protocol request");
+
+    match request.command {
+        ValidatedCommand::Capabilities(_) => {
+            let result = runtime
+                .capabilities(
+                    env!("CARGO_PKG_NAME"),
+                    env!("CARGO_PKG_VERSION"),
+                    PROTOCOL_VERSION,
+                )
+                .map(|mut caps| {
+                    caps.supported_commands = vec![
+                        "capabilities".to_string(),
+                        "system.info".to_string(),
+                        "system.processes".to_string(),
+                        "guard.status".to_string(),
+                        "audit.verify".to_string(),
+                        "audit.list".to_string(),
+                        "storage.analyze".to_string(),
+                        "storage.preview".to_string(),
+                        "storage.apply".to_string(),
+                    ];
+                    caps.feature_flags.guard_foundation = true;
+                    caps.feature_flags.storage_analyze = true;
+                    caps.feature_flags.storage_clean = true;
+                    caps.feature_flags.audit_chain = true;
+                    caps
+                })
+                .and_then(|data| serde_json::to_value(data).map_err(serialization_err));
+            wrap_core_result(request_id, started, result)
+        }
+        ValidatedCommand::SystemInfo(query) => {
+            let result = runtime
+                .system_info(&query)
+                .and_then(|data| serde_json::to_value(data).map_err(serialization_err));
+            wrap_core_result(request_id, started, result)
+        }
+        ValidatedCommand::SystemProcesses(query) => {
+            let result = runtime
+                .system_processes(&query)
+                .and_then(|data| serde_json::to_value(data).map_err(serialization_err));
+            wrap_core_result(request_id, started, result)
+        }
+        ValidatedCommand::StorageAnalyze(query) => {
+            let result = runtime
+                .analyze_storage(&query)
+                .and_then(|data| serde_json::to_value(data).map_err(serialization_err));
+            wrap_core_result(request_id, started, result)
+        }
+        ValidatedCommand::GuardStatus(_) => handle_guard_status(runtime, request_id, started),
+        ValidatedCommand::AuditVerify(_) => handle_audit_verify(runtime, request_id, started),
+        ValidatedCommand::AuditList(args) => {
+            handle_audit_list(runtime, request_id, args.limit, started)
+        }
+        ValidatedCommand::StoragePreview(query) => {
+            let keystore = default_keystore(runtime);
+            let engine = build_guard_engine(runtime, &keystore);
+            match run_storage_preview(runtime, &engine, &query) {
+                Ok(report) => {
+                    let result = serde_json::to_value(report).map_err(serialization_err);
+                    wrap_core_result(request_id, started, result)
+                }
+                Err(StoragePreviewError::Core(err)) => {
+                    wrap_core_result(request_id, started, Err(err))
+                }
+                Err(StoragePreviewError::Guard(err)) => wrap_guard_error(request_id, started, err),
+            }
+        }
+        ValidatedCommand::StorageApply(args) => {
+            handle_storage_apply(runtime, request_id, args, started)
+        }
+    }
+}
+
+fn handle_guard_status(
+    runtime: &dyn PlatformRuntime,
+    request_id: String,
+    started: Instant,
+) -> (ResponseEnvelope, ExitCode) {
+    let keystore = default_keystore(runtime);
+    let engine = build_guard_engine(runtime, &keystore);
+    let lock_res = engine.inspect_lock_mode();
+    let ks_status = engine.inspect_keystore();
+    let policy = engine.deny_zone_policy();
+    let deny_summary = policy.summary();
+    let audit_report = engine.audit().verify_chain();
+
+    let (clean_roots_val, custom_active, custom_error) =
+        match resolve_active_clean_roots(runtime, &policy) {
+            Ok((roots, active)) => {
+                let items: Vec<serde_json::Value> = roots
+                    .into_iter()
+                    .map(|r| {
+                        serde_json::json!({
+                            "category": r.category,
+                            "path": r.path.to_string_lossy().into_owned(),
+                            "exists": r.path.exists(),
+                        })
+                    })
+                    .collect();
+                (items, active, None)
+            }
+            Err(err) => {
+                let active =
+                    std::env::var_os(ENV_CUSTOM_CLEAN_ROOTS).is_some_and(|v| !v.is_empty());
+                (Vec::new(), active, Some(err.to_string()))
+            }
+        };
+
+    let audit_summary = match audit_report {
+        Ok(rep) => serde_json::json!({
+            "path": rep.audit_path,
+            "exists": rep.file_exists,
+            "chain_valid": rep.valid,
+            "entry_count": rep.entries_checked,
+            "last_sequence": rep.last_sequence,
+            "failure_reason": rep.failure_reason,
+        }),
+        Err(err) => serde_json::json!({
+            "path": engine.audit().audit_path().to_string_lossy().into_owned(),
+            "exists": engine.audit().audit_path().exists(),
+            "chain_valid": false,
+            "entry_count": 0,
+            "last_sequence": null,
+            "failure_reason": err.to_string(),
+        }),
+    };
+
+    let data = serde_json::json!({
+        "lock_mode": lock_res.effective_mode.as_str(),
+        "lock_mode_source": lock_res.source,
+        "config_valid": lock_res.config_valid,
+        "config_error": lock_res.config_error,
+        "mutations_permitted": lock_res.config_valid && lock_res.effective_mode.allows_storage_apply(),
+        "custom_clean_roots_active": custom_active,
+        "custom_clean_roots_error": custom_error,
+        "data_dir": engine.guard_dir().to_string_lossy().into_owned(),
+        "keystore": ks_status,
+        "audit_log": audit_summary,
+        "deny_zones": deny_summary,
+        "allowlisted_clean_roots": clean_roots_val,
+    });
+
+    let duration_ms = started.elapsed().as_millis() as u64;
+    (
+        ResponseEnvelope::success(request_id, duration_ms, data),
+        ExitCode::Ok,
+    )
+}
+
+fn handle_audit_verify(
+    runtime: &dyn PlatformRuntime,
+    request_id: String,
+    started: Instant,
+) -> (ResponseEnvelope, ExitCode) {
+    let keystore = default_keystore(runtime);
+    let engine = build_guard_engine(runtime, &keystore);
+    match engine.audit().verify_chain() {
+        Ok(report) => {
+            let result = serde_json::to_value(report).map_err(serialization_err);
+            wrap_core_result(request_id, started, result)
+        }
+        Err(guard_err) => wrap_guard_error(request_id, started, guard_err),
+    }
+}
+
+fn handle_audit_list(
+    runtime: &dyn PlatformRuntime,
+    request_id: String,
+    limit: u32,
+    started: Instant,
+) -> (ResponseEnvelope, ExitCode) {
+    let keystore = default_keystore(runtime);
+    let engine = build_guard_engine(runtime, &keystore);
+    match engine.audit().list_recent(limit) {
+        Ok((total_entries, entries)) => {
+            let data = serde_json::json!({
+                "audit_path": engine.audit().audit_path().to_string_lossy().into_owned(),
+                "total_entries": total_entries,
+                "returned_entries": entries.len(),
+                "entries": entries,
+            });
+            let duration_ms = started.elapsed().as_millis() as u64;
+            (
+                ResponseEnvelope::success(request_id, duration_ms, data),
+                ExitCode::Ok,
+            )
+        }
+        Err(guard_err) => wrap_guard_error(request_id, started, guard_err),
+    }
+}
+
+fn handle_storage_apply(
+    runtime: &dyn PlatformRuntime,
+    request_id: String,
+    args: StorageApplyArgs,
+    started: Instant,
+) -> (ResponseEnvelope, ExitCode) {
+    let keystore = default_keystore(runtime);
+    let engine = build_guard_engine(runtime, &keystore);
+
+    let verified_token = match engine.verify_and_mint_execution_token(
+        &args.approval_token,
+        &args.manifest_sha256,
+        "storage.clean",
+        args.confirm,
+        args.targets,
+    ) {
+        Ok(tok) => tok,
+        Err(guard_err) => {
+            let code = ProtocolErrorCode::from(&guard_err);
+            if !matches!(
+                code,
+                ProtocolErrorCode::AuditChainCorrupted | ProtocolErrorCode::AuditWriteFailed
+            ) {
+                engine.record_denied_attempt(
+                    &request_id,
+                    "storage.clean",
+                    None,
+                    Some(args.manifest_sha256),
+                );
+            }
+            return wrap_guard_error(request_id, started, guard_err);
+        }
+    };
+
+    let token_id = verified_token.token_id().to_string();
+    let manifest_sha256 = verified_token.manifest_sha256().to_string();
+    let lock_mode = verified_token.lock_mode();
+    let custom_active = verified_token.custom_clean_roots_active();
+
+    let mutator = storage_mutator(runtime);
+    let exec = match mutator.apply_storage_cleanup(verified_token) {
+        Ok(res) => res,
+        Err(guard_err) => {
+            let _ = engine.audit().append_entry(NewAuditRecord {
+                timestamp_epoch_ms: current_epoch_ms(),
+                request_id: request_id.clone(),
+                operation: "storage.clean".to_string(),
+                lock_mode,
+                custom_clean_roots_active: custom_active,
+                token_id: Some(token_id),
+                manifest_sha256: Some(manifest_sha256),
+                targets_attempted: 0,
+                targets_deleted: 0,
+                targets_skipped: 0,
+                bytes_reclaimed: 0,
+                status: AuditOutcomeStatus::Failed,
+            });
+            return wrap_guard_error(request_id, started, guard_err);
+        }
+    };
+
+    let outcome_status = if exec.targets_skipped > 0 {
+        AuditOutcomeStatus::Partial
+    } else {
+        AuditOutcomeStatus::Applied
+    };
+    let status_str = match outcome_status {
+        AuditOutcomeStatus::Partial => "partial",
+        AuditOutcomeStatus::Applied => "applied",
+        AuditOutcomeStatus::Denied => "denied",
+        AuditOutcomeStatus::Failed => "failed",
+    };
+
+    let audit_entry = match engine.audit().append_entry(NewAuditRecord {
+        timestamp_epoch_ms: current_epoch_ms(),
+        request_id: request_id.clone(),
+        operation: "storage.clean".to_string(),
+        lock_mode,
+        custom_clean_roots_active: custom_active,
+        token_id: Some(token_id.clone()),
+        manifest_sha256: Some(manifest_sha256.clone()),
+        targets_attempted: exec.targets_attempted,
+        targets_deleted: exec.targets_deleted,
+        targets_skipped: exec.targets_skipped,
+        bytes_reclaimed: exec.bytes_reclaimed,
+        status: outcome_status,
+    }) {
+        Ok(entry) => entry,
+        Err(audit_err) => return wrap_guard_error(request_id, started, audit_err),
+    };
+
+    let report = StorageApplyReport {
+        lock_mode: lock_mode.as_str().to_string(),
+        custom_clean_roots_active: custom_active,
+        token_id,
+        manifest_sha256,
+        status: status_str.to_string(),
+        targets_attempted: exec.targets_attempted,
+        targets_deleted: exec.targets_deleted,
+        targets_skipped: exec.targets_skipped,
+        bytes_reclaimed: exec.bytes_reclaimed,
+        post_check_verified: exec.post_check_verified,
+        skipped_items: exec
+            .skipped_items
+            .into_iter()
+            .map(|s| SkippedApplyItem {
+                path: s.path,
+                reason: s.reason,
+            })
+            .collect(),
+        audit_sequence: audit_entry.sequence,
+        audit_entry_hash: audit_entry.entry_hash,
+    };
+
+    let result = serde_json::to_value(report).map_err(serialization_err);
+    wrap_core_result(request_id, started, result)
+}
+
+fn wrap_core_result(
+    request_id: String,
+    started: Instant,
+    result: Result<serde_json::Value, CoreError>,
+) -> (ResponseEnvelope, ExitCode) {
+    let duration_ms = started.elapsed().as_millis() as u64;
+    match result {
+        Ok(data) => (
+            ResponseEnvelope::success(request_id, duration_ms, data),
+            ExitCode::Ok,
+        ),
+        Err(CoreError::InvalidQuery(msg)) => (
+            ResponseEnvelope::error(
+                Some(request_id),
+                duration_ms,
+                ProtocolErrorCode::InvalidArguments,
+                msg,
+                None,
+                false,
+            ),
+            ExitCode::InvalidArguments,
+        ),
+        Err(CoreError::ProviderFailure(msg)) => (
+            ResponseEnvelope::error(
+                Some(request_id),
+                duration_ms,
+                ProtocolErrorCode::ProviderError,
+                msg,
+                None,
+                true,
+            ),
+            ExitCode::ExecutionError,
+        ),
+    }
+}
+
+fn wrap_guard_error(
+    request_id: String,
+    started: Instant,
+    err: GuardError,
+) -> (ResponseEnvelope, ExitCode) {
+    let duration_ms = started.elapsed().as_millis() as u64;
+    let code = ProtocolErrorCode::from(&err);
+    let exit_code = code.exit_code();
+    (
+        ResponseEnvelope::error(
+            Some(request_id),
+            duration_ms,
+            code,
+            err.to_string(),
+            None,
+            false,
+        ),
+        exit_code,
+    )
+}
+
+fn serialization_err(err: serde_json::Error) -> CoreError {
+    CoreError::ProviderFailure(format!("failed to serialize response data: {err}"))
+}

@@ -1,0 +1,455 @@
+//! Strict Protocol v1 request parsing and validation.
+
+use std::collections::BTreeSet;
+
+use serde_json::Value;
+use thiserror::Error;
+
+use crate::commands::{
+    AuditListArgs, AuditVerifyArgs, CapabilitiesArgs, GuardStatusArgs, StorageAnalyzeArgs,
+    StorageApplyArgs, StoragePreviewArgs, SystemInfoArgs, SystemProcessesArgs, ValidatedCommand,
+    ValidatedRequest,
+};
+use crate::envelope::{MAX_REQUEST_BYTES, MAX_REQUEST_ID_CHARS, PROTOCOL_VERSION};
+use crate::exit_codes::ProtocolErrorCode;
+use sysdoc_core::{
+    validate_audit_list_limit, validate_process_query, validate_storage_analyze_query,
+    validate_storage_preview_query, ProcessQuery, StorageAnalyzeQuery, StoragePreviewQuery,
+};
+
+/// Structured validation failure preserving best-effort `request_id` correlation.
+#[derive(Debug, Error, Clone, PartialEq)]
+#[error("{message}")]
+pub struct ValidationError {
+    pub code: ProtocolErrorCode,
+    pub message: String,
+    pub request_id: Option<String>,
+    pub details: Option<Value>,
+}
+
+impl ValidationError {
+    fn new(
+        code: ProtocolErrorCode,
+        message: impl Into<String>,
+        request_id: Option<String>,
+        details: Option<Value>,
+    ) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            request_id,
+            details,
+        }
+    }
+}
+
+/// Parses and strictly validates raw request bytes into a `ValidatedRequest`.
+pub fn parse_and_validate_bytes(raw_bytes: &[u8]) -> Result<ValidatedRequest, ValidationError> {
+    if raw_bytes.len() > MAX_REQUEST_BYTES {
+        return Err(ValidationError::new(
+            ProtocolErrorCode::PayloadTooLarge,
+            format!(
+                "Request payload exceeds maximum size of {MAX_REQUEST_BYTES} bytes (received {} bytes)",
+                raw_bytes.len()
+            ),
+            None,
+            Some(serde_json::json!({
+                "max_bytes": MAX_REQUEST_BYTES,
+                "received_bytes": raw_bytes.len()
+            })),
+        ));
+    }
+
+    let raw_str = std::str::from_utf8(raw_bytes).map_err(|err| {
+        ValidationError::new(
+            ProtocolErrorCode::MalformedJson,
+            format!("Request payload is not valid UTF-8: {err}"),
+            None,
+            None,
+        )
+    })?;
+
+    parse_and_validate_str(raw_str)
+}
+
+/// Parses and strictly validates a UTF-8 request string into a `ValidatedRequest`.
+pub fn parse_and_validate_str(raw: &str) -> Result<ValidatedRequest, ValidationError> {
+    if raw.len() > MAX_REQUEST_BYTES {
+        return Err(ValidationError::new(
+            ProtocolErrorCode::PayloadTooLarge,
+            format!(
+                "Request payload exceeds maximum size of {MAX_REQUEST_BYTES} bytes (received {} bytes)",
+                raw.len()
+            ),
+            None,
+            Some(serde_json::json!({
+                "max_bytes": MAX_REQUEST_BYTES,
+                "received_bytes": raw.len()
+            })),
+        ));
+    }
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ValidationError::new(
+            ProtocolErrorCode::InvalidRequest,
+            "Request payload is empty; expected a Protocol v1 JSON object",
+            None,
+            None,
+        ));
+    }
+
+    let root: Value = serde_json::from_str(trimmed).map_err(|err| {
+        ValidationError::new(
+            ProtocolErrorCode::MalformedJson,
+            format!("Malformed JSON request: {err}"),
+            None,
+            None,
+        )
+    })?;
+
+    let obj = root.as_object().ok_or_else(|| {
+        ValidationError::new(
+            ProtocolErrorCode::InvalidRequest,
+            "Request envelope must be a JSON object",
+            None,
+            None,
+        )
+    })?;
+
+    let best_effort_id = extract_valid_request_id(obj.get("request_id"));
+
+    let allowed_keys: BTreeSet<&str> = ["protocol_version", "request_id", "command", "arguments"]
+        .into_iter()
+        .collect();
+    for key in obj.keys() {
+        if !allowed_keys.contains(key.as_str()) {
+            return Err(ValidationError::new(
+                ProtocolErrorCode::InvalidRequest,
+                format!("Unknown request envelope field '{key}'"),
+                best_effort_id,
+                Some(serde_json::json!({ "unknown_field": key })),
+            ));
+        }
+    }
+
+    validate_protocol_version(obj.get("protocol_version"), &best_effort_id)?;
+
+    let request_id = best_effort_id.ok_or_else(|| {
+        ValidationError::new(
+            ProtocolErrorCode::InvalidRequest,
+            format!(
+                "Field 'request_id' is required and must be a non-empty string (max {MAX_REQUEST_ID_CHARS} characters)"
+            ),
+            None,
+            None,
+        )
+    })?;
+
+    let command_name = obj
+        .get("command")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ValidationError::new(
+                ProtocolErrorCode::InvalidRequest,
+                "Field 'command' is required and must be a non-empty string",
+                Some(request_id.clone()),
+                None,
+            )
+        })?;
+
+    let args_value = match obj.get("arguments") {
+        None => Value::Object(serde_json::Map::new()),
+        Some(v) if v.is_object() => v.clone(),
+        Some(_) => {
+            return Err(ValidationError::new(
+                ProtocolErrorCode::InvalidArguments,
+                "Field 'arguments' must be a JSON object when provided",
+                Some(request_id),
+                Some(serde_json::json!({ "command": command_name })),
+            ));
+        }
+    };
+
+    let command = validate_command_and_args(command_name, args_value, &request_id)?;
+
+    Ok(ValidatedRequest {
+        request_id,
+        command,
+    })
+}
+
+fn validate_protocol_version(
+    version_value: Option<&Value>,
+    best_effort_id: &Option<String>,
+) -> Result<(), ValidationError> {
+    let version = match version_value {
+        None => {
+            return Err(ValidationError::new(
+                ProtocolErrorCode::InvalidRequest,
+                "Field 'protocol_version' is required",
+                best_effort_id.clone(),
+                None,
+            ));
+        }
+        Some(v) => v.as_u64().ok_or_else(|| {
+            ValidationError::new(
+                ProtocolErrorCode::InvalidRequest,
+                "Field 'protocol_version' must be a positive integer",
+                best_effort_id.clone(),
+                None,
+            )
+        })?,
+    };
+
+    if version != u64::from(PROTOCOL_VERSION) {
+        return Err(ValidationError::new(
+            ProtocolErrorCode::UnsupportedProtocolVersion,
+            format!(
+                "Unsupported protocol_version {version}; only protocol_version {PROTOCOL_VERSION} is supported"
+            ),
+            best_effort_id.clone(),
+            Some(serde_json::json!({
+                "requested_version": version,
+                "supported_versions": [PROTOCOL_VERSION]
+            })),
+        ));
+    }
+
+    Ok(())
+}
+
+fn validate_command_and_args(
+    command_name: &str,
+    args_value: Value,
+    request_id: &str,
+) -> Result<ValidatedCommand, ValidationError> {
+    match command_name {
+        "capabilities" => {
+            let parsed: CapabilitiesArgs = serde_json::from_value(args_value)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            Ok(ValidatedCommand::Capabilities(parsed))
+        }
+        "system.info" => {
+            let parsed: SystemInfoArgs = serde_json::from_value(args_value)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            Ok(ValidatedCommand::SystemInfo(parsed.into()))
+        }
+        "system.processes" => {
+            let parsed: SystemProcessesArgs = serde_json::from_value(args_value)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            let query: ProcessQuery = parsed.into();
+            validate_process_query(&query)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            Ok(ValidatedCommand::SystemProcesses(query))
+        }
+        "guard.status" => {
+            let parsed: GuardStatusArgs = serde_json::from_value(args_value)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            Ok(ValidatedCommand::GuardStatus(parsed))
+        }
+        "audit.verify" => {
+            let parsed: AuditVerifyArgs = serde_json::from_value(args_value)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            Ok(ValidatedCommand::AuditVerify(parsed))
+        }
+        "audit.list" => {
+            let parsed: AuditListArgs = serde_json::from_value(args_value)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            validate_audit_list_limit(parsed.limit)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            Ok(ValidatedCommand::AuditList(parsed))
+        }
+        "storage.analyze" => {
+            let parsed: StorageAnalyzeArgs = serde_json::from_value(args_value)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            let query: StorageAnalyzeQuery = parsed.into();
+            validate_storage_analyze_query(&query)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            Ok(ValidatedCommand::StorageAnalyze(query))
+        }
+        "storage.preview" => {
+            let parsed: StoragePreviewArgs = serde_json::from_value(args_value)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            let query: StoragePreviewQuery = parsed.into();
+            validate_storage_preview_query(&query)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            Ok(ValidatedCommand::StoragePreview(query))
+        }
+        "storage.apply" => {
+            let parsed: StorageApplyArgs = serde_json::from_value(args_value)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            if parsed.approval_token.trim().is_empty() {
+                return Err(invalid_args_err(
+                    command_name,
+                    request_id,
+                    "approval_token must be non-empty".to_string(),
+                ));
+            }
+            if parsed.manifest_sha256.trim().is_empty() {
+                return Err(invalid_args_err(
+                    command_name,
+                    request_id,
+                    "manifest_sha256 must be non-empty".to_string(),
+                ));
+            }
+            Ok(ValidatedCommand::StorageApply(parsed))
+        }
+        unknown => Err(ValidationError::new(
+            ProtocolErrorCode::UnknownCommand,
+            format!("Unknown protocol command '{unknown}'"),
+            Some(request_id.to_string()),
+            Some(serde_json::json!({
+                "command": unknown,
+                "supported_commands": [
+                    "capabilities",
+                    "system.info",
+                    "system.processes",
+                    "guard.status",
+                    "audit.verify",
+                    "audit.list",
+                    "storage.analyze",
+                    "storage.preview",
+                    "storage.apply"
+                ]
+            })),
+        )),
+    }
+}
+
+fn invalid_args_err(command_name: &str, request_id: &str, detail: String) -> ValidationError {
+    ValidationError::new(
+        ProtocolErrorCode::InvalidArguments,
+        format!("Invalid arguments for command '{command_name}': {detail}"),
+        Some(request_id.to_string()),
+        Some(serde_json::json!({ "command": command_name })),
+    )
+}
+
+fn extract_valid_request_id(val: Option<&Value>) -> Option<String> {
+    let raw = val?.as_str()?.trim();
+    if raw.is_empty() || raw.chars().count() > MAX_REQUEST_ID_CHARS {
+        return None;
+    }
+    Some(raw.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::envelope::{ResponseEnvelope, ResponseStatus};
+    use crate::exit_codes::ExitCode;
+
+    #[test]
+    fn validates_canonical_request_and_defaults() {
+        let raw = r#"{"protocol_version":1,"request_id":"req-1","command":"system.info"}"#;
+        let req = parse_and_validate_str(raw).expect("valid request");
+        assert_eq!(req.request_id, "req-1");
+        assert!(matches!(req.command, ValidatedCommand::SystemInfo(_)));
+    }
+
+    #[test]
+    fn rejects_oversized_payload_explicitly() {
+        let oversized = vec![b'a'; MAX_REQUEST_BYTES + 1];
+        let err = parse_and_validate_bytes(&oversized).expect_err("must reject > 1 MiB");
+        assert_eq!(err.code, ProtocolErrorCode::PayloadTooLarge);
+        assert_eq!(err.code.exit_code(), ExitCode::ProtocolParseError);
+    }
+
+    #[test]
+    fn rejects_unsupported_version_with_exit_code_4_and_preserves_request_id() {
+        let raw = r#"{"protocol_version":2,"request_id":"req-v2","command":"system.info","arguments":{}}"#;
+        let err = parse_and_validate_str(raw).expect_err("v2 must be rejected");
+        assert_eq!(err.code, ProtocolErrorCode::UnsupportedProtocolVersion);
+        assert_eq!(err.code.exit_code(), ExitCode::UnsupportedVersion);
+        assert_eq!(err.request_id.as_deref(), Some("req-v2"));
+    }
+
+    #[test]
+    fn rejects_unknown_command_with_exit_code_5() {
+        let raw = r#"{"protocol_version":1,"request_id":"req-3","command":"cleanup.temp","arguments":{}}"#;
+        let err = parse_and_validate_str(raw).expect_err("unknown command must be rejected");
+        assert_eq!(err.code, ProtocolErrorCode::UnknownCommand);
+        assert_eq!(err.code.exit_code(), ExitCode::UnknownCommand);
+    }
+
+    #[test]
+    fn rejects_unknown_arguments_and_out_of_bounds_limit_with_exit_code_6() {
+        let unknown_arg = r#"{"protocol_version":1,"request_id":"req-4","command":"capabilities","arguments":{"extra":true}}"#;
+        let err1 = parse_and_validate_str(unknown_arg).expect_err("unknown arg rejected");
+        assert_eq!(err1.code, ProtocolErrorCode::InvalidArguments);
+        assert_eq!(err1.code.exit_code(), ExitCode::InvalidArguments);
+
+        let bad_limit = r#"{"protocol_version":1,"request_id":"req-5","command":"system.processes","arguments":{"limit":1001}}"#;
+        let err2 = parse_and_validate_str(bad_limit).expect_err("limit > 1000 rejected");
+        assert_eq!(err2.code, ProtocolErrorCode::InvalidArguments);
+        assert_eq!(err2.code.exit_code(), ExitCode::InvalidArguments);
+    }
+
+    #[test]
+    fn response_envelope_uses_status_string_and_never_ok_field() {
+        let success =
+            ResponseEnvelope::success("req-ok".to_string(), 12, serde_json::json!({"disks": []}));
+        let serialized = serde_json::to_value(&success).expect("serialize success");
+        assert_eq!(
+            serialized.get("status").and_then(Value::as_str),
+            Some("success")
+        );
+        assert!(serialized.get("ok").is_none());
+        assert_eq!(success.status, ResponseStatus::Success);
+
+        let failure = ResponseEnvelope::error(
+            Some("req-err".to_string()),
+            1,
+            ProtocolErrorCode::InvalidArguments,
+            "bad arg",
+            None,
+            false,
+        );
+        let err_val = serde_json::to_value(&failure).expect("serialize error");
+        assert_eq!(err_val.get("status").and_then(Value::as_str), Some("error"));
+        assert!(err_val.get("ok").is_none());
+    }
+
+    #[test]
+    fn preserves_unicode_in_process_name_filter() {
+        let raw = r#"{"protocol_version":1,"request_id":"req-u","command":"system.processes","arguments":{"name_contains":"日本語プロセス"}}"#;
+        let req = parse_and_validate_str(raw).expect("unicode name filter should parse");
+        match req.command {
+            ValidatedCommand::SystemProcesses(q) => {
+                assert_eq!(q.name_contains.as_deref(), Some("日本語プロセス"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn validates_phase2_commands_and_guard_exit_codes() {
+        let analyze = r#"{"protocol_version":1,"request_id":"sa-1","command":"storage.analyze","arguments":{"max_depth":2,"top_n":5}}"#;
+        let parsed = parse_and_validate_str(analyze).expect("storage.analyze valid");
+        assert!(matches!(
+            parsed.command,
+            ValidatedCommand::StorageAnalyze(_)
+        ));
+
+        let bad_preview = r#"{"protocol_version":1,"request_id":"sp-1","command":"storage.preview","arguments":{"categories":["invalid_cat"]}}"#;
+        let err = parse_and_validate_str(bad_preview).expect_err("bad category must fail");
+        assert_eq!(err.code, ProtocolErrorCode::InvalidArguments);
+        assert_eq!(err.code.exit_code(), ExitCode::InvalidArguments);
+
+        assert_eq!(
+            ProtocolErrorCode::LockModeBlocked.exit_code(),
+            ExitCode::PolicyDenied
+        );
+        assert_eq!(
+            ProtocolErrorCode::TokenSignatureInvalid.exit_code(),
+            ExitCode::TokenInvalid
+        );
+        assert_eq!(
+            ProtocolErrorCode::AuditChainCorrupted.exit_code(),
+            ExitCode::AuditError
+        );
+    }
+}

@@ -1,0 +1,514 @@
+//! Central security and mutation gate for SysDoc (`sysdoc-guard`).
+
+pub mod audit;
+pub mod deny_zone;
+pub mod error;
+mod hex_util;
+pub mod keystore;
+pub mod lock_mode;
+pub mod manifest;
+pub mod token;
+pub mod traits;
+
+pub use audit::{
+    verify_audit_chain, AuditEntry, AuditLogger, AuditOutcomeStatus, AuditVerifyReport,
+    NewAuditRecord, AUDIT_SCHEMA_VERSION, GENESIS_HASH,
+};
+pub use deny_zone::{
+    path_has_component_prefix, paths_equal, resolve_active_clean_roots, strip_verbatim_prefix,
+    AllowlistedRoot, DenyZonePolicy, DenyZoneSummary, PlatformGuardContext, ENV_CUSTOM_CLEAN_ROOTS,
+    PROTECTED_PATH_SEGMENTS, PROTECTED_USER_SUBDIRS,
+};
+pub use error::GuardError;
+pub use keystore::{KeyStoreStatus, SecretSigningKey, SigningKeyProvider, SIGNING_KEY_BYTES};
+pub use lock_mode::{
+    inspect_lock_mode, resolve_lock_mode_strict, LockMode, LockModeResolution, ENV_LOCK_MODE,
+};
+pub use manifest::{CleanupManifest, CleanupTargetKind, ManifestTarget, MANIFEST_SCHEMA_VERSION};
+pub use token::{
+    current_epoch_ms, GuardEngine, MintedPreviewToken, TokenClaims, VerifiedExecutionToken,
+    DEFAULT_TOKEN_TTL_SECONDS, MAX_TOKEN_TTL_SECONDS, MIN_TOKEN_TTL_SECONDS,
+};
+pub use traits::{SafeStorageMutator, SkippedMutationItem, StorageCleanupExecution};
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, OnceLock};
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn env_lock() -> &'static Mutex<()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    struct MockGuardContext {
+        guard_dir: PathBuf,
+        home_dir: PathBuf,
+        system_deny: Vec<PathBuf>,
+        clean_roots: Vec<AllowlistedRoot>,
+    }
+
+    impl PlatformGuardContext for MockGuardContext {
+        fn guard_data_dir(&self) -> PathBuf {
+            self.guard_dir.clone()
+        }
+
+        fn user_home_dir(&self) -> Option<PathBuf> {
+            Some(self.home_dir.clone())
+        }
+
+        fn os_system_deny_roots(&self) -> Vec<PathBuf> {
+            self.system_deny.clone()
+        }
+
+        fn default_clean_allowlist_roots(&self) -> Vec<AllowlistedRoot> {
+            self.clean_roots.clone()
+        }
+
+        fn case_insensitive_paths(&self) -> bool {
+            cfg!(windows)
+        }
+
+        fn is_symlink_or_reparse_point(&self, path: &Path) -> Result<bool, std::io::Error> {
+            Ok(fs::symlink_metadata(path)?.file_type().is_symlink())
+        }
+    }
+
+    struct TempKeyStore {
+        key_path: PathBuf,
+    }
+
+    impl SigningKeyProvider for TempKeyStore {
+        fn load_or_create_signing_key(
+            &self,
+        ) -> Result<(SecretSigningKey, KeyStoreStatus), GuardError> {
+            if let Some(parent) = self.key_path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| GuardError::KeyStoreFailure(e.to_string()))?;
+            }
+            if !self.key_path.exists() {
+                let key = SecretSigningKey::generate()?;
+                fs::write(&self.key_path, key.as_bytes())
+                    .map_err(|e| GuardError::KeyStoreFailure(e.to_string()))?;
+                return Ok((key, self.inspect_status()));
+            }
+            let bytes =
+                fs::read(&self.key_path).map_err(|e| GuardError::KeyStoreFailure(e.to_string()))?;
+            let arr: [u8; 32] = bytes
+                .try_into()
+                .map_err(|_| GuardError::KeyStoreFailure("invalid key len".to_string()))?;
+            Ok((SecretSigningKey::from_bytes(arr), self.inspect_status()))
+        }
+
+        fn inspect_status(&self) -> KeyStoreStatus {
+            KeyStoreStatus {
+                backend: "temp_test_keystore".to_string(),
+                key_path: Some(self.key_path.to_string_lossy().into_owned()),
+                key_present: self.key_path.exists(),
+                permissions_valid: true,
+                detail: None,
+            }
+        }
+    }
+
+    fn setup_sandbox() -> (TempDir, MockGuardContext, TempKeyStore, PathBuf) {
+        let dir = TempDir::new().expect("create tempdir");
+        let root = dir.path().to_path_buf();
+        let guard_dir = root.join("guard");
+        let home_dir = root.join("home");
+        let clean_dir = root.join("clean_temp");
+        let sys_deny = root.join("system_protected");
+
+        fs::create_dir_all(&guard_dir).unwrap();
+        fs::create_dir_all(&home_dir).unwrap();
+        fs::create_dir_all(&clean_dir).unwrap();
+        fs::create_dir_all(&sys_deny).unwrap();
+
+        let canonical_clean = strip_verbatim_prefix(&fs::canonicalize(&clean_dir).unwrap());
+        let sample_file = canonical_clean.join("old.tmp");
+        fs::write(&sample_file, b"hello").unwrap();
+
+        let ctx = MockGuardContext {
+            guard_dir: guard_dir.clone(),
+            home_dir,
+            system_deny: vec![sys_deny],
+            clean_roots: vec![AllowlistedRoot {
+                category: "user_temp".to_string(),
+                path: canonical_clean,
+            }],
+        };
+        let ks = TempKeyStore {
+            key_path: guard_dir.join("signing.key"),
+        };
+        (dir, ctx, ks, sample_file)
+    }
+
+    fn target_for(root: &Path, file: &Path) -> ManifestTarget {
+        ManifestTarget {
+            path: file.to_string_lossy().into_owned(),
+            allowlist_root: root.to_string_lossy().into_owned(),
+            category: "user_temp".to_string(),
+            kind: CleanupTargetKind::RegularFile,
+            size_bytes: 5,
+            modified_epoch_ms: 1_700_000_000_000,
+        }
+    }
+
+    #[test]
+    fn valid_preview_token_mints_sealed_token_once_then_rejects_replay() {
+        let _guard = env_lock().lock().unwrap();
+        std::env::remove_var(ENV_LOCK_MODE);
+        std::env::remove_var(ENV_CUSTOM_CLEAN_ROOTS);
+
+        let (_tmp, ctx, ks, sample_file) = setup_sandbox();
+        let engine = GuardEngine::new(&ctx, &ks);
+        let root = &ctx.clean_roots[0].path;
+
+        let minted = engine
+            .mint_preview_token(
+                "storage.clean",
+                vec![target_for(root, &sample_file)],
+                300,
+                false,
+            )
+            .expect("mint preview token");
+
+        let verified = engine
+            .verify_and_mint_execution_token(
+                &minted.approval_token,
+                &minted.manifest_sha256,
+                "storage.clean",
+                true,
+                None,
+            )
+            .expect("first verification must succeed");
+        assert_eq!(verified.token_id(), minted.token_id);
+
+        // Replay across a fresh GuardEngine instance pointing to the same guard_dir.
+        let engine2 = GuardEngine::new(&ctx, &ks);
+        let replay_err = engine2
+            .verify_and_mint_execution_token(
+                &minted.approval_token,
+                &minted.manifest_sha256,
+                "storage.clean",
+                true,
+                None,
+            )
+            .expect_err("replay must fail");
+        assert!(matches!(replay_err, GuardError::TokenReplayed(_)));
+    }
+
+    #[test]
+    fn forged_hmac_signature_is_rejected() {
+        let _guard = env_lock().lock().unwrap();
+        std::env::remove_var(ENV_LOCK_MODE);
+        std::env::remove_var(ENV_CUSTOM_CLEAN_ROOTS);
+
+        let (_tmp, ctx, ks, sample_file) = setup_sandbox();
+        let engine = GuardEngine::new(&ctx, &ks);
+        let root = &ctx.clean_roots[0].path;
+
+        let minted = engine
+            .mint_preview_token(
+                "storage.clean",
+                vec![target_for(root, &sample_file)],
+                300,
+                false,
+            )
+            .unwrap();
+
+        let mut chars: Vec<char> = minted.approval_token.chars().collect();
+        let last = chars.last_mut().unwrap();
+        *last = if *last == 'a' { 'b' } else { 'a' };
+        let forged: String = chars.into_iter().collect();
+
+        let err = engine
+            .verify_and_mint_execution_token(
+                &forged,
+                &minted.manifest_sha256,
+                "storage.clean",
+                true,
+                None,
+            )
+            .expect_err("forged token must fail");
+        assert!(matches!(err, GuardError::TokenSignatureInvalid(_)));
+    }
+
+    #[test]
+    fn manifest_tampering_is_rejected() {
+        let _guard = env_lock().lock().unwrap();
+        std::env::remove_var(ENV_LOCK_MODE);
+        std::env::remove_var(ENV_CUSTOM_CLEAN_ROOTS);
+
+        let (_tmp, ctx, ks, sample_file) = setup_sandbox();
+        let engine = GuardEngine::new(&ctx, &ks);
+        let root = &ctx.clean_roots[0].path;
+
+        let minted = engine
+            .mint_preview_token(
+                "storage.clean",
+                vec![target_for(root, &sample_file)],
+                300,
+                false,
+            )
+            .unwrap();
+
+        let injected = root.join("extra.tmp");
+        let err = engine
+            .verify_and_mint_execution_token(
+                &minted.approval_token,
+                &minted.manifest_sha256,
+                "storage.clean",
+                true,
+                Some(vec![
+                    target_for(root, &sample_file),
+                    target_for(root, &injected),
+                ]),
+            )
+            .expect_err("tampered manifest must fail");
+        assert!(matches!(err, GuardError::ManifestMismatch(_)));
+    }
+
+    #[test]
+    fn expired_token_is_rejected() {
+        let _guard = env_lock().lock().unwrap();
+        std::env::remove_var(ENV_LOCK_MODE);
+        std::env::remove_var(ENV_CUSTOM_CLEAN_ROOTS);
+
+        let (_tmp, ctx, ks, sample_file) = setup_sandbox();
+        let engine = GuardEngine::new(&ctx, &ks);
+        let root = &ctx.clean_roots[0].path;
+
+        let minted = engine
+            .mint_preview_token(
+                "storage.clean",
+                vec![target_for(root, &sample_file)],
+                1,
+                false,
+            )
+            .unwrap();
+
+        let err = engine
+            .verify_and_mint_execution_token_at(
+                &minted.approval_token,
+                &minted.manifest_sha256,
+                "storage.clean",
+                true,
+                None,
+                minted.expires_at_epoch_ms + 5000,
+            )
+            .expect_err("expired token must fail");
+        assert!(matches!(err, GuardError::TokenExpired(_)));
+    }
+
+    #[test]
+    fn lock_mode_locked_and_malformed_configs_fail_closed() {
+        let _guard = env_lock().lock().unwrap();
+        std::env::remove_var(ENV_LOCK_MODE);
+        std::env::remove_var(ENV_CUSTOM_CLEAN_ROOTS);
+
+        let (_tmp, ctx, ks, sample_file) = setup_sandbox();
+        let engine = GuardEngine::new(&ctx, &ks);
+        let root = &ctx.clean_roots[0].path;
+        let minted = engine
+            .mint_preview_token(
+                "storage.clean",
+                vec![target_for(root, &sample_file)],
+                300,
+                false,
+            )
+            .unwrap();
+
+        fs::write(
+            ctx.guard_dir.join("config.json"),
+            r#"{"lock_mode":"locked"}"#,
+        )
+        .unwrap();
+        let locked_err = engine
+            .verify_and_mint_execution_token(
+                &minted.approval_token,
+                &minted.manifest_sha256,
+                "storage.clean",
+                true,
+                None,
+            )
+            .expect_err("locked mode must block apply");
+        assert!(matches!(locked_err, GuardError::LockModeBlocked(_)));
+
+        fs::write(
+            ctx.guard_dir.join("config.json"),
+            r#"{"lock_mode":"bogus"}"#,
+        )
+        .unwrap();
+        let status = inspect_lock_mode(&ctx.guard_dir);
+        assert_eq!(status.effective_mode, LockMode::Locked);
+        assert!(!status.config_valid);
+
+        std::env::set_var(ENV_LOCK_MODE, "invalid_env_value");
+        let env_err =
+            resolve_lock_mode_strict(&ctx.guard_dir).expect_err("invalid env fails closed");
+        assert!(matches!(env_err, GuardError::LockModeBlocked(_)));
+        std::env::remove_var(ENV_LOCK_MODE);
+    }
+
+    #[test]
+    fn deny_zone_rejects_system_user_sensitive_traversal_and_root_itself() {
+        let _guard = env_lock().lock().unwrap();
+        std::env::remove_var(ENV_CUSTOM_CLEAN_ROOTS);
+
+        let (_tmp, ctx, _ks, _sample) = setup_sandbox();
+        let policy = DenyZonePolicy::from_context(&ctx);
+        let clean_root = &ctx.clean_roots[0].path;
+
+        // Allowlist root itself is never eligible for deletion.
+        assert!(matches!(
+            policy.validate_target_within_root(clean_root, clean_root),
+            Err(GuardError::DenyZoneViolation(_))
+        ));
+        // System deny root
+        assert!(matches!(
+            policy.validate_not_in_deny_zone(&ctx.system_deny[0].join("kernel.dll")),
+            Err(GuardError::DenyZoneViolation(_))
+        ));
+        // User home root itself
+        assert!(matches!(
+            policy.validate_allowlist_root(&ctx.home_dir, &ctx),
+            Err(GuardError::DenyZoneViolation(_))
+        ));
+        // Protected user Documents, .ssh, .git, parent traversal
+        assert!(matches!(
+            policy.validate_not_in_deny_zone(&ctx.home_dir.join("Documents").join("tax.pdf")),
+            Err(GuardError::DenyZoneViolation(_))
+        ));
+        assert!(matches!(
+            policy.validate_not_in_deny_zone(&clean_root.join(".ssh").join("id_ed25519")),
+            Err(GuardError::DenyZoneViolation(_))
+        ));
+        assert!(matches!(
+            policy.validate_not_in_deny_zone(&clean_root.join(".git").join("HEAD")),
+            Err(GuardError::DenyZoneViolation(_))
+        ));
+        assert!(matches!(
+            policy.validate_not_in_deny_zone(&clean_root.join("..").join("escape.txt")),
+            Err(GuardError::DenyZoneViolation(_))
+        ));
+        // Guard dir itself
+        assert!(matches!(
+            policy.validate_not_in_deny_zone(&ctx.guard_dir.join("audit.jsonl")),
+            Err(GuardError::DenyZoneViolation(_))
+        ));
+    }
+
+    #[test]
+    fn audit_chain_detects_missing_empty_modified_deleted_and_reordered_entries() {
+        let _guard = env_lock().lock().unwrap();
+        std::env::remove_var(ENV_LOCK_MODE);
+        std::env::remove_var(ENV_CUSTOM_CLEAN_ROOTS);
+
+        let (_tmp, ctx, ks, sample_file) = setup_sandbox();
+        let logger = AuditLogger::new(&ctx.guard_dir);
+
+        // Fresh install: missing audit.jsonl is valid with file_exists=false.
+        let fresh = logger.verify_chain().unwrap();
+        assert!(fresh.valid);
+        assert!(!fresh.file_exists);
+        assert_eq!(fresh.entries_checked, 0);
+
+        for idx in 0..3u64 {
+            logger
+                .append_entry(NewAuditRecord {
+                    timestamp_epoch_ms: 1_700_000_000_000 + idx,
+                    request_id: format!("req-{idx}"),
+                    operation: "storage.clean".to_string(),
+                    lock_mode: LockMode::Standard,
+                    custom_clean_roots_active: false,
+                    token_id: Some(format!("{idx:032x}")),
+                    manifest_sha256: Some("abc".to_string()),
+                    targets_attempted: 1,
+                    targets_deleted: 1,
+                    targets_skipped: 0,
+                    bytes_reclaimed: 5,
+                    status: AuditOutcomeStatus::Applied,
+                })
+                .expect("append entry");
+        }
+
+        let valid = logger.verify_chain().unwrap();
+        assert!(valid.valid);
+        assert!(valid.file_exists);
+        assert_eq!(valid.entries_checked, 3);
+        assert_eq!(valid.last_sequence, Some(2));
+
+        let original_lines: Vec<String> = fs::read_to_string(logger.audit_path())
+            .unwrap()
+            .lines()
+            .map(ToString::to_string)
+            .collect();
+
+        // 1. Modify middle entry (sequence 1)
+        let mut modified_lines = original_lines.clone();
+        modified_lines[1] = modified_lines[1].replace("req-1", "req-X");
+        fs::write(
+            logger.audit_path(),
+            format!("{}\n", modified_lines.join("\n")),
+        )
+        .unwrap();
+        let mod_report = logger.verify_chain().unwrap();
+        assert!(!mod_report.valid);
+        assert_eq!(mod_report.first_invalid_sequence, Some(1));
+
+        // Verification blocks minting new execution token when chain is corrupted!
+        let engine = GuardEngine::new(&ctx, &ks);
+        let minted = engine
+            .mint_preview_token(
+                "storage.clean",
+                vec![target_for(&ctx.clean_roots[0].path, &sample_file)],
+                300,
+                false,
+            )
+            .unwrap();
+        let blocked = engine
+            .verify_and_mint_execution_token(
+                &minted.approval_token,
+                &minted.manifest_sha256,
+                "storage.clean",
+                true,
+                None,
+            )
+            .expect_err("corrupted audit chain must block apply");
+        assert!(matches!(blocked, GuardError::AuditChainCorrupted(_)));
+
+        // 2. Delete first entry
+        let deleted_first = [original_lines[1].clone(), original_lines[2].clone()];
+        fs::write(
+            logger.audit_path(),
+            format!("{}\n", deleted_first.join("\n")),
+        )
+        .unwrap();
+        let del_report = logger.verify_chain().unwrap();
+        assert!(!del_report.valid);
+        assert_eq!(del_report.first_invalid_sequence, Some(0));
+
+        // 3. Reorder entries
+        let reordered = [
+            original_lines[0].clone(),
+            original_lines[2].clone(),
+            original_lines[1].clone(),
+        ];
+        fs::write(logger.audit_path(), format!("{}\n", reordered.join("\n"))).unwrap();
+        let reorder_report = logger.verify_chain().unwrap();
+        assert!(!reorder_report.valid);
+        assert_eq!(reorder_report.first_invalid_sequence, Some(1));
+
+        // 4. Truncated empty existing file
+        fs::write(logger.audit_path(), "").unwrap();
+        let empty_report = logger.verify_chain().unwrap();
+        assert!(!empty_report.valid);
+        assert_eq!(empty_report.first_invalid_sequence, Some(0));
+    }
+}

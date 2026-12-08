@@ -1,0 +1,18 @@
+//! Versioned Protocol v1 envelopes, commands, validation, and exit codes.
+
+pub mod commands;
+pub mod envelope;
+pub mod exit_codes;
+pub mod validation;
+
+pub use commands::{
+    AuditListArgs, AuditVerifyArgs, CapabilitiesArgs, GuardStatusArgs, StorageAnalyzeArgs,
+    StorageApplyArgs, StoragePreviewArgs, SystemInfoArgs, SystemProcessesArgs, ValidatedCommand,
+    ValidatedRequest,
+};
+pub use envelope::{
+    ProtocolErrorPayload, RequestEnvelope, ResponseEnvelope, ResponseStatus, MAX_REQUEST_BYTES,
+    MAX_REQUEST_ID_CHARS, PROTOCOL_VERSION,
+};
+pub use exit_codes::{ExitCode, ProtocolErrorCode};
+pub use validation::{parse_and_validate_bytes, parse_and_validate_str, ValidationError};

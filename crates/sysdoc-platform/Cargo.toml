@@ -1,0 +1,19 @@
+[package]
+name = "sysdoc-platform"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sysdoc-core = { workspace = true }
+sysdoc-guard = { workspace = true }
+sysinfo = { workspace = true }
+tracing = { workspace = true }
+walkdir = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

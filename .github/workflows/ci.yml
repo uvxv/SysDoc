@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  push:
+    branches: ["master"]
+  pull_request:
+    branches: ["master"]
+
+jobs:
+  verify:
+    name: ${{ matrix.os }} (Rust + Python)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python package and dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy lints
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Rust workspace tests
+        run: cargo test --workspace
+
+      - name: Build Rust release binaries
+        run: cargo build --workspace --release
+
+      - name: Run Ruff lint and format checks
+        run: |
+          ruff check python tests
+          ruff format --check python tests
+
+      - name: Run Python and integration tests
+        run: pytest -v
+
+      - name: Smoke-test CLI end-to-end
+        shell: python
+        run: |
+          import os, subprocess, sys, tempfile
+          from pathlib import Path
+
+          def run(cmd, env):
+              subprocess.run(cmd, env=env, check=True)
+
+          with tempfile.TemporaryDirectory() as td:
+              root = Path(td)
+              guard_dir = root / "guard"
+              clean_dir = root / "clean_sandbox"
+              guard_dir.mkdir()
+              clean_dir.mkdir()
+              (clean_dir / "ci_sample.tmp").write_bytes(b"ci")
+
+              env = os.environ.copy()
+              env["SYSDOC_DATA_DIR"] = str(guard_dir)
+              env["SYSDOC_CUSTOM_CLEAN_ROOTS"] = str(clean_dir)
+
+              run(["sysdoc", "capabilities"], env)
+              run(["sysdoc", "system", "info", "--no-cpu-sample"], env)
+              run(["sysdoc", "system", "processes", "--limit", "5", "--sort", "cpu", "--no-cpu-sample"], env)
+              run(["sysdoc", "guard", "status"], env)
+              run(["sysdoc", "audit", "verify"], env)
+              run(["sysdoc", "storage", "analyze", str(clean_dir), "--max-depth", "2", "--top", "5"], env)
+              run(["sysdoc", "storage", "clean", "--dry-run", "--min-age-seconds", "0"], env)

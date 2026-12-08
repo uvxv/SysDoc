@@ -1,0 +1,282 @@
+# SysDoc Protocol v1 Specification
+
+SysDoc splits its runtime into a **headless Rust system engine (`sysdoc-cli`)** and a **Python orchestration/CLI layer (`sysdoc`)**. All communication between Python and Rust uses **Protocol v1** JSON over `stdin`/`stdout` subprocess pipes (`shell=False`).
+
+---
+
+## 1. Stream & Transport Invariants
+
+1. **Strict stream separation:**
+   - `stdout` emits **protocol JSON only** (one NDJSON line terminated by `\n` per request in standard mode).
+   - `stderr` receives all `tracing` logs, warnings, and CLI diagnostics.
+2. **Maximum payload size (`1 MiB`):**
+   - `MAX_REQUEST_BYTES` is `1_048_576` bytes (1 MiB).
+   - `--stdin` reads `1_048_576 + 1` bytes (`take(MAX_REQUEST_BYTES + 1)`). If input exceeds `1_048_576` bytes, the engine returns `error.code = "PAYLOAD_TOO_LARGE"` with exit code `3` rather than truncating into `MALFORMED_JSON`.
+3. **Additive-only evolution:**
+   - Clients must tolerate unknown additive fields on responses.
+   - Incoming request envelopes and command `arguments` reject unknown fields strictly (`deny_unknown_fields`).
+4. **Explicit units & honest `null`s:**
+   - Measurements declare explicit units in field names (`_bytes`, `_percent`, `_mhz`, `_ms`, `_seconds`).
+   - Unavailable metrics serialize explicitly as `null` with an entry in `availability[]` — never placeholder zeros.
+
+---
+
+## 2. Engine Invocation Modes (`sysdoc-cli`)
+
+All invocation modes normalize into a canonical `RequestEnvelope` and execute through the same stateless dispatcher (`dispatch::handle_raw_bytes`), allowing a future session-scoped `serve` mode to reuse the exact same request/response schema over an NDJSON loop.
+
+1. **Pipe NDJSON mode (canonical machine interface):**
+   ```text
+   sysdoc-cli --stdin
+   ```
+   *(Also selected automatically when `stdin` is non-interactive and no `--request-json` or subcommand is passed.)*
+2. **Inline JSON mode:**
+   ```text
+   sysdoc-cli --request-json '{"protocol_version":1,"request_id":"req-1","command":"capabilities","arguments":{}}'
+   ```
+3. **Subcommand-to-request adapters:**
+   - `sysdoc-cli capabilities [--request-id <ID>]`
+   - `sysdoc-cli system-info [--request-id <ID>] [--no-cpu-sample]`
+   - `sysdoc-cli system-processes [--request-id <ID>] [--limit <N>] [--sort-by <SORT>] [--name-contains <STR>] [--no-cpu-sample]`
+   - `sysdoc-cli guard-status [--request-id <ID>]`
+   - `sysdoc-cli audit-verify [--request-id <ID>]`
+   - `sysdoc-cli audit-list [--limit <N>] [--request-id <ID>]`
+   - `sysdoc-cli storage-analyze [--path <DIR>] [--max-depth <N>] [--top-n <N>] [--max-entries <N>] [--request-id <ID>]`
+   - `sysdoc-cli storage-preview [--category <CAT>] [--min-age-seconds <S>] [--max-candidates <N>] [--ttl-seconds <S>] [--request-id <ID>]`
+   - `sysdoc-cli storage-apply --approval-token <TOK> --manifest-sha256 <HASH> [--confirm] [--request-id <ID>]`
+4. **Debugging flags (manual inspection only):**
+   - `--pretty`: Pretty-prints JSON output on `stdout` (Python clients must not use `--pretty`).
+   - `--log-level <error|warn|info|debug|trace>` (or `SYSDOC_LOG`): Controls `stderr` logging verbosity.
+
+---
+
+## 3. Canonical Envelopes
+
+### Request Envelope
+```json
+{
+  "protocol_version": 1,
+  "request_id": "req-001",
+  "command": "system.info",
+  "arguments": {}
+}
+```
+- `protocol_version` (`u32`, required): Must be `1`.
+- `request_id` (`string`, required): Non-empty correlation ID, max 128 Unicode scalar characters.
+- `command` (`string`, required): `"capabilities"`, `"system.info"`, `"system.processes"`, `"guard.status"`, `"audit.verify"`, `"audit.list"`, `"storage.analyze"`, `"storage.preview"`, or `"storage.apply"`.
+- `arguments` (`object`, optional, defaults to `{}`): Command-specific parameters.
+
+### Success Response Envelope
+Every Protocol v1 response uses `"status": "success" | "error"` as its canonical status discriminator.
+```json
+{
+  "protocol_version": 1,
+  "request_id": "req-001",
+  "status": "success",
+  "timestamp_epoch_ms": 1796553518000,
+  "duration_ms": 208,
+  "data": {},
+  "error": null
+}
+```
+
+### Error Response Envelope
+```json
+{
+  "protocol_version": 1,
+  "request_id": "req-001",
+  "status": "error",
+  "timestamp_epoch_ms": 1796553518000,
+  "duration_ms": 1,
+  "data": null,
+  "error": {
+    "code": "INVALID_ARGUMENTS",
+    "message": "Invalid arguments for command 'system.processes': limit must be between 1 and 1000, got 0",
+    "details": {
+      "command": "system.processes"
+    },
+    "retryable": false
+  }
+}
+```
+*(When the input is malformed JSON or lacks a valid string `request_id`, `request_id` is `null`.)*
+
+---
+
+## 4. Phase 1 Commands
+
+### A. `capabilities`
+- **Arguments:** `{}` (no fields permitted)
+- **`data` Schema:**
+```json
+{
+  "engine_name": "sysdoc-cli",
+  "engine_version": "0.1.0",
+  "protocol_version": 1,
+  "supported_protocol_versions": [1],
+  "platform": {
+    "os": "windows",
+    "arch": "x86_64",
+    "family": "windows"
+  },
+  "execution_modes": ["oneshot"],
+  "supported_commands": [
+    "capabilities",
+    "system.info",
+    "system.processes"
+  ],
+  "feature_flags": {
+    "system_info": true,
+    "system_processes": true,
+    "serve_mode": false
+  },
+  "requires_elevation": false
+}
+```
+
+### B. `system.info`
+- **Arguments:**
+  - `sample_cpu_usage` (`bool`, optional, default `true`): Performs a two-snapshot CPU refresh separated by `sysinfo::MINIMUM_CPU_UPDATE_INTERVAL` (~200 ms). When `false`, `cpu.global_usage_percent` is `null` with `availability` note `"not_sampled"`.
+- **`data` Schema:**
+```json
+{
+  "os": {
+    "name": "Windows",
+    "os_version": "10 (19045)",
+    "long_os_version": "Windows 10 Pro",
+    "kernel_version": "19045",
+    "hostname": "WORKSTATION",
+    "arch": "x86_64",
+    "uptime_seconds": 84210,
+    "boot_time_epoch_seconds": 1796469308,
+    "environment": {
+      "is_wsl": false,
+      "is_container": false
+    }
+  },
+  "cpu": {
+    "brand": "Intel(R) Core(TM) i5-6300U CPU @ 2.40GHz",
+    "vendor_id": "GenuineIntel",
+    "physical_core_count": 2,
+    "logical_core_count": 4,
+    "frequency_mhz": 2496,
+    "global_usage_percent": 14.2,
+    "load_average": null
+  },
+  "memory": {
+    "total_bytes": 8468254720,
+    "available_bytes": 2147483648,
+    "used_bytes": 6320771072,
+    "usage_percent": 74.64,
+    "total_swap_bytes": 10737418240,
+    "used_swap_bytes": 1048576000
+  },
+  "disks": [
+    {
+      "name": "OS",
+      "mount_point": "C:\\",
+      "file_system": "NTFS",
+      "kind": "ssd",
+      "is_removable": false,
+      "is_read_only": false,
+      "total_bytes": 255000000000,
+      "available_bytes": 95000000000,
+      "used_bytes": 160000000000,
+      "usage_percent": 62.75
+    }
+  ],
+  "availability": [
+    {
+      "field": "cpu.load_average",
+      "reason": "unsupported_on_windows"
+    }
+  ]
+}
+```
+*(In minimal containers or environments with no visible mounted block devices, `disks` is `[]` and `availability` includes `{"field": "disks", "reason": "none_detected"}`.)*
+
+### C. `system.processes`
+- **Arguments:**
+  - `limit` (`u32`, optional, default `50`, valid range `1..=1000`)
+  - `sort_by` (`string`, optional, default `"memory_desc"`; one of `"memory_desc"`, `"cpu_desc"`, `"pid_asc"`, `"name_asc"`)
+  - `name_contains` (`string | null`, optional, default `null`; case-insensitive Unicode substring filter, max 256 Unicode scalar characters)
+  - `sample_cpu_usage` (`bool`, optional, default `true`): When `true`, performs a **two-snapshot refresh separated by `sysinfo::MINIMUM_CPU_UPDATE_INTERVAL`** (~200 ms) so per-process CPU metrics reflect active usage rather than initial zero ticks.
+- **Per-process field semantics:**
+  - `cpu_usage_percent`: Normalized to **`0.0..=100.0` across all logical cores** (`(raw_sysinfo_cpu / logical_core_count.max(1)).clamp(0.0, 100.0)`), matching the `0.0..=100.0` scale of `cpu.global_usage_percent`. Serialized as `null` when `sample_cpu_usage: false`.
+  - `user_id`: OS-native user identifier string — a Windows Security Identifier (SID, e.g., `"S-1-5-21-..."`) on Windows, or a numeric UID string (e.g., `"1000"`) on Linux and macOS. Serialized as `null` when restricted or unavailable.
+  - `access_restricted`: `true` when OS security boundaries prevent unprivileged inspection of `exe_path` or `cwd`.
+- **`data` Schema:**
+```json
+{
+  "total_process_count": 184,
+  "returned_process_count": 1,
+  "processes": [
+    {
+      "pid": 4120,
+      "parent_pid": 1024,
+      "name": "python.exe",
+      "status": "run",
+      "cpu_usage_percent": 1.5,
+      "memory_rss_bytes": 48234496,
+      "memory_virtual_bytes": 134217728,
+      "run_time_seconds": 320,
+      "start_time_epoch_seconds": 1796553198,
+      "exe_path": "C:\\Python313\\python.exe",
+      "cwd": "C:\\Users\\hi\\Desktop\\SysDoc",
+      "user_id": "S-1-5-21-...",
+      "disk_read_bytes": 1048576,
+      "disk_written_bytes": 4096,
+      "access_restricted": false
+    }
+  ],
+  "availability": []
+}
+```
+
+---
+
+## 5. Documented Exit Codes
+
+Defined identically in `crates/sysdoc-protocol/src/exit_codes.rs` and `python/sysdoc/engine_client.py`:
+
+| Exit Code | Constant | Protocol Error Code(s) | Meaning |
+| :---: | :--- | :--- | :--- |
+| `0` | `OK` | *(none)* | Command succeeded (`status == "success"`). |
+| `2` | `INVALID_CLI_USAGE` | `INVALID_CLI_ARGS` | Invalid CLI flags, conflicting options, or interactive TTY invocation without input. |
+| `3` | `PROTOCOL_PARSE_ERROR` | `PAYLOAD_TOO_LARGE`, `MALFORMED_JSON`, `INVALID_REQUEST` | Input exceeds 1 MiB, is not valid UTF-8 JSON, or is missing required envelope fields. |
+| `4` | `UNSUPPORTED_VERSION` | `UNSUPPORTED_PROTOCOL_VERSION` | `protocol_version` is not `1`. |
+| `5` | `UNKNOWN_COMMAND` | `UNKNOWN_COMMAND` | `command` is not a recognized Protocol v1 command. |
+| `6` | `INVALID_ARGUMENTS` | `INVALID_ARGUMENTS` | Command `arguments` violate type, unknown-field, or range constraints. |
+| `7` | `EXECUTION_ERROR` | `PROVIDER_ERROR`, `INTERNAL_ERROR` | Runtime inspection failure inside the platform provider or I/O transport. |
+| `8` | `POLICY_DENIED` | `LOCK_MODE_BLOCKED`, `DENY_ZONE_VIOLATION`, `UNSAFE_TARGET`, `CONFIRMATION_REQUIRED` | Guard blocked operation due to lock mode, deny-zone boundary, symlink/reparse target, or missing confirmation. |
+| `9` | `TOKEN_INVALID` | `TOKEN_MALFORMED`, `TOKEN_SIGNATURE_INVALID`, `TOKEN_EXPIRED`, `TOKEN_REPLAYED`, `MANIFEST_MISMATCH` | Approval token failed structure, constant-time HMAC-SHA256, TTL, single-use replay, or manifest digest verification. |
+| `10` | `AUDIT_ERROR` | `AUDIT_CHAIN_CORRUPTED`, `AUDIT_WRITE_FAILED` | Hash-chained JSONL audit log failed integrity verification or atomic append. |
+
+---
+
+## 6. Phase 2 Commands (Guard, Audit & Safe Storage Maintenance)
+
+### A. `guard.status`
+- **Arguments:** `{}` (`deny_unknown_fields`)
+- **Returns:** `lock_mode` (`"locked" | "standard" | "elevated_maintenance"`), `lock_mode_source` (`"env" | "config_file" | "default" | "invalid_config_fail_closed"`), `config_valid`, `config_error`, `mutations_permitted`, `custom_clean_roots_active`, `custom_clean_roots_error`, `data_dir`, `keystore`, `audit_log`, `deny_zones`, and `allowlisted_clean_roots`.
+
+### B. `audit.verify`
+- **Arguments:** `{}` (`deny_unknown_fields`)
+- **Returns:** `{ audit_path, file_exists, valid, entries_checked, last_sequence, last_hash, first_invalid_sequence, failure_reason }`.
+- Fresh installs without `audit.jsonl` return `valid: true, file_exists: false, entries_checked: 0` (exit `0`). Existing empty/truncated `audit.jsonl` returns `valid: false, first_invalid_sequence: 0`.
+
+### C. `audit.list`
+- **Arguments:** `{ "limit"?: 1..=200 (default 50) }` (`deny_unknown_fields`)
+- **Returns:** `{ audit_path, total_entries, returned_entries, entries }` (newest first). Each entry includes `schema_version: 1`, `sequence`, `entry_id`, `timestamp_epoch_ms`, `request_id`, `operation`, `lock_mode`, `custom_clean_roots_active`, `token_id`, `manifest_sha256`, `targets_attempted`, `targets_deleted`, `targets_skipped`, `bytes_reclaimed`, `status` (`"applied" | "partial" | "denied" | "failed"`), `prev_hash` (`"GENESIS"` for `0`), and `entry_hash` (SHA-256 hex of deterministic fixed-field preimage).
+
+### D. `storage.analyze`
+- **Arguments:** `{ "path"?: string, "max_depth"?: 1..=32 (default 4), "top_n"?: 1..=200 (default 20), "max_entries"?: 100..=500000 (default 200000) }` (`deny_unknown_fields`)
+- **Behavior:** Read-only bounded traversal (`follow_links(false)`). Never mutates files. Returns `root_path`, `total_bytes`, `total_files`, `total_directories`, `total_symlinks_skipped`, `permission_denied_count`, `other_error_count`, `truncated`, `truncation_reasons`, `largest_directories`, and `largest_files`.
+
+### E. `storage.preview`
+- **Arguments:** `{ "categories"?: ["user_temp" | "user_cache"], "min_age_seconds"?: 0..=31536000 (default 3600), "max_candidates"?: 1..=10000 (default 5000), "ttl_seconds"?: 1..=900 (default 300) }` (`deny_unknown_fields`)
+- **Behavior:** Never mutates files. Discovers eligible regular files and empty subdirectories inside allowlisted roots (`SYSDOC_CUSTOM_CLEAN_ROOTS` replaces OS defaults when set). Persists canonical sorted manifest and returns signed token `sd2.<claims_hex>.<hmac_sha256_hex>` alongside `token_id`, `manifest_sha256`, `issued_at_epoch_ms`, `expires_at_epoch_ms`, `custom_clean_roots_active`, `candidates[]`, and `skipped` counters.
+
+### F. `storage.apply`
+- **Arguments:** `{ "approval_token": string, "manifest_sha256": string, "confirm": bool, "targets"?: ManifestTarget[] }` (`deny_unknown_fields`)
+- **Behavior:** Fails closed unless `confirm == true`, lock mode permits mutations, existing audit chain passes verification, constant-time HMAC-SHA256 verification succeeds, token is unexpired, manifest SHA-256 matches, all targets pass `DenyZonePolicy`, and kernel-atomic `create_new(true)` replay marker `<guard_dir>/consumed/<token_id>.used` succeeds. Performs component-wise pre-delete symlink/reparse & `size_bytes`/`modified_epoch_ms` TOCTOU re-validation, deletes regular files first and empty directories deepest-first (never `remove_dir_all`), post-verifies deletion, and appends a file-locked (`std::fs::File::lock`) hash-chained audit record.
