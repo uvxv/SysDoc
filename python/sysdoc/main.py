@@ -1,4 +1,4 @@
-"""CLI entrypoint for `sysdoc` (Phase 1, Phase 2 & Phase 3)."""
+"""CLI entrypoint for `sysdoc` (Phases 1–4)."""
 
 from __future__ import annotations
 
@@ -20,8 +20,12 @@ from sysdoc.formatters import (
     format_audit_verify,
     format_bytes,
     format_capabilities,
+    format_env_check,
     format_guard_status,
     format_monitor_tick,
+    format_profile_detail,
+    format_profiles_list,
+    format_project_create,
     format_startup_apply,
     format_startup_backups,
     format_startup_list,
@@ -31,6 +35,15 @@ from sysdoc.formatters import (
     format_storage_preview,
     format_system_info,
     format_system_processes,
+)
+from sysdoc.projects import (
+    SUPPORTED_STACKS,
+    ProjectError,
+    ProjectValidationError,
+    check_environment,
+    list_builtin_profiles,
+    resolve_profile,
+    scaffold_project,
 )
 from sysdoc.protocol import SystemInfoData, SystemProcessesData
 
@@ -306,6 +319,121 @@ def build_parser() -> argparse.ArgumentParser:
     st_restore.add_argument("backup_id", help="Target backup_id from `startup backups`.")
     _add_startup_mutation_flags(st_restore)
 
+    # env {check} (Phase 4A)
+    env_parser = subparsers.add_parser(
+        "env",
+        help="Inspect local developer toolchains and language stack readiness.",
+    )
+    env_sub = env_parser.add_subparsers(dest="env_command", required=True)
+    env_check = env_sub.add_parser(
+        "check",
+        help="Probe Python, Git, Rust, CMake, and C/C++ compilers without modifying the system.",
+    )
+    env_check.add_argument(
+        "--stack",
+        choices=SUPPORTED_STACKS,
+        default=None,
+        help="Filter diagnostics to a single stack (python, rust, c, or cpp).",
+    )
+    env_check.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit structured JSON diagnostic report.",
+    )
+
+    # project {create, profiles} (Phase 4B & 4C)
+    proj_parser = subparsers.add_parser(
+        "project",
+        help="Scaffold cross-platform projects and inspect repeatable setup profiles.",
+    )
+    proj_sub = proj_parser.add_subparsers(dest="project_command", required=True)
+
+    proj_create = proj_sub.add_parser(
+        "create",
+        help="Create a new offline Python, Rust, C, or C++ project safely.",
+    )
+    proj_create.add_argument(
+        "stack",
+        choices=SUPPORTED_STACKS,
+        help="Target project stack (python, rust, c, or cpp).",
+    )
+    proj_create.add_argument(
+        "name",
+        help="Project name (safe ASCII identifier, e.g. my-app or demo_service).",
+    )
+    proj_create.add_argument(
+        "--dir",
+        dest="base_dir",
+        default=None,
+        help="Parent workspace directory in which to create <name> (default: current directory).",
+    )
+    proj_create.add_argument(
+        "--profile",
+        dest="profile_spec",
+        default=None,
+        help="Built-in profile name or path to a .toml/.json profile file (default: standard).",
+    )
+    proj_create.add_argument(
+        "--no-git",
+        action="store_true",
+        help="Skip Git repository initialization (`git init`).",
+    )
+    proj_create.add_argument(
+        "--no-venv",
+        action="store_true",
+        help="Skip local `.venv` creation (Python stack).",
+    )
+    proj_create.add_argument(
+        "--no-cargo-init",
+        action="store_true",
+        help="Skip `cargo init` and use the built-in offline Rust template (Rust stack).",
+    )
+    proj_create.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview planned directory tree, files, and tool steps with zero writes.",
+    )
+    proj_create.add_argument(
+        "--force",
+        action="store_true",
+        help="Allow scaffolding into an existing non-empty directory (still rejects symlinks).",
+    )
+    proj_create.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit structured JSON scaffolding result.",
+    )
+
+    proj_profiles = proj_sub.add_parser(
+        "profiles",
+        help="List built-in project setup profiles or inspect a profile.",
+    )
+    prof_sub = proj_profiles.add_subparsers(dest="profiles_command", required=True)
+    prof_list = prof_sub.add_parser("list", help="List built-in setup profiles.")
+    prof_list.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit structured JSON profile list.",
+    )
+    prof_show = prof_sub.add_parser(
+        "show",
+        help="Inspect a built-in profile or validate and display a .toml/.json profile file.",
+    )
+    prof_show.add_argument(
+        "profile_spec",
+        metavar="name_or_path",
+        help="Built-in profile name or path to a .toml/.json profile file.",
+    )
+    prof_show.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit structured JSON profile definition.",
+    )
+
     return parser
 
 
@@ -334,6 +462,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     try:
+        if args.top_command == "env":
+            return _handle_env(args)
+
+        if args.top_command == "project":
+            return _handle_project(args)
+
         if args.top_command == "system" and args.system_command == "monitor":
             return _handle_system_monitor(args)
 
@@ -378,6 +512,18 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         parser.error("Unknown command")
         return 2
+    except ProjectValidationError as exc:
+        if getattr(args, "as_json", False):
+            _print_json_envelope(exc.to_error_envelope())
+        else:
+            print(f"sysdoc error: {exc.message}", file=sys.stderr)
+        return 2
+    except ProjectError as exc:
+        if getattr(args, "as_json", False):
+            _print_json_envelope(exc.to_error_envelope())
+        else:
+            print(f"sysdoc error: {exc.message}", file=sys.stderr)
+        return 1
     except SysDocEngineError as exc:
         print(f"sysdoc error: {exc}", file=sys.stderr)
         return 1
@@ -809,6 +955,73 @@ def _handle_startup_apply(
         )
         print(format_startup_apply(applied))
     return 0
+
+
+def _handle_env(args: argparse.Namespace) -> int:
+    if args.env_command == "check":
+        report = check_environment(stack=args.stack)
+        if args.as_json:
+            _print_json_envelope(report.to_dict())
+        else:
+            print(format_env_check(report))
+        return 0
+    return 2
+
+
+def _handle_project(args: argparse.Namespace) -> int:
+    try:
+        if args.project_command == "create":
+            result = scaffold_project(
+                stack=args.stack,
+                name=args.name,
+                base_dir=args.base_dir,
+                profile_spec=args.profile_spec,
+                no_git=args.no_git,
+                no_venv=args.no_venv,
+                no_cargo_init=args.no_cargo_init,
+                dry_run=args.dry_run,
+                force=args.force,
+            )
+            if args.as_json:
+                _print_json_envelope(result.to_dict())
+            else:
+                print(format_project_create(result))
+            return 0
+
+        if args.project_command == "profiles":
+            if args.profiles_command == "list":
+                profiles = list_builtin_profiles()
+                if args.as_json:
+                    _print_json_envelope(
+                        {
+                            "schema_version": 1,
+                            "status": "success",
+                            "profiles": [p.to_dict() for p in profiles],
+                        }
+                    )
+                else:
+                    print(format_profiles_list(profiles))
+                return 0
+
+            if args.profiles_command == "show":
+                profile = resolve_profile(args.profile_spec)
+                if args.as_json:
+                    _print_json_envelope(
+                        {
+                            "schema_version": 1,
+                            "status": "success",
+                            "profile": profile.to_dict(),
+                        }
+                    )
+                else:
+                    print(format_profile_detail(profile))
+                return 0
+    except ProjectError:
+        raise
+    except OSError as exc:
+        raise ProjectError("FILESYSTEM_ERROR", str(exc)) from exc
+
+    return 2
 
 
 def _prompt_confirmation(prompt: str) -> str:

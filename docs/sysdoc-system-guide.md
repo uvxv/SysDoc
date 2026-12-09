@@ -18,7 +18,7 @@ SysDoc enforces a strict one-way 5-crate Rust dependency graph (`unsafe_code = "
 3. **`crates/sysdoc-platform`** *(depends on `sysdoc-core`, `sysdoc-guard`)* — **Sole crate allowed to contain `#[cfg(target_os = "...")]` (`src/lib.rs`)** and OS modules (`windows/`, `linux/`, `macos/`). Hosts `WarmTelemetrySession` (warm `sysinfo::System`), read-only storage analysis, TOCTOU-safe storage cleanup, cross-platform startup discovery, and token + backup-gated `SafeStartupMutator` adapters.
 4. **`crates/sysdoc-protocol`** *(depends on `sysdoc-core`, `sysdoc-guard`)* — Strict `#[serde(deny_unknown_fields)]` request parsing across 14 Protocol v1 commands, `1 MiB` frame cap, and canonical exit codes (`0, 2..=10`).
 5. **`crates/sysdoc-cli`** *(depends on all four)* — Headless binary supporting one-shot execution (`--stdin`, `--request-json`, subcommands) and persistent session-scoped `sysdoc-cli serve` mode (`stdout` = NDJSON only; `stderr` = `tracing` diagnostics).
-6. **`python/sysdoc/`** — Installable Python 3.11+ package (`shell=False`, explicit per-request timeouts, `EngineClient` for one-shot commands, `SessionEngineClient` for warm `serve` sessions, and terminal/JSON formatters).
+6. **`python/sysdoc/`** — Installable Python 3.11+ package (`shell=False`, explicit per-request timeouts, `EngineClient` for one-shot commands, `SessionEngineClient` for warm `serve` sessions, terminal/JSON formatters, and the **Phase 4 Developer Environment Manager** under `projects/` + `templates/` loaded via `importlib.resources`).
 
 ---
 
@@ -70,6 +70,45 @@ SYSDOC_LOCK_MODE=elevated_maintenance sysdoc startup restore <backup_id> --apply
 # Verify full hash-chained audit trail
 sysdoc audit verify
 sysdoc audit list --limit 20
+```
+
+### Developer Environment Management (`sysdoc env` & `sysdoc project`)
+Phase 4 runs purely in the standard-library Python layer (`shell=False`, 100% offline, no-overwrite by default, symlink/reparse-point safe):
+
+```bash
+# Probe local Python, venv, Git, Rust (rustc/cargo), CMake, and C/C++ compilers
+sysdoc env check
+sysdoc env check --stack cpp --json
+
+# Inspect built-in setup profiles (standard, minimal, python-lib, rust-bin, c-cmake, cpp-cmake)
+sysdoc project profiles list
+sysdoc project profiles show python-lib
+
+# Preview planned directory tree, files, and tool steps with zero filesystem writes
+sysdoc project create python demo-service --dry-run
+
+# Scaffold Python, Rust, C, and C++ projects offline
+sysdoc project create python demo-service --dir ~/Projects
+sysdoc project create rust cli-worker --profile rust-bin
+sysdoc project create c embedded-util --profile c-cmake --no-git
+sysdoc project create cpp math-core --profile ./my-profile.toml
+```
+
+#### Custom Setup Profile Format (`.toml` or `.json`)
+Custom profile files enforce a strict allowlist schema (no arbitrary shell hooks or post-create scripts are permitted):
+
+```toml
+name = "team-cpp23"
+description = "Offline C++23 CMake executable scaffold"
+stack = "cpp"                # Optional: "python" | "rust" | "c" | "cpp" (omit for any stack)
+git = true                   # Run `git init` (overridden by --no-git)
+venv = false                 # Create offline `.venv` for Python projects (overridden by --no-venv)
+cargo_init = false           # Run `cargo init --vcs none` for Rust projects (overridden by --no-cargo-init)
+python_requires = ">=3.11"   # Validated PEP 440 version specifier
+c_standard = "17"            # Allowed: "99", "11", "17", "23"
+cpp_standard = "23"          # Allowed: "14", "17", "20", "23"
+license = "MIT OR Apache-2.0"
+author = "Platform Team"
 ```
 
 ---

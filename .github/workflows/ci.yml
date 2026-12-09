@@ -95,3 +95,40 @@ jobs:
               run(["sysdoc", "storage", "clean", "--dry-run", "--min-age-seconds", "0"], env)
               run(["sysdoc", "startup", "list"], env)
               run(["sysdoc", "startup", "backups"], env)
+
+              # Phase 4 Developer Environment Manager smoke checks (read-only + isolated tempdir)
+              proj_sandbox = root / "projects_sandbox"
+              proj_sandbox.mkdir()
+              run(["sysdoc", "env", "check", "--json"], env)
+              run(["sysdoc", "project", "profiles", "list", "--json"], env)
+              run(
+                  [
+                      "sysdoc",
+                      "project",
+                      "create",
+                      "python",
+                      "ci-dry-demo",
+                      "--dir",
+                      str(proj_sandbox),
+                      "--dry-run",
+                      "--json",
+                  ],
+                  env,
+              )
+              assert not (proj_sandbox / "ci-dry-demo").exists()
+              run(
+                  [
+                      "sysdoc",
+                      "project",
+                      "create",
+                      "cpp",
+                      "ci-cpp-demo",
+                      "--dir",
+                      str(proj_sandbox),
+                      "--profile",
+                      "minimal",
+                      "--json",
+                  ],
+                  env,
+              )
+              assert (proj_sandbox / "ci-cpp-demo" / "CMakeLists.txt").is_file()

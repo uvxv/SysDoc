@@ -1,0 +1,11 @@
+"""{{PROJECT_NAME}} package."""
+
+from __future__ import annotations
+
+__all__ = ["greet", "__version__"]
+__version__ = "0.1.0"
+
+
+def greet(name: str = "world") -> str:
+    """Return a greeting message."""
+    return f"Hello, {name} from {{PROJECT_NAME}}!"

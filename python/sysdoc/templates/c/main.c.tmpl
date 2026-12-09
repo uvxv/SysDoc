@@ -1,0 +1,12 @@
+#include <stdio.h>
+
+#include "{{CMAKE_TARGET}}.h"
+
+const char *{{CMAKE_TARGET}}_greeting(void) {
+    return "Hello from {{PROJECT_NAME}}!";
+}
+
+int main(void) {
+    puts({{CMAKE_TARGET}}_greeting());
+    return 0;
+}

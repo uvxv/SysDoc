@@ -1,28 +1,31 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="SysDoc">
   <defs>
-    <linearGradient id="sys-indigo-light" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#6366F1" />
-      <stop offset="100%" stop-color="#4338CA" />
+    <!-- Light Mode: Deep Cobalt & Electric Cyan -->
+    <linearGradient id="sys-cobalt-light" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#3B82F6" />
+      <stop offset="100%" stop-color="#1D4ED8" />
     </linearGradient>
-    <linearGradient id="sys-indigo-dark" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#A5B4FC" />
-      <stop offset="100%" stop-color="#6366F1" />
+    <linearGradient id="doc-cyan-light" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#06B6D4" />
+      <stop offset="100%" stop-color="#0891B2" />
     </linearGradient>
-    <linearGradient id="doc-mint-light" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#10B981" />
-      <stop offset="100%" stop-color="#047857" />
+
+    <!-- Dark Mode: Lifted Cobalt & Electric Cyan -->
+    <linearGradient id="sys-cobalt-dark" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#60A5FA" />
+      <stop offset="100%" stop-color="#1D4ED8" />
     </linearGradient>
-    <linearGradient id="doc-mint-dark" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#6EE7B7" />
-      <stop offset="100%" stop-color="#10B981" />
+    <linearGradient id="doc-cyan-dark" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#22D3EE" />
+      <stop offset="100%" stop-color="#0891B2" />
     </linearGradient>
   </defs>
   <style>
-    .s-fill { fill: url(#sys-indigo-light); }
-    .d-fill { fill: url(#doc-mint-light); }
+    .s-fill { fill: url(#sys-cobalt-light); }
+    .d-fill { fill: url(#doc-cyan-light); }
     @media (prefers-color-scheme: dark) {
-      .s-fill { fill: url(#sys-indigo-dark); }
-      .d-fill { fill: url(#doc-mint-dark); }
+      .s-fill { fill: url(#sys-cobalt-dark); }
+      .d-fill { fill: url(#doc-cyan-dark); }
     }
   </style>
   <g transform="translate(-56.32, -56.32) scale(1.2200)">
