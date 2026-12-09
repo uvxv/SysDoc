@@ -1,0 +1,23 @@
+"""Smoke tests for {{PACKAGE_NAME}} (stdlib unittest & pytest compatible)."""
+
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+
+SRC_DIR = Path(__file__).resolve().parents[1] / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from {{PACKAGE_NAME}} import __version__, greet  # noqa: E402
+
+
+class SmokeTests(unittest.TestCase):
+    def test_version_and_greet(self) -> None:
+        self.assertEqual(__version__, "0.1.0")
+        self.assertIn("{{PROJECT_NAME}}", greet("SysDoc"))
+
+
+if __name__ == "__main__":
+    unittest.main()

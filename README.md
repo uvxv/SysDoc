@@ -9,7 +9,7 @@ Cross-platform system utility and developer-environment manager built with a **h
 3. `crates/sysdoc-platform`: OS adapters isolated behind `#[cfg(target_os = "...")]` (`windows/`, `linux/`, `macos/`), warm session telemetry (`WarmTelemetrySession`), read-only `walkdir` storage analyzer, TOCTOU-revalidating storage cleaner, and cross-OS startup discovery + reversible user-scoped startup mutators.
 4. `crates/sysdoc-protocol`: Protocol v1 envelopes (`"status": "success" | "error"`), strict validation across 14 commands, and canonical exit codes (`0`, `2..=10`).
 5. `crates/sysdoc-cli`: Headless Protocol v1 binary supporting one-shot (`--stdin`, `--request-json`, subcommands) and session-scoped `serve` worker modes (`stderr`-only logs).
-6. `python/sysdoc/`: Standard-library `EngineClient` & `SessionEngineClient` subprocess wrappers and `sysdoc` CLI.
+6. `python/sysdoc/`: Standard-library `EngineClient` & `SessionEngineClient` subprocess wrappers, Developer Environment Manager (`projects/`, `templates/` via `importlib.resources`), and `sysdoc` CLI.
 
 ## Build & Run
 
@@ -43,6 +43,17 @@ SYSDOC_LOCK_MODE=elevated_maintenance sysdoc startup disable <entry_id> --apply
 sysdoc startup enable <entry_id> --dry-run
 sysdoc startup backups
 SYSDOC_LOCK_MODE=elevated_maintenance sysdoc startup restore <backup_id> --apply
+
+# Phase 4 Developer Environment Manager (Toolchain Diagnostics, Offline Scaffolding & Setup Profiles)
+sysdoc env check
+sysdoc env check --stack rust --json
+sysdoc project profiles list
+sysdoc project profiles show cpp-cmake
+sysdoc project create python my-service --dry-run
+sysdoc project create python my-service --dir ./workspace
+sysdoc project create rust fast-cli --profile rust-bin
+sysdoc project create c core-lib --profile c-cmake --no-git
+sysdoc project create cpp render-engine --profile ./team-profile.toml
 ```
 
 See [`docs/protocol-v1.md`](docs/protocol-v1.md), [`docs/platform-notes.md`](docs/platform-notes.md), and [`docs/sysdoc-system-guide.md`](docs/sysdoc-system-guide.md) for complete protocol schemas, OS security boundaries, and operational workflows.

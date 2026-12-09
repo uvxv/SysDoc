@@ -26,6 +26,9 @@ package-dir = { "" = "python" }
 [tool.setuptools.packages.find]
 where = ["python"]
 
+[tool.setuptools.package-data]
+"sysdoc.templates" = ["*/*.tmpl"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 

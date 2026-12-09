@@ -1,6 +1,13 @@
-"""Human-readable terminal formatters for SysDoc Phase 1 and Phase 2 outputs."""
+"""Human-readable terminal formatters for SysDoc Phase 1–4 outputs."""
 
 from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from sysdoc.projects.profiles import ProjectProfile
+    from sysdoc.projects.scaffold import ScaffoldResult
+    from sysdoc.projects.toolchain import EnvCheckReport
 
 from sysdoc.protocol import (
     AuditListData,
@@ -265,10 +272,16 @@ def format_audit_list(report: AuditListData) -> str:
             extra += f"  target={entry.target_id}"
         if entry.backup_id:
             extra += f"  backup={entry.backup_id}"
+        if entry.operation.startswith("startup."):
+            metrics = f"applied={entry.targets_deleted}/{entry.targets_attempted}"
+        else:
+            metrics = (
+                f"deleted={entry.targets_deleted}/{entry.targets_attempted}  "
+                f"reclaimed={format_bytes(entry.bytes_reclaimed)}"
+            )
         lines.append(
             f"seq={entry.sequence}  status={entry.status:<7}  op={entry.operation}  "
-            f"mode={entry.lock_mode}  deleted={entry.targets_deleted}/{entry.targets_attempted}  "
-            f"reclaimed={format_bytes(entry.bytes_reclaimed)}{extra}"
+            f"mode={entry.lock_mode}  {metrics}{extra}"
         )
     return "\n".join(lines)
 
@@ -508,4 +521,130 @@ def format_startup_backups(report: StartupBackupsData) -> str:
         lines.append(f"  Location: {item.location}")
         if item.corrupt_reason:
             lines.append(f"  Error   : {item.corrupt_reason}")
+    return "\n".join(lines)
+
+
+# --- Phase 4 Developer Environment Manager Formatters ---
+
+
+def format_env_check(report: EnvCheckReport) -> str:
+    """Render developer toolchain diagnostics and stack readiness."""
+    filter_note = f" [stack={report.stack_filter}]" if report.stack_filter else ""
+    lines = [
+        f"Developer Environment Check{filter_note}",
+        "=" * 78,
+        f"Platform       : {report.os_name} / {report.arch}",
+        f"Python Runtime : {report.python_runtime}",
+        "",
+        "Toolchain Probes",
+        "----------------",
+        f"{'TOOL':<10}  {'STATUS':<10}  {'VERSION':<18}  {'PATH'}",
+        f"{'-' * 10}  {'-' * 10}  {'-' * 18}  {'-' * 34}",
+    ]
+    hints: list[tuple[str, str]] = []
+    for tool in report.tools:
+        ver = tool.version or "N/A"
+        path_disp = tool.path or "-"
+        lines.append(f"{tool.name:<10}  {tool.status:<10}  {ver:<18}  {path_disp}")
+        if tool.detail:
+            lines.append(f"            Detail: {tool.detail}")
+        if tool.status != "available" and tool.remediation:
+            hints.append((tool.name, tool.remediation))
+
+    lines.append("")
+    lines.append("Stack Readiness")
+    lines.append("---------------")
+    for stack_name, st in report.stacks.items():
+        badge = "READY" if st.ready else "INCOMPLETE"
+        lines.append(f"[{badge:<10}] {stack_name:<7} - {st.summary}")
+
+    if hints:
+        lines.append("")
+        lines.append("Remediation Hints")
+        lines.append("-----------------")
+        for tool_name, hint in hints:
+            lines.append(f"- {tool_name}: {hint}")
+
+    return "\n".join(lines)
+
+
+def format_project_create(result: ScaffoldResult) -> str:
+    """Render project scaffolding summary (dry-run or applied)."""
+    mode_tag = " (DRY-RUN - no files written)" if result.dry_run else ""
+    lines = [
+        f"Project Scaffold{mode_tag}",
+        "=" * 64,
+        f"Stack        : {result.stack}",
+        f"Project Name : {result.project_name}",
+        f"Profile      : {result.profile}",
+        f"Target Dir   : {result.target_dir}",
+        "",
+        "Files",
+        "-----",
+    ]
+    for item in result.files:
+        lines.append(f"  [{item.action:<11}] {item.path}")
+
+    lines.append("")
+    lines.append("Tool Steps")
+    lines.append("----------")
+    if not result.steps:
+        lines.append("  None.")
+    else:
+        for step in result.steps:
+            lines.append(f"  [{step.status:<8}] {step.name:<11} - {step.detail}")
+
+    if result.warnings:
+        lines.append("")
+        lines.append("Warnings")
+        lines.append("--------")
+        for warn_msg in result.warnings:
+            lines.append(f"  ! {warn_msg}")
+
+    return "\n".join(lines)
+
+
+def format_profiles_list(profiles: list[ProjectProfile]) -> str:
+    """Render built-in setup profiles summary."""
+    lines = [
+        f"Project Setup Profiles ({len(profiles)} built-in)",
+        "=" * 78,
+        f"{'NAME':<14}  {'STACK':<8}  {'GIT':<5}  {'VENV':<5}  {'CARGO':<5}  {'DESCRIPTION'}",
+        f"{'-' * 14}  {'-' * 8}  {'-' * 5}  {'-' * 5}  {'-' * 5}  {'-' * 30}",
+    ]
+    for prof in profiles:
+        st = prof.stack or "any"
+        git_s = "yes" if prof.git else "no"
+        venv_s = "yes" if prof.venv else "no"
+        cargo_s = "yes" if prof.cargo_init else "no"
+        lines.append(
+            f"{prof.name:<14}  {st:<8}  {git_s:<5}  {venv_s:<5}  {cargo_s:<5}  {prof.description}"
+        )
+    return "\n".join(lines)
+
+
+def format_profile_detail(profile: ProjectProfile) -> str:
+    """Render full configuration fields of a resolved setup profile."""
+    lines = [
+        f"Project Setup Profile: {profile.name}",
+        "=" * 54,
+        f"Name            : {profile.name}",
+        f"Source          : {profile.source}",
+    ]
+    if profile.source_path:
+        lines.append(f"Source Path     : {profile.source_path}")
+    lines.extend(
+        [
+            f"Target Stack    : {profile.stack or 'any'}",
+            f"Description     : {profile.description}",
+            f"Git Init        : {'yes' if profile.git else 'no'}",
+            f"Python .venv    : {'yes' if profile.venv else 'no'}",
+            f"Cargo Init      : {'yes' if profile.cargo_init else 'no'}",
+            f"Python Requires : {profile.python_requires}",
+            f"C Standard      : C{profile.c_standard}",
+            f"C++ Standard    : C++{profile.cpp_standard}",
+            f"License         : {profile.license}",
+            f"Author          : {profile.author or 'N/A'}",
+        ]
+    )
     return "\n".join(lines)
