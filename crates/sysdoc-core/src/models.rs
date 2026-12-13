@@ -37,6 +37,12 @@ pub struct FeatureFlags {
     pub startup_inspection: bool,
     #[serde(default)]
     pub startup_management: bool,
+    #[serde(default)]
+    pub hardware_telemetry: bool,
+    #[serde(default)]
+    pub storage_tree: bool,
+    #[serde(default)]
+    pub network_visibility: bool,
 }
 
 /// Response payload for the `capabilities` command.
@@ -555,6 +561,366 @@ pub struct StartupBackupsReport {
     pub backups: Vec<StartupBackupItem>,
 }
 
+// --- Phase 5A Read-Only Hardware Telemetry, Disk Tree & Network Visibility Models ---
+
+/// Unprivileged CPU topology and identification inventory (`hardware.inventory`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HardwareCpuInventory {
+    pub brand: Option<String>,
+    pub vendor_id: Option<String>,
+    pub arch: String,
+    pub physical_core_count: Option<u32>,
+    pub logical_core_count: u32,
+    pub base_frequency_mhz: Option<u64>,
+}
+
+/// Physical RAM and best-effort DIMM slot summary (`hardware.inventory`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HardwareMemoryInventory {
+    pub total_bytes: u64,
+    pub total_swap_bytes: u64,
+    pub populated_slots: Option<u32>,
+    pub total_slots: Option<u32>,
+    pub memory_type: Option<String>,
+    pub speed_mts: Option<u32>,
+}
+
+/// System, motherboard, and firmware/BIOS identification (`hardware.inventory`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HardwareBoardInventory {
+    pub system_vendor: Option<String>,
+    pub product_name: Option<String>,
+    pub product_version: Option<String>,
+    pub board_vendor: Option<String>,
+    pub board_name: Option<String>,
+    pub board_version: Option<String>,
+    pub bios_version: Option<String>,
+}
+
+/// Best-effort unprivileged GPU adapter summary (`hardware.inventory`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HardwareGpuEntry {
+    pub name: String,
+    pub vendor: Option<String>,
+    pub pci_address: Option<String>,
+    pub vram_bytes: Option<u64>,
+    pub driver_version: Option<String>,
+}
+
+/// Storage device / volume hardware summary (`hardware.inventory`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HardwareStorageDeviceEntry {
+    pub name: String,
+    pub mount_point: String,
+    pub model: Option<String>,
+    pub kind: String,
+    pub file_system: Option<String>,
+    pub capacity_bytes: u64,
+    pub available_bytes: u64,
+    pub is_removable: bool,
+    pub is_read_only: bool,
+}
+
+/// Response payload for `hardware.inventory`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HardwareInventoryReport {
+    pub cpu: HardwareCpuInventory,
+    pub memory: HardwareMemoryInventory,
+    pub board: HardwareBoardInventory,
+    pub gpus: Vec<HardwareGpuEntry>,
+    pub storage_devices: Vec<HardwareStorageDeviceEntry>,
+    pub availability_notes: Vec<AvailabilityNote>,
+}
+
+/// User-space hardware sensor reading (`hardware.sensors`; zero ring-0 drivers).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SensorReading {
+    pub label: String,
+    pub category: String,
+    pub temperature_celsius: Option<f32>,
+    pub max_celsius: Option<f32>,
+    pub critical_celsius: Option<f32>,
+    pub rpm: Option<u32>,
+    pub source: String,
+}
+
+/// Response payload for `hardware.sensors`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HardwareSensorsReport {
+    pub readings: Vec<SensorReading>,
+    pub availability_notes: Vec<AvailabilityNote>,
+}
+
+/// Host power supply source (`hardware.power_state`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PowerSource {
+    Ac,
+    Battery,
+    Unknown,
+}
+
+impl PowerSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ac => "ac",
+            Self::Battery => "battery",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Laptop battery charge, health, wear, and runtime estimate (`hardware.power_state`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BatteryHealthEntry {
+    pub name: String,
+    pub vendor: Option<String>,
+    pub model: Option<String>,
+    pub state: String,
+    pub charge_percent: Option<f32>,
+    pub design_capacity_mwh: Option<u64>,
+    pub full_charge_capacity_mwh: Option<u64>,
+    pub current_energy_mwh: Option<u64>,
+    pub wear_percent: Option<f32>,
+    pub cycle_count: Option<u32>,
+    pub time_to_empty_seconds: Option<u64>,
+    pub time_to_full_seconds: Option<u64>,
+}
+
+/// Best-effort recent OS wake or resume event (`hardware.power_state`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WakeEventEntry {
+    pub timestamp: Option<String>,
+    pub wake_type: Option<String>,
+    pub reason: String,
+    pub source: String,
+}
+
+/// Response payload for `hardware.power_state`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HardwarePowerStateReport {
+    pub power_source: PowerSource,
+    pub active_power_plan: Option<String>,
+    pub batteries: Vec<BatteryHealthEntry>,
+    pub recent_wake_events: Vec<WakeEventEntry>,
+    pub availability_notes: Vec<AvailabilityNote>,
+}
+
+/// Query options for `storage.tree`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageTreeQuery {
+    pub path: Option<String>,
+    pub max_depth: u32,
+    pub top_dirs: u32,
+    pub top_files: u32,
+    pub max_entries: u32,
+    pub find_duplicates: bool,
+    pub min_duplicate_bytes: u64,
+    pub max_duplicate_groups: u32,
+}
+
+impl Default for StorageTreeQuery {
+    fn default() -> Self {
+        use crate::policy::{
+            DEFAULT_MAX_DUPLICATE_GROUPS, DEFAULT_MIN_DUPLICATE_BYTES, DEFAULT_TREE_MAX_DEPTH,
+            DEFAULT_TREE_MAX_ENTRIES, DEFAULT_TREE_TOP_DIRS, DEFAULT_TREE_TOP_FILES,
+        };
+        Self {
+            path: None,
+            max_depth: DEFAULT_TREE_MAX_DEPTH,
+            top_dirs: DEFAULT_TREE_TOP_DIRS,
+            top_files: DEFAULT_TREE_TOP_FILES,
+            max_entries: DEFAULT_TREE_MAX_ENTRIES,
+            find_duplicates: false,
+            min_duplicate_bytes: DEFAULT_MIN_DUPLICATE_BYTES,
+            max_duplicate_groups: DEFAULT_MAX_DUPLICATE_GROUPS,
+        }
+    }
+}
+
+/// Bounded hierarchical directory tree node inside `storage.tree`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageTreeNode {
+    pub name: String,
+    pub path: String,
+    pub depth: u32,
+    pub size_bytes: u64,
+    pub file_count: u64,
+    pub dir_count: u64,
+    pub children: Vec<StorageTreeNode>,
+}
+
+/// Verified exact SHA-256 duplicate file group discovered by `storage.tree` (read-only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DuplicateFileGroup {
+    pub sha256: String,
+    pub file_size_bytes: u64,
+    pub reclaimable_bytes: u64,
+    pub paths: Vec<String>,
+}
+
+/// Response payload for `storage.tree`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageTreeReport {
+    pub root_path: String,
+    pub max_depth: u32,
+    pub walked_entries: u64,
+    pub total_bytes: u64,
+    pub total_files: u64,
+    pub total_directories: u64,
+    pub skipped_symlinks: u64,
+    pub skipped_permission_denied: u64,
+    pub other_error_count: u64,
+    pub truncated: bool,
+    pub max_entries_reached: bool,
+    pub truncation_reasons: Vec<String>,
+    pub tree: StorageTreeNode,
+    pub top_directories: Vec<DirectoryUsageEntry>,
+    pub top_files: Vec<FileUsageEntry>,
+    pub duplicate_scan_enabled: bool,
+    pub total_duplicate_reclaimable_bytes: u64,
+    pub duplicate_hash_errors: u64,
+    pub duplicate_groups: Vec<DuplicateFileGroup>,
+}
+
+/// Read-only network interface inventory and throughput entry (`network.interfaces`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NetworkInterfaceEntry {
+    pub name: String,
+    pub is_up: bool,
+    pub operational_state: String,
+    pub interface_type: String,
+    pub mac_address: Option<String>,
+    pub mtu: Option<u64>,
+    pub ipv4_addresses: Vec<String>,
+    pub ipv6_addresses: Vec<String>,
+    pub rx_bytes_total: u64,
+    pub tx_bytes_total: u64,
+    pub rx_packets_total: u64,
+    pub tx_packets_total: u64,
+    pub rx_bytes_per_sec: Option<f64>,
+    pub tx_bytes_per_sec: Option<f64>,
+    pub link_speed_mbps: Option<u64>,
+    pub wifi_ssid: Option<String>,
+    pub wifi_link_speed_mbps: Option<u64>,
+}
+
+/// Response payload for `network.interfaces`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NetworkInterfacesReport {
+    pub interfaces: Vec<NetworkInterfaceEntry>,
+    pub dns_servers: Vec<String>,
+    pub default_gateway: Option<String>,
+    pub warm_throughput_sampled: bool,
+    pub availability_notes: Vec<AvailabilityNote>,
+}
+
+/// Transport protocol for `network.connections`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SocketProtocol {
+    Tcp,
+    Udp,
+}
+
+impl SocketProtocol {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Udp => "udp",
+        }
+    }
+}
+
+/// Validated filter options for `network.connections`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkConnectionsQuery {
+    pub protocol: Option<SocketProtocol>,
+    pub listening_only: bool,
+    pub port: Option<u16>,
+    pub pid: Option<u32>,
+    pub limit: u32,
+}
+
+impl Default for NetworkConnectionsQuery {
+    fn default() -> Self {
+        Self {
+            protocol: None,
+            listening_only: false,
+            port: None,
+            pid: None,
+            limit: crate::policy::DEFAULT_CONNECTIONS_LIMIT,
+        }
+    }
+}
+
+/// Unprivileged active TCP/UDP socket or listener (`network.connections`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkConnectionEntry {
+    pub protocol: SocketProtocol,
+    pub ip_version: u8,
+    pub local_addr: String,
+    pub local_port: u16,
+    pub remote_addr: Option<String>,
+    pub remote_port: Option<u16>,
+    pub state: String,
+    pub pid: Option<u32>,
+    pub process_name: Option<String>,
+}
+
+/// Response payload for `network.connections`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkConnectionsReport {
+    pub total_connection_count: u32,
+    pub matched_connection_count: u32,
+    pub returned_connection_count: u32,
+    pub connections: Vec<NetworkConnectionEntry>,
+    pub availability_notes: Vec<AvailabilityNote>,
+}
+
+/// Returns `true` when `conn` is a TCP listener (`state == "listen"`) or an unbound UDP socket (`remote_port == None`).
+pub fn connection_is_listening(conn: &NetworkConnectionEntry) -> bool {
+    match conn.protocol {
+        SocketProtocol::Tcp => conn.state == "listen",
+        SocketProtocol::Udp => conn.remote_port.is_none(),
+    }
+}
+
+/// Deterministically filters, sorts, and bounds `network.connections` results across all OSes.
+pub fn filter_sort_and_count_connections(
+    mut connections: Vec<NetworkConnectionEntry>,
+    query: &NetworkConnectionsQuery,
+) -> (Vec<NetworkConnectionEntry>, u32) {
+    if let Some(proto) = query.protocol {
+        connections.retain(|c| c.protocol == proto);
+    }
+    if query.listening_only {
+        connections.retain(connection_is_listening);
+    }
+    if let Some(port) = query.port {
+        connections.retain(|c| c.local_port == port || c.remote_port == Some(port));
+    }
+    if let Some(pid) = query.pid {
+        connections.retain(|c| c.pid == Some(pid));
+    }
+
+    let matched_count = connections.len() as u32;
+    connections.sort_by(|a, b| {
+        let a_listen = connection_is_listening(a);
+        let b_listen = connection_is_listening(b);
+        b_listen
+            .cmp(&a_listen)
+            .then_with(|| a.protocol.cmp(&b.protocol))
+            .then_with(|| a.local_port.cmp(&b.local_port))
+            .then_with(|| a.local_addr.cmp(&b.local_addr))
+            .then_with(|| a.remote_port.cmp(&b.remote_port))
+            .then_with(|| a.remote_addr.cmp(&b.remote_addr))
+            .then_with(|| a.pid.cmp(&b.pid))
+    });
+    connections.truncate(query.limit as usize);
+    (connections, matched_count)
+}
+
 /// Computes a percentage rounded to two decimal places when `total > 0`.
 pub fn compute_usage_percent(used: u64, total: u64) -> Option<f32> {
     if total == 0 {
@@ -781,5 +1147,74 @@ mod tests {
         };
 
         assert!(report.disks.is_empty());
+    }
+
+    #[test]
+    fn filters_connections_uniformly_for_tcp_listen_and_unbound_udp() {
+        let entries = vec![
+            NetworkConnectionEntry {
+                protocol: SocketProtocol::Tcp,
+                ip_version: 4,
+                local_addr: "127.0.0.1".to_string(),
+                local_port: 8080,
+                remote_addr: None,
+                remote_port: None,
+                state: "listen".to_string(),
+                pid: Some(100),
+                process_name: Some("web".to_string()),
+            },
+            NetworkConnectionEntry {
+                protocol: SocketProtocol::Tcp,
+                ip_version: 4,
+                local_addr: "127.0.0.1".to_string(),
+                local_port: 51234,
+                remote_addr: Some("127.0.0.1".to_string()),
+                remote_port: Some(8080),
+                state: "established".to_string(),
+                pid: Some(101),
+                process_name: Some("client".to_string()),
+            },
+            NetworkConnectionEntry {
+                protocol: SocketProtocol::Udp,
+                ip_version: 4,
+                local_addr: "0.0.0.0".to_string(),
+                local_port: 5353,
+                remote_addr: None,
+                remote_port: None,
+                state: "unconnected".to_string(),
+                pid: Some(102),
+                process_name: Some("mdns".to_string()),
+            },
+            NetworkConnectionEntry {
+                protocol: SocketProtocol::Udp,
+                ip_version: 4,
+                local_addr: "192.168.1.10".to_string(),
+                local_port: 55000,
+                remote_addr: Some("1.1.1.1".to_string()),
+                remote_port: Some(53),
+                state: "connected".to_string(),
+                pid: Some(103),
+                process_name: Some("resolver".to_string()),
+            },
+        ];
+
+        let listen_q = NetworkConnectionsQuery {
+            listening_only: true,
+            ..NetworkConnectionsQuery::default()
+        };
+        let (listening, matched) = filter_sort_and_count_connections(entries.clone(), &listen_q);
+        assert_eq!(matched, 2);
+        assert_eq!(listening.len(), 2);
+        assert_eq!(listening[0].local_port, 8080);
+        assert_eq!(listening[1].local_port, 5353);
+
+        let port_q = NetworkConnectionsQuery {
+            port: Some(8080),
+            ..NetworkConnectionsQuery::default()
+        };
+        let (by_port, matched_port) = filter_sort_and_count_connections(entries, &port_q);
+        assert_eq!(matched_port, 2);
+        assert_eq!(by_port[0].state, "listen");
+        assert_eq!(by_port[1].state, "established");
     }
 }

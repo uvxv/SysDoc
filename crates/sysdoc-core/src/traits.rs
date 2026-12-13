@@ -2,8 +2,10 @@
 
 use crate::error::CoreError;
 use crate::models::{
-    CapabilitiesReport, ProcessQuery, ProcessSnapshotReport, StartupListQuery, StartupListReport,
-    StorageAnalyzeQuery, StorageAnalyzeReport, SystemInfoQuery, SystemInfoReport,
+    CapabilitiesReport, HardwareInventoryReport, HardwarePowerStateReport, HardwareSensorsReport,
+    NetworkConnectionsQuery, NetworkConnectionsReport, NetworkInterfacesReport, ProcessQuery,
+    ProcessSnapshotReport, StartupListQuery, StartupListReport, StorageAnalyzeQuery,
+    StorageAnalyzeReport, StorageTreeQuery, StorageTreeReport, SystemInfoQuery, SystemInfoReport,
 };
 
 /// Contract implemented by OS-specific inspection backends in `sysdoc-platform`.
@@ -39,4 +41,34 @@ pub trait StartupInspectionProvider: Send + Sync {
         &self,
         query: &StartupListQuery,
     ) -> Result<StartupListReport, CoreError>;
+}
+
+/// Read-only unprivileged hardware inventory, user-space sensors, and power state trait (Phase 5A).
+pub trait HardwareInspectionProvider: Send + Sync {
+    /// Collects unprivileged CPU, RAM, motherboard/BIOS, GPU, and storage device inventory.
+    fn hardware_inventory(&self) -> Result<HardwareInventoryReport, CoreError>;
+
+    /// Collects unprivileged user-space temperature and fan readings (zero ring-0 drivers).
+    fn hardware_sensors(&self) -> Result<HardwareSensorsReport, CoreError>;
+
+    /// Collects unprivileged AC/battery power state, active OS power plan, battery health, and wake events.
+    fn hardware_power_state(&self) -> Result<HardwarePowerStateReport, CoreError>;
+}
+
+/// Read-only bounded directory tree and opt-in 3-stage duplicate analyzer trait (Phase 5A).
+pub trait StorageTreeProvider: Send + Sync {
+    /// Analyzes hierarchical directory sizes and optional exact SHA-256 duplicates without mutating files.
+    fn storage_tree(&self, query: &StorageTreeQuery) -> Result<StorageTreeReport, CoreError>;
+}
+
+/// Read-only unprivileged network interface and active socket visibility trait (Phase 5A).
+pub trait NetworkInspectionProvider: Send + Sync {
+    /// Collects network interfaces, counters, best-effort DNS/gateway, and warm session throughput deltas.
+    fn network_interfaces(&self) -> Result<NetworkInterfacesReport, CoreError>;
+
+    /// Collects unprivileged active TCP/UDP sockets, listeners, and accessible owning PIDs.
+    fn network_connections(
+        &self,
+        query: &NetworkConnectionsQuery,
+    ) -> Result<NetworkConnectionsReport, CoreError>;
 }
