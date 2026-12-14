@@ -1,6 +1,7 @@
 //! Windows platform adapter (no elevated privileges required).
 
 mod hardware;
+mod logs;
 mod network;
 mod startup;
 
@@ -12,10 +13,10 @@ use std::path::{Path, PathBuf};
 use sysdoc_core::{
     AvailabilityNote, CapabilitiesReport, CoreError, EnvironmentHints, HardwareInspectionProvider,
     HardwareInventoryReport, HardwarePowerStateReport, HardwareSensorsReport,
-    NetworkConnectionsQuery, NetworkConnectionsReport, NetworkInspectionProvider,
-    NetworkInterfacesReport, PlatformDescriptor, ProcessQuery, ProcessSnapshotReport, StartupKind,
-    StartupListQuery, StartupListReport, SystemInfoQuery, SystemInfoReport,
-    SystemInspectionProvider,
+    LogsInspectionProvider, LogsRecentQuery, LogsRecentReport, NetworkConnectionsQuery,
+    NetworkConnectionsReport, NetworkInspectionProvider, NetworkInterfacesReport,
+    PlatformDescriptor, ProcessQuery, ProcessSnapshotReport, StartupKind, StartupListQuery,
+    StartupListReport, SystemInfoQuery, SystemInfoReport, SystemInspectionProvider,
 };
 use sysdoc_guard::{
     AllowlistedRoot, BackupReceipt, DenyZonePolicy, GuardEngine, GuardError, PlatformGuardContext,
@@ -259,5 +260,11 @@ impl NetworkInspectionProvider for WindowsPlatformProvider {
         query: &NetworkConnectionsQuery,
     ) -> Result<NetworkConnectionsReport, CoreError> {
         network::collect_windows_network_connections(query)
+    }
+}
+
+impl LogsInspectionProvider for WindowsPlatformProvider {
+    fn logs_recent(&self, query: &LogsRecentQuery) -> Result<LogsRecentReport, CoreError> {
+        logs::collect_windows_logs_recent(self, query)
     }
 }

@@ -7,10 +7,11 @@ pub mod validation;
 
 pub use commands::{
     AuditListArgs, AuditVerifyArgs, CapabilitiesArgs, GuardStatusArgs, HardwareInventoryArgs,
-    HardwarePowerStateArgs, HardwareSensorsArgs, NetworkConnectionsArgs, NetworkInterfacesArgs,
-    SessionShutdownArgs, StartupApplyArgs, StartupBackupsArgs, StartupListArgs, StartupPreviewArgs,
-    StorageAnalyzeArgs, StorageApplyArgs, StoragePreviewArgs, StorageTreeArgs, SystemInfoArgs,
-    SystemProcessesArgs, ValidatedCommand, ValidatedRequest, ALL_SUPPORTED_COMMANDS,
+    HardwarePowerStateArgs, HardwareSensorsArgs, LogsRecentArgs, NetworkConnectionsArgs,
+    NetworkInterfacesArgs, SessionShutdownArgs, StartupApplyArgs, StartupBackupsArgs,
+    StartupListArgs, StartupPreviewArgs, StorageAnalyzeArgs, StorageApplyArgs, StoragePreviewArgs,
+    StorageTreeArgs, SystemInfoArgs, SystemProcessesArgs, ValidatedCommand, ValidatedRequest,
+    ALL_SUPPORTED_COMMANDS,
 };
 pub use envelope::{
     ProtocolErrorPayload, RequestEnvelope, ResponseEnvelope, ResponseStatus, MAX_REQUEST_BYTES,

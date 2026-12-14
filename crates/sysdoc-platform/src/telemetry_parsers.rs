@@ -9,7 +9,10 @@ use std::collections::BTreeSet;
 use std::io::Cursor;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use sysdoc_core::{NetworkConnectionEntry, PowerSource, SocketProtocol, WakeEventEntry};
+use sysdoc_core::{
+    LogEventCategory, LogEventEntry, NetworkConnectionEntry, PowerSource, SocketProtocol,
+    WakeEventEntry,
+};
 
 /// Socket entry parsed from Linux `/proc/net/{tcp,tcp6,udp,udp6}` alongside its kernel socket inode.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -829,6 +832,923 @@ pub fn parse_windows_powercfg_lastwake(output: &str) -> Vec<WakeEventEntry> {
     }
 }
 
+// --- Cross-OS Log, Crash Report, and UTC Timestamp Parsers (`logs.recent`) ---
+
+const MAX_LOG_SUMMARY_CHARS: usize = 240;
+const MAX_LOG_DETAILS_CHARS: usize = 2048;
+
+/// Formats Unix epoch milliseconds into canonical UTC ISO-8601 (`YYYY-MM-DDTHH:MM:SS.mmmZ`).
+pub fn epoch_ms_to_iso8601_utc(epoch_ms: u64) -> String {
+    let total_secs = (epoch_ms / 1000) as i64;
+    let millis = epoch_ms % 1000;
+    let days = total_secs.div_euclid(86_400);
+    let secs_of_day = total_secs.rem_euclid(86_400) as u32;
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    let second = secs_of_day % 60;
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+}
+
+/// Parses ISO-8601 and macOS diagnostic timestamps (`T` or space separator, fractional seconds,
+/// `Z`, `+HHMM`, `-HHMM`, `+HH:MM`, or `-HH:MM` offsets) into Unix epoch milliseconds.
+pub fn parse_timestamp_to_epoch_ms(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 19 {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes[4] != b'-' || bytes[7] != b'-' || !matches!(bytes[10], b'T' | b't' | b' ') {
+        return None;
+    }
+
+    let year: i32 = trimmed[0..4].parse().ok()?;
+    let month: u32 = trimmed[5..7].parse().ok()?;
+    let day: u32 = trimmed[8..10].parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=max_days_in_month(year, month)).contains(&day) {
+        return None;
+    }
+
+    if bytes[13] != b':' || bytes[16] != b':' {
+        return None;
+    }
+    let hour: u32 = trimmed[11..13].parse().ok()?;
+    let minute: u32 = trimmed[14..16].parse().ok()?;
+    let second: u32 = trimmed[17..19].parse().ok()?;
+    if hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let clamped_sec = second.min(59);
+
+    let mut rest = &trimmed[19..];
+    let mut millis: i64 = 0;
+    if let Some(after_dot) = rest.strip_prefix('.').or_else(|| rest.strip_prefix(',')) {
+        let digit_len = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digit_len == 0 {
+            return None;
+        }
+        let frac = &after_dot[..digit_len];
+        millis = match digit_len {
+            1 => i64::from(frac.parse::<u32>().ok()?) * 100,
+            2 => i64::from(frac.parse::<u32>().ok()?) * 10,
+            _ => i64::from(frac[..3].parse::<u32>().ok()?),
+        };
+        rest = &after_dot[digit_len..];
+    }
+
+    let rest_trimmed = rest.trim();
+    let offset_ms: i64 = if rest_trimmed.is_empty()
+        || rest_trimmed.eq_ignore_ascii_case("z")
+        || rest_trimmed.eq_ignore_ascii_case("utc")
+        || rest_trimmed.eq_ignore_ascii_case("gmt")
+    {
+        0
+    } else {
+        // Strip any trailing timezone abbreviation after numeric offset (e.g. "+0000 UTC")
+        let token = rest_trimmed
+            .split_whitespace()
+            .next()
+            .unwrap_or(rest_trimmed);
+        parse_tz_offset_ms(token)?
+    };
+
+    let days = days_from_civil(year, month, day);
+    let utc_ms = days
+        .checked_mul(86_400_000)?
+        .checked_add(i64::from(hour) * 3_600_000)?
+        .checked_add(i64::from(minute) * 60_000)?
+        .checked_add(i64::from(clamped_sec) * 1_000)?
+        .checked_add(millis)?
+        .checked_sub(offset_ms)?;
+
+    u64::try_from(utc_ms).ok()
+}
+
+/// Parses concatenated Windows `wevtutil.exe` `<Event>...</Event>` XML blocks (`RenderedXml` or `xml`)
+/// without requiring a root wrapper element.
+pub fn parse_windows_wevtutil_xml(xml: &str) -> Vec<LogEventEntry> {
+    let mut out = Vec::new();
+    let mut cursor = xml;
+
+    while let Some(start_idx) = find_tag_open(cursor, "Event") {
+        let after_start = &cursor[start_idx..];
+        let Some(end_rel) = after_start.find("</Event>") else {
+            break;
+        };
+        let event_block = &after_start[..end_rel + "</Event>".len()];
+        cursor = &after_start[end_rel + "</Event>".len()..];
+
+        if let Some(entry) = parse_single_wevtutil_event(event_block) {
+            out.push(entry);
+        }
+    }
+
+    out
+}
+
+/// Parses Linux `journalctl -o json` NDJSON lines into normalized `LogEventEntry` items.
+pub fn parse_linux_journalctl_jsonl(jsonl: &str) -> Vec<LogEventEntry> {
+    let mut out = Vec::new();
+    for raw_line in jsonl.lines() {
+        let line = raw_line.trim();
+        if !line.starts_with('{') {
+            continue;
+        }
+        let Ok(obj) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let Some(map) = obj.as_object() else {
+            continue;
+        };
+
+        let Some(timestamp_epoch_ms) = extract_journal_timestamp_ms(map) else {
+            continue;
+        };
+        let prio = extract_journal_u8(map.get("PRIORITY")).unwrap_or(6);
+        let severity = match prio {
+            0..=2 => "critical",
+            3 => "error",
+            4 => "warning",
+            _ => "info",
+        }
+        .to_string();
+
+        let source = first_non_empty_json_str(
+            map,
+            &[
+                "SYSLOG_IDENTIFIER",
+                "_SYSTEMD_UNIT",
+                "_SYSTEMD_USER_UNIT",
+                "_COMM",
+            ],
+        )
+        .unwrap_or_else(|| "journal".to_string());
+
+        let event_id = first_non_empty_json_str(map, &["MESSAGE_ID", "ERRNO"]);
+        let raw_msg = extract_journal_message(map.get("MESSAGE"))
+            .unwrap_or_else(|| format!("{source} priority {prio} journal event"));
+        let summary = normalize_log_summary(&raw_msg);
+        if summary.is_empty() {
+            continue;
+        }
+        let details = normalize_log_details(&raw_msg);
+        let transport = map
+            .get("_TRANSPORT")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let category = classify_linux_log_category(&source, transport, &summary);
+
+        out.push(LogEventEntry {
+            timestamp_epoch_ms,
+            timestamp_iso: epoch_ms_to_iso8601_utc(timestamp_epoch_ms),
+            severity,
+            source,
+            event_id,
+            category,
+            summary,
+            details,
+            artifact_path: None,
+        });
+    }
+    out
+}
+
+/// Parses a macOS DiagnosticReports `.ips` report from a bounded UTF-8 prefix.
+///
+/// Strictly parses line 1 (compact JSON header) via `serde_json` and extracts body fields
+/// (`procPath`, `exception`, `termination`, `asi`) best-effort even when the `64 KiB` prefix
+/// truncates a multi-megabyte stack dump body.
+pub fn parse_macos_ips_report(
+    prefix_text: &str,
+    artifact_path: Option<&str>,
+    fallback_epoch_ms: Option<u64>,
+) -> Option<LogEventEntry> {
+    let trimmed = prefix_text.trim_start_matches('\u{feff}').trim_start();
+    let (header_line, body_rest) = match trimmed.split_once('\n') {
+        Some((h, rest)) => (h.trim(), rest.trim_start()),
+        None => (trimmed.trim(), ""),
+    };
+    if !header_line.starts_with('{') {
+        return None;
+    }
+
+    let header_val: serde_json::Value = serde_json::from_str(header_line).ok()?;
+    let header_obj = header_val.as_object()?;
+
+    let bug_type = header_obj
+        .get("bug_type")
+        .and_then(|v| match v {
+            serde_json::Value::String(s) => Some(s.trim().to_string()),
+            serde_json::Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        })
+        .filter(|s| !s.is_empty());
+
+    let app_name = first_non_empty_json_str(header_obj, &["app_name", "name", "procName"])
+        .or_else(|| {
+            artifact_path.and_then(|p| {
+                std::path::Path::new(p)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+            })
+        })
+        .unwrap_or_else(|| "macos_diagnostic".to_string());
+
+    let timestamp_epoch_ms = header_obj
+        .get("timestamp")
+        .and_then(|v| v.as_str())
+        .and_then(parse_timestamp_to_epoch_ms)
+        .or(fallback_epoch_ms)?;
+
+    let is_kernel_or_panic = matches!(bug_type.as_deref(), Some("210" | "110" | "288" | "115"));
+    let category = if is_kernel_or_panic {
+        LogEventCategory::BootWarning
+    } else {
+        LogEventCategory::CrashDump
+    };
+    let severity = if is_kernel_or_panic {
+        "critical"
+    } else {
+        "error"
+    }
+    .to_string();
+
+    let (exc_summary, proc_path, extra_detail) = extract_ips_body_details(body_rest);
+    let headline = match (&exc_summary, is_kernel_or_panic) {
+        (Some(exc), true) => format!("macOS panic/watchdog report for {app_name} ({exc})"),
+        (Some(exc), false) => format!("{app_name} crashed ({exc})"),
+        (None, true) => format!("macOS panic/watchdog report for {app_name}"),
+        (None, false) => format!("{app_name} crash report (.ips)"),
+    };
+
+    let mut detail_parts = Vec::new();
+    detail_parts.push(headline.clone());
+    if let Some(bt) = &bug_type {
+        detail_parts.push(format!("bug_type={bt}"));
+    }
+    if let Some(pp) = proc_path {
+        detail_parts.push(format!("procPath={pp}"));
+    }
+    if let Some(ed) = extra_detail {
+        detail_parts.push(ed);
+    }
+
+    Some(LogEventEntry {
+        timestamp_epoch_ms,
+        timestamp_iso: epoch_ms_to_iso8601_utc(timestamp_epoch_ms),
+        severity,
+        source: app_name,
+        event_id: bug_type,
+        category,
+        summary: normalize_log_summary(&headline),
+        details: normalize_log_details(&detail_parts.join("; ")),
+        artifact_path: artifact_path.map(ToString::to_string),
+    })
+}
+
+/// Parses a legacy plain-text macOS `.crash` / `.panic` report header.
+pub fn parse_macos_crash_report(
+    prefix_text: &str,
+    artifact_path: Option<&str>,
+    fallback_epoch_ms: Option<u64>,
+) -> Option<LogEventEntry> {
+    let mut process: Option<String> = None;
+    let mut proc_path: Option<String> = None;
+    let mut date_time: Option<String> = None;
+    let mut exception_type: Option<String> = None;
+    let mut termination_reason: Option<String> = None;
+    let mut is_panic = false;
+
+    for raw_line in prefix_text.lines().take(120) {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with("panic(cpu ") || line.contains("Kernel Extensions in backtrace") {
+            is_panic = true;
+        }
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if val.is_empty() {
+            continue;
+        }
+        match key {
+            "Process" if process.is_none() => {
+                let clean = val.split('[').next().unwrap_or(val).trim();
+                if !clean.is_empty() {
+                    process = Some(clean.to_string());
+                }
+            }
+            "Path" if proc_path.is_none() => proc_path = Some(val.to_string()),
+            "Date/Time" if date_time.is_none() => date_time = Some(val.to_string()),
+            "Exception Type" if exception_type.is_none() => exception_type = Some(val.to_string()),
+            "Termination Reason" if termination_reason.is_none() => {
+                termination_reason = Some(val.to_string())
+            }
+            _ => {}
+        }
+    }
+
+    if process.is_none() && exception_type.is_none() && date_time.is_none() && !is_panic {
+        return None;
+    }
+
+    let timestamp_epoch_ms = date_time
+        .as_deref()
+        .and_then(parse_timestamp_to_epoch_ms)
+        .or(fallback_epoch_ms)?;
+
+    let source = process
+        .or_else(|| {
+            if is_panic {
+                Some("kernel_panic".to_string())
+            } else {
+                artifact_path.and_then(|p| {
+                    std::path::Path::new(p)
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                })
+            }
+        })
+        .unwrap_or_else(|| "macos_crash".to_string());
+
+    let category = if is_panic {
+        LogEventCategory::BootWarning
+    } else {
+        LogEventCategory::CrashDump
+    };
+    let severity = if is_panic { "critical" } else { "error" }.to_string();
+
+    let reason_label = match (&exception_type, &termination_reason) {
+        (Some(e), Some(t)) => format!("{e}; {t}"),
+        (Some(e), None) => e.clone(),
+        (None, Some(t)) => t.clone(),
+        (None, None) => "crash diagnostic report".to_string(),
+    };
+    let headline = if is_panic {
+        format!("macOS kernel panic ({reason_label})")
+    } else {
+        format!("{source} crashed ({reason_label})")
+    };
+
+    let mut details = headline.clone();
+    if let Some(pp) = proc_path {
+        details.push_str(&format!("; Path={pp}"));
+    }
+
+    Some(LogEventEntry {
+        timestamp_epoch_ms,
+        timestamp_iso: epoch_ms_to_iso8601_utc(timestamp_epoch_ms),
+        severity,
+        source,
+        event_id: None,
+        category,
+        summary: normalize_log_summary(&headline),
+        details: normalize_log_details(&details),
+        artifact_path: artifact_path.map(ToString::to_string),
+    })
+}
+
+fn parse_single_wevtutil_event(event_xml: &str) -> Option<LogEventEntry> {
+    let system_block = extract_xml_tag_body(event_xml, "System")?;
+    let provider = extract_xml_tag_attr(system_block, "Provider", "Name")
+        .map(|s| unescape_xml(&s))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "WindowsEventLog".to_string());
+
+    let event_id = extract_xml_tag_body(system_block, "EventID")
+        .map(|s| unescape_xml(s.trim()))
+        .filter(|s| !s.is_empty());
+
+    let level_num: u8 = extract_xml_tag_body(system_block, "Level")
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(4);
+    let severity = match level_num {
+        1 => "critical",
+        2 => "error",
+        3 => "warning",
+        _ => "info",
+    }
+    .to_string();
+
+    let sys_time = extract_xml_tag_attr(system_block, "TimeCreated", "SystemTime")?;
+    let timestamp_epoch_ms = parse_timestamp_to_epoch_ms(&sys_time)?;
+    let channel = extract_xml_tag_body(system_block, "Channel")
+        .map(|s| unescape_xml(s.trim()))
+        .unwrap_or_default();
+
+    let rendered_msg = extract_xml_tag_body(event_xml, "RenderingInfo")
+        .and_then(|ri| extract_xml_tag_body(ri, "Message"))
+        .map(unescape_xml)
+        .filter(|s| !s.trim().is_empty());
+
+    let fallback_data = if rendered_msg.is_none() {
+        extract_xml_tag_body(event_xml, "EventData").map(collect_event_data_text)
+    } else {
+        None
+    };
+
+    let full_text = rendered_msg
+        .or_else(|| fallback_data.filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| match &event_id {
+            Some(id) => format!("{provider} EventID {id} ({channel})"),
+            None => format!("{provider} event ({channel})"),
+        });
+
+    let category = classify_windows_event_category(&provider, event_id.as_deref(), &channel);
+    let summary = normalize_log_summary(&full_text);
+    if summary.is_empty() {
+        return None;
+    }
+
+    Some(LogEventEntry {
+        timestamp_epoch_ms,
+        timestamp_iso: epoch_ms_to_iso8601_utc(timestamp_epoch_ms),
+        severity,
+        source: provider,
+        event_id,
+        category,
+        summary,
+        details: normalize_log_details(&full_text),
+        artifact_path: None,
+    })
+}
+
+fn classify_windows_event_category(
+    provider: &str,
+    event_id: Option<&str>,
+    channel: &str,
+) -> LogEventCategory {
+    let p_lower = provider.to_ascii_lowercase();
+    if p_lower.contains("kernel-power")
+        || p_lower.contains("kernel-boot")
+        || p_lower.contains("whea-logger")
+        || p_lower.contains("bugcheck")
+        || p_lower.contains("wer-systemerrorreporting")
+    {
+        return LogEventCategory::BootWarning;
+    }
+    if channel.eq_ignore_ascii_case("System")
+        && matches!(
+            event_id,
+            Some("41" | "1001" | "1074" | "6005" | "6006" | "6008")
+        )
+    {
+        return LogEventCategory::BootWarning;
+    }
+    LogEventCategory::OsError
+}
+
+fn classify_linux_log_category(source: &str, transport: &str, summary: &str) -> LogEventCategory {
+    let src_lower = source.to_ascii_lowercase();
+    let sum_lower = summary.to_ascii_lowercase();
+    if transport.eq_ignore_ascii_case("kernel")
+        || src_lower == "kernel"
+        || src_lower.starts_with("systemd-boot")
+        || src_lower.starts_with("systemd-fsck")
+        || src_lower.starts_with("systemd-modules-load")
+        || sum_lower.contains("unclean shutdown")
+        || sum_lower.contains("acpi bios error")
+    {
+        LogEventCategory::BootWarning
+    } else {
+        LogEventCategory::OsError
+    }
+}
+
+fn find_tag_open(haystack: &str, tag_name: &str) -> Option<usize> {
+    let needle = format!("<{tag_name}");
+    let mut offset = 0;
+    while let Some(pos) = haystack[offset..].find(&needle) {
+        let abs = offset + pos;
+        let next_byte = haystack.as_bytes().get(abs + needle.len()).copied();
+        if matches!(next_byte, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/')) {
+            return Some(abs);
+        }
+        offset = abs + needle.len();
+    }
+    None
+}
+
+fn extract_xml_tag_body<'a>(xml: &'a str, tag_name: &str) -> Option<&'a str> {
+    let start = find_tag_open(xml, tag_name)?;
+    let after_open = &xml[start + 1 + tag_name.len()..];
+    let gt_pos = after_open.find('>')?;
+    let tag_head = &after_open[..gt_pos];
+    if tag_head.trim_end().ends_with('/') {
+        return None;
+    }
+    let content_start = &after_open[gt_pos + 1..];
+    let close_tag = format!("</{tag_name}>");
+    let end_pos = content_start.find(&close_tag)?;
+    Some(&content_start[..end_pos])
+}
+
+fn extract_xml_tag_attr(xml: &str, tag_name: &str, attr_name: &str) -> Option<String> {
+    let start = find_tag_open(xml, tag_name)?;
+    let after_open = &xml[start + 1 + tag_name.len()..];
+    let gt_pos = after_open.find('>')?;
+    let attrs = &after_open[..gt_pos];
+    extract_attr_from_fragment(attrs, attr_name)
+}
+
+fn extract_attr_from_fragment(attrs: &str, attr_name: &str) -> Option<String> {
+    let mut rest = attrs;
+    while !rest.is_empty() {
+        rest = rest.trim_start();
+        let eq_pos = rest.find('=')?;
+        let key = rest[..eq_pos].trim();
+        let after_eq = rest[eq_pos + 1..].trim_start();
+        let quote = after_eq.as_bytes().first().copied()?;
+        if quote != b'\'' && quote != b'"' {
+            return None;
+        }
+        let val_slice = &after_eq[1..];
+        let end_q = val_slice.find(quote as char)?;
+        if key.eq_ignore_ascii_case(attr_name) {
+            return Some(val_slice[..end_q].to_string());
+        }
+        rest = &val_slice[end_q + 1..];
+    }
+    None
+}
+
+fn collect_event_data_text(event_data_xml: &str) -> String {
+    let mut items = Vec::new();
+    let mut rest = event_data_xml;
+    while let Some(pos) = find_tag_open(rest, "Data") {
+        let after = &rest[pos + 5..];
+        let Some(gt) = after.find('>') else {
+            break;
+        };
+        let head = &after[..gt];
+        if head.trim_end().ends_with('/') {
+            rest = &after[gt + 1..];
+            continue;
+        }
+        let body_and_more = &after[gt + 1..];
+        let Some(end) = body_and_more.find("</Data>") else {
+            break;
+        };
+        let val = unescape_xml(body_and_more[..end].trim());
+        if !val.is_empty() {
+            if let Some(name) = extract_attr_from_fragment(head, "Name") {
+                items.push(format!("{name}={val}"));
+            } else {
+                items.push(val);
+            }
+        }
+        rest = &body_and_more[end + "</Data>".len()..];
+    }
+    items.join(", ")
+}
+
+fn unescape_xml(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after_amp = &rest[amp + 1..];
+        if let Some(semi) = after_amp.find(';') {
+            let entity = &after_amp[..semi];
+            let decoded = match entity {
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "amp" => Some('&'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                    u32::from_str_radix(&entity[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                }
+                _ if entity.starts_with('#') => {
+                    entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                }
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &after_amp[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after_amp;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn extract_journal_timestamp_ms(map: &serde_json::Map<String, serde_json::Value>) -> Option<u64> {
+    let val = map
+        .get("__REALTIME_TIMESTAMP")
+        .or_else(|| map.get("_SOURCE_REALTIME_TIMESTAMP"))?;
+    let usec: u64 = match val {
+        serde_json::Value::String(s) => s.trim().parse().ok()?,
+        serde_json::Value::Number(n) => n.as_u64()?,
+        _ => return None,
+    };
+    Some(usec / 1000)
+}
+
+fn extract_journal_u8(val: Option<&serde_json::Value>) -> Option<u8> {
+    match val? {
+        serde_json::Value::String(s) => s.trim().parse().ok(),
+        serde_json::Value::Number(n) => n.as_u64().and_then(|v| u8::try_from(v).ok()),
+        _ => None,
+    }
+}
+
+fn extract_journal_message(val: Option<&serde_json::Value>) -> Option<String> {
+    match val? {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Array(arr) => {
+            let mut bytes = Vec::with_capacity(arr.len());
+            for item in arr {
+                let b = u8::try_from(item.as_u64()?).ok()?;
+                bytes.push(b);
+            }
+            Some(String::from_utf8_lossy(&bytes).into_owned())
+        }
+        _ => None,
+    }
+}
+
+fn first_non_empty_json_str(
+    map: &serde_json::Map<String, serde_json::Value>,
+    keys: &[&str],
+) -> Option<String> {
+    for key in keys {
+        if let Some(s) = map.get(*key).and_then(|v| v.as_str()) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_ips_body_details(body_rest: &str) -> (Option<String>, Option<String>, Option<String>) {
+    if body_rest.is_empty() {
+        return (None, None, None);
+    }
+
+    // Fast path: full JSON body fits within the bounded read buffer.
+    if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(body_rest)
+    {
+        let proc_path = first_non_empty_json_str(&map, &["procPath"]);
+        let exc = map.get("exception").and_then(format_ips_exception_obj);
+        let term = map.get("termination").and_then(format_ips_termination_obj);
+        let combined_exc = combine_opt_parts(exc, term);
+        let asi = map.get("asi").and_then(format_ips_asi_obj);
+        return (combined_exc, proc_path, asi);
+    }
+
+    // Truncated body fallback: extract balanced JSON sub-objects / string values from the prefix.
+    let proc_path = extract_json_string_field_best_effort(body_rest, "procPath");
+    let exc = extract_json_subobject_best_effort(body_rest, "exception")
+        .and_then(|v| format_ips_exception_obj(&v));
+    let term = extract_json_subobject_best_effort(body_rest, "termination")
+        .and_then(|v| format_ips_termination_obj(&v));
+    let asi =
+        extract_json_subobject_best_effort(body_rest, "asi").and_then(|v| format_ips_asi_obj(&v));
+    (combine_opt_parts(exc, term), proc_path, asi)
+}
+
+fn combine_opt_parts(a: Option<String>, b: Option<String>) -> Option<String> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(format!("{x}; {y}")),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+fn format_ips_exception_obj(val: &serde_json::Value) -> Option<String> {
+    let obj = val.as_object()?;
+    let exc_type = first_non_empty_json_str(obj, &["type"]);
+    let signal = first_non_empty_json_str(obj, &["signal"]);
+    let subtype = first_non_empty_json_str(obj, &["subtype"]);
+    let mut parts = Vec::new();
+    if let Some(t) = exc_type {
+        parts.push(t);
+    }
+    if let Some(sig) = signal {
+        parts.push(sig);
+    }
+    if let Some(sub) = subtype {
+        parts.push(sub);
+    }
+    (!parts.is_empty()).then(|| parts.join(" / "))
+}
+
+fn format_ips_termination_obj(val: &serde_json::Value) -> Option<String> {
+    let obj = val.as_object()?;
+    let indicator = first_non_empty_json_str(obj, &["indicator", "reasons"]);
+    let namespace = first_non_empty_json_str(obj, &["namespace"]);
+    let code = obj.get("code").and_then(|v| match v {
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        _ => None,
+    });
+    match (indicator, namespace, code) {
+        (Some(ind), _, _) => Some(ind),
+        (None, Some(ns), Some(c)) => Some(format!("{ns} code {c}")),
+        (None, Some(ns), None) => Some(ns),
+        _ => None,
+    }
+}
+
+fn format_ips_asi_obj(val: &serde_json::Value) -> Option<String> {
+    let obj = val.as_object()?;
+    for (_k, arr_val) in obj {
+        if let Some(arr) = arr_val.as_array() {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_json_field_value_start<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("\"{key}\"");
+    let mut search = text;
+    while let Some(idx) = search.find(&needle) {
+        let after_key = search[idx + needle.len()..].trim_start();
+        if let Some(after_colon) = after_key.strip_prefix(':') {
+            return Some(after_colon.trim_start());
+        }
+        search = &search[idx + needle.len()..];
+    }
+    None
+}
+
+fn extract_json_string_field_best_effort(text: &str, key: &str) -> Option<String> {
+    let val_start = find_json_field_value_start(text, key)?;
+    if !val_start.starts_with('"') {
+        return None;
+    }
+    let bytes = val_start.as_bytes();
+    let mut escaped = false;
+    for (idx, &b) in bytes.iter().enumerate().skip(1) {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if b == b'\\' {
+            escaped = true;
+        } else if b == b'"' {
+            return serde_json::from_str::<String>(&val_start[..=idx]).ok();
+        }
+    }
+    None
+}
+
+fn extract_json_subobject_best_effort(text: &str, key: &str) -> Option<serde_json::Value> {
+    let val_start = find_json_field_value_start(text, key)?;
+    if !val_start.starts_with('{') {
+        return None;
+    }
+    let bytes = val_start.as_bytes();
+    let mut depth: usize = 0;
+    let mut in_str = false;
+    let mut escaped = false;
+
+    for (idx, &b) in bytes.iter().enumerate() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return serde_json::from_str(&val_start[..=idx]).ok();
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn normalize_log_summary(raw: &str) -> String {
+    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    truncate_unicode_chars(&collapsed, MAX_LOG_SUMMARY_CHARS)
+}
+
+fn normalize_log_details(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(truncate_unicode_chars(trimmed, MAX_LOG_DETAILS_CHARS))
+    }
+}
+
+fn truncate_unicode_chars(input: &str, max_chars: usize) -> String {
+    let mut chars = input.chars();
+    let collected: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        let mut short: String = collected
+            .chars()
+            .take(max_chars.saturating_sub(3))
+            .collect();
+        short.push_str("...");
+        short
+    } else {
+        collected
+    }
+}
+
+fn parse_tz_offset_ms(token: &str) -> Option<i64> {
+    let bytes = token.as_bytes();
+    let sign: i64 = match bytes.first().copied()? {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
+    let rest = &token[1..];
+    let (hh_str, mm_str) = if let Some((h, m)) = rest.split_once(':') {
+        (h, m)
+    } else if rest.len() == 4 {
+        (&rest[0..2], &rest[2..4])
+    } else if rest.len() == 2 {
+        (rest, "00")
+    } else {
+        return None;
+    };
+    if hh_str.len() != 2 || mm_str.len() != 2 {
+        return None;
+    }
+    let hh: u32 = hh_str.parse().ok()?;
+    let mm: u32 = mm_str.parse().ok()?;
+    if hh > 23 || mm > 59 {
+        return None;
+    }
+    Some(sign * (i64::from(hh) * 3_600_000 + i64::from(mm) * 60_000))
+}
+
+fn max_days_in_month(year: i32, month: u32) -> u32 {
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+/// Howard Hinnant's proleptic Gregorian `days_from_civil` (days relative to 1970-01-01).
+fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
+    let y = i64::from(year) - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+/// Howard Hinnant's proleptic Gregorian `civil_from_days` (`1970-01-01` == `0`).
+fn civil_from_days(days: i64) -> (i32, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    (year as i32, m as u32, d as u32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1088,5 +2008,117 @@ Wake History [0]
                 .as_deref(),
             Some("Low Power Mode")
         );
+    }
+
+    #[test]
+    fn parses_timestamps_across_iso_space_separators_and_timezone_offsets() {
+        assert_eq!(epoch_ms_to_iso8601_utc(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(
+            parse_timestamp_to_epoch_ms("1970-01-01T00:00:00.000Z"),
+            Some(0)
+        );
+        // Leap day 2024-02-29
+        let leap = parse_timestamp_to_epoch_ms("2024-02-29T12:34:56.7891234Z")
+            .expect("leap day timestamp");
+        assert_eq!(epoch_ms_to_iso8601_utc(leap), "2024-02-29T12:34:56.789Z");
+
+        // macOS space separator + +0000 / -0500 / +05:30 offsets
+        let utc_ref = parse_timestamp_to_epoch_ms("2026-12-14T10:00:00.250Z").unwrap();
+        assert_eq!(
+            parse_timestamp_to_epoch_ms("2026-12-14 10:00:00.25 +0000"),
+            Some(utc_ref)
+        );
+        assert_eq!(
+            parse_timestamp_to_epoch_ms("2026-12-14 15:30:00.250 +05:30"),
+            Some(utc_ref)
+        );
+        assert_eq!(
+            parse_timestamp_to_epoch_ms("2026-12-14 05:00:00.250 -0500"),
+            Some(utc_ref)
+        );
+        // Invalid calendar day rejected
+        assert_eq!(parse_timestamp_to_epoch_ms("2025-02-29T00:00:00Z"), None);
+    }
+
+    #[test]
+    fn parses_windows_wevtutil_concatenated_events_and_linux_journal_jsonl() {
+        let wevt_sample = "\
+<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><Provider Name='Microsoft-Windows-Kernel-Power' Guid='{331C3B3A}'/><EventID>41</EventID><Level>1</Level><TimeCreated SystemTime='2026-12-14T14:00:00.5000000Z'/><Channel>System</Channel></System><RenderingInfo Culture='en-US'><Message>The system has rebooted without cleanly shutting down first &amp; power was lost.</Message></RenderingInfo></Event>
+<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><Provider Name=\"Application Error\"/><EventID Qualifiers='0'>1000</EventID><Level>2</Level><TimeCreated SystemTime=\"2026-12-14T15:00:00.000Z\"/><Channel>Application</Channel></System><EventData><Data Name='AppName'>worker.exe</Data><Data Name='ExceptionCode'>c0000005</Data></EventData></Event>";
+
+        let events = parse_windows_wevtutil_xml(wevt_sample);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].severity, "critical");
+        assert_eq!(events[0].category, LogEventCategory::BootWarning);
+        assert_eq!(events[0].event_id.as_deref(), Some("41"));
+        assert!(events[0].summary.contains("& power was lost"));
+
+        assert_eq!(events[1].severity, "error");
+        assert_eq!(events[1].category, LogEventCategory::OsError);
+        assert_eq!(events[1].source, "Application Error");
+        assert!(events[1].summary.contains("AppName=worker.exe"));
+
+        let journal_sample = "\
+-- Logs begin at Sun 2026-12-14 --
+{\"__REALTIME_TIMESTAMP\":\"1797339200123000\",\"PRIORITY\":\"3\",\"SYSLOG_IDENTIFIER\":\"sshd\",\"MESSAGE\":\"Failed bind on port 22\"}
+{\"__REALTIME_TIMESTAMP\":\"1797339205000000\",\"PRIORITY\":\"4\",\"_TRANSPORT\":\"kernel\",\"SYSLOG_IDENTIFIER\":\"kernel\",\"MESSAGE\":[65,67,80,73,32,66,73,79,83,32,69,114,114,111,114]}
+";
+        let j_events = parse_linux_journalctl_jsonl(journal_sample);
+        assert_eq!(j_events.len(), 2);
+        assert_eq!(j_events[0].severity, "error");
+        assert_eq!(j_events[0].category, LogEventCategory::OsError);
+        assert_eq!(j_events[0].source, "sshd");
+        assert_eq!(j_events[0].timestamp_epoch_ms, 1_797_339_200_123);
+
+        assert_eq!(j_events[1].severity, "warning");
+        assert_eq!(j_events[1].category, LogEventCategory::BootWarning);
+        assert_eq!(j_events[1].summary, "ACPI BIOS Error");
+    }
+
+    #[test]
+    fn parses_macos_ips_with_truncated_64k_body_and_legacy_crash_files() {
+        // Adjustment #2: header on line 1 + truncated huge body on line 2+
+        let padding = "x".repeat(70_000);
+        let truncated_ips = format!(
+            "{{\"app_name\":\"RenderStudio\",\"timestamp\":\"2026-12-14 15:30:00.00 -0500\",\"bug_type\":\"309\",\"os_version\":\"macOS 15.2\"}}\n\
+{{\"procPath\":\"/Applications/RenderStudio.app/Contents/MacOS/RenderStudio\",\"exception\":{{\"type\":\"EXC_BAD_ACCESS\",\"signal\":\"SIGSEGV\",\"subtype\":\"KERN_INVALID_ADDRESS\"}},\"termination\":{{\"namespace\":\"SIGNAL\",\"code\":11,\"indicator\":\"Segmentation fault: 11\"}},\"threads\":[{{\"frames\":[\"{padding}"
+        );
+        let prefix_64k = &truncated_ips[..65_536];
+        let parsed = parse_macos_ips_report(
+            prefix_64k,
+            Some("/Users/dev/Library/Logs/DiagnosticReports/RenderStudio.ips"),
+            None,
+        )
+        .expect("should parse line-1 header and best-effort body fields despite 64K truncation");
+
+        assert_eq!(parsed.source, "RenderStudio");
+        assert_eq!(parsed.category, LogEventCategory::CrashDump);
+        assert_eq!(parsed.severity, "error");
+        assert_eq!(parsed.event_id.as_deref(), Some("309"));
+        assert!(parsed.summary.contains("EXC_BAD_ACCESS"));
+        assert!(parsed.summary.contains("SIGSEGV"));
+        assert!(parsed.summary.contains("Segmentation fault: 11"));
+        assert!(parsed
+            .details
+            .as_deref()
+            .unwrap()
+            .contains("/Applications/RenderStudio.app"));
+
+        let legacy_crash = "\
+Process:               AudioEngine [9821]
+Path:                  /usr/local/bin/AudioEngine
+Date/Time:             2026-12-14 12:15:30.500 +0000
+Exception Type:        EXC_CRASH (SIGABRT)
+Termination Reason:    Namespace DYLD, Code 1 Library missing
+";
+        let crash_entry = parse_macos_crash_report(
+            legacy_crash,
+            Some("/Users/dev/Library/Logs/DiagnosticReports/AudioEngine.crash"),
+            None,
+        )
+        .expect("should parse legacy .crash header");
+        assert_eq!(crash_entry.source, "AudioEngine");
+        assert_eq!(crash_entry.category, LogEventCategory::CrashDump);
+        assert!(crash_entry.summary.contains("EXC_CRASH (SIGABRT)"));
     }
 }

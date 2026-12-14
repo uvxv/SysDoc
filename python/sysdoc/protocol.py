@@ -52,6 +52,7 @@ class FeatureFlags:
     hardware_telemetry: bool = False
     storage_tree: bool = False
     network_visibility: bool = False
+    logs_inspection: bool = False
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> FeatureFlags:
@@ -68,6 +69,7 @@ class FeatureFlags:
             hardware_telemetry=bool(raw.get("hardware_telemetry", False)),
             storage_tree=bool(raw.get("storage_tree", False)),
             network_visibility=bool(raw.get("network_visibility", False)),
+            logs_inspection=bool(raw.get("logs_inspection", False)),
         )
 
 
@@ -1396,6 +1398,68 @@ class NetworkConnectionsData:
             connections=[
                 NetworkConnectionEntryData.from_dict(c) for c in raw.get("connections", [])
             ],
+            availability_notes=[
+                AvailabilityNote.from_dict(n) for n in raw.get("availability_notes", [])
+            ],
+        )
+
+
+@dataclass(frozen=True)
+class LogEventEntryData:
+    timestamp_epoch_ms: int
+    timestamp_iso: str
+    severity: str
+    source: str
+    event_id: str | None
+    category: str
+    summary: str
+    details: str | None
+    artifact_path: str | None
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> LogEventEntryData:
+        ev_id = raw.get("event_id")
+        det = raw.get("details")
+        art = raw.get("artifact_path")
+        return cls(
+            timestamp_epoch_ms=int(raw["timestamp_epoch_ms"]),
+            timestamp_iso=str(raw["timestamp_iso"]),
+            severity=str(raw["severity"]),
+            source=str(raw["source"]),
+            event_id=str(ev_id) if ev_id is not None else None,
+            category=str(raw["category"]),
+            summary=str(raw["summary"]),
+            details=str(det) if det is not None else None,
+            artifact_path=str(art) if art is not None else None,
+        )
+
+
+@dataclass(frozen=True)
+class LogsRecentData:
+    sandbox_active: bool
+    since_hours: int
+    cutoff_epoch_ms: int
+    severity_filter: str
+    include_crash_dumps: bool
+    total_matched_count: int
+    returned_count: int
+    events: list[LogEventEntryData]
+    availability_notes: list[AvailabilityNote]
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> LogsRecentData:
+        events = [LogEventEntryData.from_dict(e) for e in raw.get("events", [])]
+        returned = int(raw.get("returned_count", len(events)))
+        matched = int(raw.get("total_matched_count", returned))
+        return cls(
+            sandbox_active=bool(raw.get("sandbox_active", False)),
+            since_hours=int(raw.get("since_hours", 24)),
+            cutoff_epoch_ms=int(raw.get("cutoff_epoch_ms", 0)),
+            severity_filter=str(raw.get("severity_filter", "error")),
+            include_crash_dumps=bool(raw.get("include_crash_dumps", True)),
+            total_matched_count=matched,
+            returned_count=returned,
+            events=events,
             availability_notes=[
                 AvailabilityNote.from_dict(n) for n in raw.get("availability_notes", [])
             ],

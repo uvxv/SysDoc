@@ -90,6 +90,7 @@ pub fn handle_validated_request(
                     caps.feature_flags.hardware_telemetry = true;
                     caps.feature_flags.storage_tree = true;
                     caps.feature_flags.network_visibility = true;
+                    caps.feature_flags.logs_inspection = true;
                     caps
                 })
                 .and_then(|data| serde_json::to_value(data).map_err(serialization_err));
@@ -224,6 +225,12 @@ pub fn handle_validated_request(
         ValidatedCommand::NetworkConnections(query) => {
             let result = runtime
                 .network_connections(&query)
+                .and_then(|data| serde_json::to_value(data).map_err(serialization_err));
+            wrap_core_result(request_id, started, result)
+        }
+        ValidatedCommand::LogsRecent(query) => {
+            let result = runtime
+                .logs_recent(&query)
                 .and_then(|data| serde_json::to_value(data).map_err(serialization_err));
             wrap_core_result(request_id, started, result)
         }

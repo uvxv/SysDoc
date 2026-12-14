@@ -15,10 +15,10 @@ SysDoc enforces a strict one-way 5-crate Rust dependency graph (`unsafe_code = "
    - **HMAC-SHA256 `sd2.` Tokens & Replay Ledger:** Constant-time verified Preview -> Apply tokens bound to canonical `CleanupManifest` or `StartupMutationManifest` SHA-256 digests and consumed once via kernel-atomic `create_new(true)` markers (`<guard_dir>/consumed/<token_id>.used`).
    - **HMAC-Authenticated Startup Backups (`StartupBackupManager`):** Writes `<guard_dir>/backups/startup/<backup_id>.json` containing verbatim raw payload bytes (`payload_hex`), `payload_sha256`, and `snapshot_hmac_sha256` over all backup metadata, returning a sealed move-only `BackupReceipt` before any OS mutation can execute.
    - **Hash-Chained Audit Log (`audit.jsonl`):** `std::fs::File::lock()`-protected append-only SHA-256 hash chain verified **before** every `storage.apply` or `startup.apply` mutation (failing closed with exit code `10` if tampered).
-3. **`crates/sysdoc-platform`** *(depends on `sysdoc-core`, `sysdoc-guard`)* — **Sole crate allowed to contain `#[cfg(target_os = "...")]` (`src/lib.rs`)** and OS modules (`windows/`, `linux/`, `macos/`). Hosts `WarmTelemetrySession` (warm `sysinfo::System` + warm `network.interfaces` throughput baselines), read-only storage analysis & `storage.tree` explorer (with 3-stage SHA-256 duplicate finder), unprivileged hardware/sensor/power/socket collectors, TOCTOU-safe storage cleanup, cross-platform startup discovery, and token + backup-gated `SafeStartupMutator` adapters.
-4. **`crates/sysdoc-protocol`** *(depends on `sysdoc-core`, `sysdoc-guard`)* — Strict `#[serde(deny_unknown_fields)]` request parsing across 20 Protocol v1 commands, `1 MiB` frame cap, and canonical exit codes (`0, 2..=10`).
+3. **`crates/sysdoc-platform`** *(depends on `sysdoc-core`, `sysdoc-guard`)* — **Sole crate allowed to contain `#[cfg(target_os = "...")]` (`src/lib.rs`)** and OS modules (`windows/`, `linux/`, `macos/`). Hosts `WarmTelemetrySession` (warm `sysinfo::System` + warm `network.interfaces` throughput baselines), read-only storage analysis & `storage.tree` explorer (with 3-stage SHA-256 duplicate finder), unprivileged hardware/sensor/power/socket/crash-log collectors, TOCTOU-safe storage cleanup, cross-platform startup discovery, and token + backup-gated `SafeStartupMutator` adapters.
+4. **`crates/sysdoc-protocol`** *(depends on `sysdoc-core`, `sysdoc-guard`)* — Strict `#[serde(deny_unknown_fields)]` request parsing across 21 Protocol v1 commands, `1 MiB` frame cap, and canonical exit codes (`0, 2..=10`).
 5. **`crates/sysdoc-cli`** *(depends on all four)* — Headless binary supporting one-shot execution (`--stdin`, `--request-json`, subcommands) and persistent session-scoped `sysdoc-cli serve` mode (`stdout` = NDJSON only; `stderr` = `tracing` diagnostics).
-6. **`python/sysdoc/`** — Installable Python 3.11+ package (`shell=False`, explicit per-request timeouts, `EngineClient` for one-shot commands, `SessionEngineClient` for warm `serve` sessions, terminal/JSON formatters, and the **Phase 4 Developer Environment Manager** under `projects/` + `templates/` loaded via `importlib.resources`).
+6. **`python/sysdoc/`** — Installable Python 3.11+ package (`shell=False`, explicit per-request timeouts, `EngineClient` for one-shot commands, `SessionEngineClient` for warm `serve` sessions, `fs_output` atomic non-symlink artifact writer, terminal/JSON formatters, the **Developer Environment Manager (`sysdoc.projects`)** under `projects/` + `templates/`, **Workload Diagnostics (`sysdoc.diagnostics`)**, **Golden Baselines (`sysdoc.baseline`)**, **Health Reports (`sysdoc.reports`)**, and **Privacy-Safe Support Bundles (`sysdoc.bundle`)**).
 
 ---
 
@@ -36,7 +36,7 @@ sysdoc system processes --limit 15 --sort cpu --status running --min-memory 1048
 sysdoc system monitor --interval 1.0 --limit 15 --sort cpu
 sysdoc system monitor --interval 0.5 --iterations 3 --json
 
-# Phase 5A Unprivileged Hardware Telemetry, Disk Tree & Network Visibility (100% Read-Only)
+# Unprivileged Hardware Telemetry, Disk Space Explorer & Network Visibility (sysdoc-platform — 100% Read-Only)
 sysdoc hardware inventory
 sysdoc hardware sensors
 sysdoc hardware power
@@ -44,6 +44,30 @@ sysdoc storage tree ~/Projects --max-depth 4 --top-dirs 15 --top-files 15
 sysdoc storage tree ~/Projects --duplicates --min-duplicate-bytes 1048576
 sysdoc network interfaces
 sysdoc network connections --protocol tcp --listening --limit 25
+sysdoc logs recent --since-hours 24 --severity error
+```
+
+### Workload Diagnostics, Golden Baselines, Health Reports & Privacy-Safe Support Bundles
+All local artifact commands (`sysdoc.diagnostics`, `sysdoc.baseline`, `sysdoc.reports`, `sysdoc.bundle`) write strictly through validated non-symlink atomic output helpers (`sysdoc.fs_output`) and perform zero OS mutations:
+
+```bash
+# Record warm time-series JSONL telemetry standalone or while wrapping a workload (shell=False)
+sysdoc diag record --output ./trace.jsonl --duration 10.0 --interval 1.0
+sysdoc diag record --output ./workload.jsonl -- python -m pytest -q
+
+# Run evidence-based analyzers (memory pressure, thermal throttling, power behavior, bottlenecks)
+sysdoc diag analyze ./trace.jsonl
+
+# Capture a SHA-256-sealed golden baseline and detect configuration drift
+sysdoc baseline capture --output ./golden-baseline.json --label workstation-v1
+sysdoc baseline diff ./golden-baseline.json
+
+# Generate a consolidated Markdown or JSON health report
+sysdoc report generate --output ./health-report.md --trace ./trace.jsonl --baseline ./golden-baseline.json
+
+# Export and verify a privacy-safe support bundle (--redact is ON by default)
+sysdoc bundle export --output ./support-bundle.zip --trace ./trace.jsonl --baseline ./golden-baseline.json
+sysdoc bundle verify ./support-bundle.zip
 ```
 
 ### Safe Storage Analysis & Temp/Cache Cleanup (`LockMode::Standard` or `ElevatedMaintenance`)
@@ -82,7 +106,7 @@ sysdoc audit list --limit 20
 ```
 
 ### Developer Environment Management (`sysdoc env` & `sysdoc project`)
-Phase 4 runs purely in the standard-library Python layer (`shell=False`, 100% offline, no-overwrite by default, symlink/reparse-point safe):
+The Developer Environment Manager (`python/sysdoc/projects/` and `python/sysdoc/templates/`) runs purely in the standard-library Python layer (`shell=False`, 100% offline, no-overwrite by default, symlink/reparse-point safe):
 
 ```bash
 # Probe local Python, venv, Git, Rust (rustc/cargo), CMake, and C/C++ compilers
@@ -132,3 +156,4 @@ author = "Platform Team"
 | `SYSDOC_LOCK_MODE` | Overrides `<guard_dir>/config.json` (`locked`, `standard`, `elevated_maintenance`); invalid values fail closed (`LOCK_MODE_BLOCKED`, exit `8`). |
 | `SYSDOC_CUSTOM_CLEAN_ROOTS` | Replaces default OS temp/cache roots for isolated `storage.preview`/`storage.apply` testing (validated against `DenyZonePolicy`). |
 | `SYSDOC_CUSTOM_STARTUP_DIR` | Isolates `startup.*` commands strictly to a `DenyZonePolicy`-validated sandbox directory (`<dir>/user/*.desktop` and `<dir>/system/*.desktop`) for deterministic cross-OS CI testing. |
+| `SYSDOC_CUSTOM_LOGS_DIR` | Redirects `logs.recent` strictly to a validated non-symlink fixture directory (`*.wevt.xml`, `*.journal.jsonl`, `*.ips`, `*.crash`, `*.dmp`, `*.core`) for deterministic cross-OS testing. |

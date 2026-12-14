@@ -1,4 +1,4 @@
-"""Typed error hierarchy for SysDoc Phase 4 Developer Environment Manager."""
+"""Typed error hierarchy for the `sysdoc.projects` Developer Environment Manager."""
 
 from __future__ import annotations
 

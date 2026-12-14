@@ -22,6 +22,7 @@ All platform-specific branching (`#[cfg(target_os = "...")]`) lives strictly ins
 | **Power & Battery (`hardware.power_state`)** | `starship-battery` (`IOCTL_BATTERY_QUERY_*`) + `winreg` `ActivePowerScheme` + `%SystemRoot%\System32\powercfg.exe /lastwake` | `starship-battery` + `/sys/class/power_supply/*` + `/sys/firmware/acpi/platform_profile` / `cpufreq` + `/sys/class/wakeup/*` | `starship-battery` + `/usr/sbin/ioreg -rc AppleSmartBattery -a` & `IOPMrootDomain` XML plists + `/usr/bin/pmset -g` |
 | **Network Interfaces (`network.interfaces`)** | `sysinfo::Networks` + `winreg` `Tcpip\Parameters\Interfaces` DNS/gateway + warm `serve` throughput deltas | `sysinfo::Networks` + `/etc/resolv.conf` + `/proc/net/route` + `/sys/class/net/*` + warm `serve` deltas | `sysinfo::Networks` + `/etc/resolv.conf` / `/usr/sbin/scutil --dns` + `/sbin/route -n get default` + warm `serve` deltas |
 | **Active Sockets (`network.connections`)** | `netstat2` Win32 IP Helper (`GetExtendedTcpTable` / `GetExtendedUdpTable`) + `sysinfo` PID name join | Pure-Rust `/proc/net/{tcp,tcp6,udp,udp6}` (4 host-endian 32-bit IPv6 words) + `/proc/<pid>/fd` inode scan | Fixed `/usr/sbin/lsof -n -P -iTCP -iUDP -F pcnPtT` (owned PIDs, partial stdout preserved) + `/usr/sbin/netstat -an` |
+| **Crash & Boot Timeline (`logs.recent`)** | Fixed `%SystemRoot%\System32\wevtutil.exe` (`System` & `Application` `RenderedXml`/`xml`) + `%LOCALAPPDATA%\CrashDumps\*.dmp` metadata | Fixed `/usr/bin/journalctl` / `/bin/journalctl` (`-o json --since @<epoch>`, default + `--user`) + accessible crash dir metadata | `~/Library/Logs/DiagnosticReports` & readable `/Library/Logs/DiagnosticReports` (`.ips` line-1 JSON + `64 KiB` best-effort body & `.crash` headers) |
 
 ---
 
@@ -35,7 +36,7 @@ All platform-specific branching (`#[cfg(target_os = "...")]`) lives strictly ins
    - When cleaning `/tmp`, only entries owned by that effective UID are eligible, and system session/socket prefixes (`.X11-unix`, `.ICE-unix`, `.XIM-unix`, `.font-unix`, `.Test-unix`, `systemd-private-*`, `ssh-*`, `tmux-*`) are always excluded.
 3. **macOS `/var/folders` Canonicalization:**
    - macOS symlinks `/var` to `/private/var`. `storage_clean` canonicalizes allowlisted roots at scan start (`/private/var/folders/...`) so prefix containment matches reliably while still rejecting any symlink created inside the root.
-4. **Phase 3 Startup Guardrails & Authenticated Backups:**
+4. **Startup Mutation Guardrails & Authenticated Backups (`sysdoc-guard` + `sysdoc-platform`):**
    - All startup mutations (`disable`, `enable`, `restore`) require **`LockMode::ElevatedMaintenance`** (`Locked` and `Standard` fail closed with `POLICY_DENIED`, exit code `8`) and `StartupScope::User` (`modifiable == true`).
    - Symlinks and NTFS reparse points discovered inside startup folders are marked `modifiable: false` (`"symlink_target_read_only"`), and every file write uses a sibling temp file + `sync_data()` + atomic `fs::rename` after component-wise symlink/reparse verification.
    - Pre-mutation backup snapshots under `<guard_dir>/backups/startup/<backup_id>.json` authenticate both raw payload bytes (`payload_sha256`) and full target metadata (`entry_id`, `scope`, `kind`, `location`, `original_state`, `format`, `reg_value_type`) via `snapshot_hmac_sha256` signed with the guard signing key.
@@ -44,3 +45,4 @@ All platform-specific branching (`#[cfg(target_os = "...")]`) lives strictly ins
    - `SYSDOC_CUSTOM_CLEAN_ROOTS` **replaces** (never unions with) default OS allowlist roots, still enforcing `DenyZonePolicy` (rejecting filesystem roots, `$HOME` / `%USERPROFILE%`, `guard_data_dir`, and protected folders).
    - `SYSDOC_CUSTOM_STARTUP_DIR` isolates startup discovery and user-scoped mutations to a `DenyZonePolicy`-validated sandbox directory (`<dir>/user/*.desktop` modifiable, `<dir>/system/*.desktop` read-only) so cross-OS CI tests never touch live host startup state.
    - `SYSDOC_LOCK_MODE` overrides `<guard_dir>/config.json` (`locked | standard | elevated_maintenance`) and fails closed on invalid values.
+   - `SYSDOC_CUSTOM_LOGS_DIR` redirects `logs.recent` to a validated non-symlink fixture directory (`*.wevt.xml`, `*.journal.jsonl`, `*.ips`, `*.crash`, `*.dmp`, `*.core`) for deterministic cross-OS parser verification.

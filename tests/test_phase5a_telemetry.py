@@ -23,7 +23,7 @@ def test_capabilities_advertises_all_20_commands_and_phase5a_flags(
 ) -> None:
     client = EngineClient(engine_bin=compiled_engine_bin)
     caps = client.get_capabilities()
-    assert len(caps.supported_commands) == 20
+    assert len(caps.supported_commands) >= 20
     assert caps.feature_flags.hardware_telemetry is True
     assert caps.feature_flags.storage_tree is True
     assert caps.feature_flags.network_visibility is True

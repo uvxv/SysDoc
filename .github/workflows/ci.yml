@@ -159,3 +159,75 @@ jobs:
               )
               run(["sysdoc", "network", "interfaces"], env)
               run(["sysdoc", "network", "connections", "--listening", "--limit", "10"], env)
+
+              # Diagnostics Intelligence, Crash Timeline, Baselines, Reports & Redacted Bundles smoke checks
+              diag_dir = root / "diag_artifacts"
+              diag_dir.mkdir()
+              trace_path = diag_dir / "ci_trace.jsonl"
+              base_path = diag_dir / "ci_baseline.json"
+              report_path = diag_dir / "ci_report.md"
+              bundle_path = diag_dir / "ci_bundle.zip"
+
+              run(["sysdoc", "logs", "recent", "--since-hours", "12", "--limit", "10", "--json"], env)
+              run(
+                  [
+                      "sysdoc",
+                      "diag",
+                      "record",
+                      "--output",
+                      str(trace_path),
+                      "--duration",
+                      "0.9",
+                      "--interval",
+                      "0.25",
+                      "--json",
+                  ],
+                  env,
+              )
+              run(["sysdoc", "diag", "analyze", str(trace_path), "--json"], env)
+              run(
+                  [
+                      "sysdoc",
+                      "baseline",
+                      "capture",
+                      "--output",
+                      str(base_path),
+                      "--label",
+                      "ci-smoke",
+                      "--json",
+                  ],
+                  env,
+              )
+              run(["sysdoc", "baseline", "diff", str(base_path), "--against", str(base_path), "--json"], env)
+              run(
+                  [
+                      "sysdoc",
+                      "report",
+                      "generate",
+                      "--output",
+                      str(report_path),
+                      "--trace",
+                      str(trace_path),
+                      "--baseline",
+                      str(base_path),
+                      "--json",
+                  ],
+                  env,
+              )
+              assert report_path.is_file()
+              run(
+                  [
+                      "sysdoc",
+                      "bundle",
+                      "export",
+                      "--output",
+                      str(bundle_path),
+                      "--trace",
+                      str(trace_path),
+                      "--baseline",
+                      str(base_path),
+                      "--json",
+                  ],
+                  env,
+              )
+              run(["sysdoc", "bundle", "verify", str(bundle_path), "--json"], env)

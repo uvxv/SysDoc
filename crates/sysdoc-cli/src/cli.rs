@@ -4,10 +4,10 @@ use clap::{Parser, Subcommand, ValueEnum};
 use sysdoc_core::{
     ProcessSortField, StartupAction, DEFAULT_ANALYZE_MAX_DEPTH, DEFAULT_ANALYZE_MAX_ENTRIES,
     DEFAULT_ANALYZE_TOP_N, DEFAULT_AUDIT_LIST_LIMIT, DEFAULT_CONNECTIONS_LIMIT,
-    DEFAULT_MAX_DUPLICATE_GROUPS, DEFAULT_MIN_DUPLICATE_BYTES, DEFAULT_PREVIEW_MAX_CANDIDATES,
-    DEFAULT_PREVIEW_MIN_AGE_SECONDS, DEFAULT_PROCESS_LIMIT, DEFAULT_STARTUP_BACKUPS_LIMIT,
-    DEFAULT_TREE_MAX_DEPTH, DEFAULT_TREE_MAX_ENTRIES, DEFAULT_TREE_TOP_DIRS,
-    DEFAULT_TREE_TOP_FILES,
+    DEFAULT_LOGS_RECENT_LIMIT, DEFAULT_LOGS_SINCE_HOURS, DEFAULT_MAX_DUPLICATE_GROUPS,
+    DEFAULT_MIN_DUPLICATE_BYTES, DEFAULT_PREVIEW_MAX_CANDIDATES, DEFAULT_PREVIEW_MIN_AGE_SECONDS,
+    DEFAULT_PROCESS_LIMIT, DEFAULT_STARTUP_BACKUPS_LIMIT, DEFAULT_TREE_MAX_DEPTH,
+    DEFAULT_TREE_MAX_ENTRIES, DEFAULT_TREE_TOP_DIRS, DEFAULT_TREE_TOP_FILES,
 };
 use sysdoc_guard::DEFAULT_TOKEN_TTL_SECONDS;
 use sysdoc_protocol::{RequestEnvelope, PROTOCOL_VERSION};
@@ -228,6 +228,20 @@ pub enum CliSubcommand {
         pid: Option<u32>,
         #[arg(long, default_value_t = DEFAULT_CONNECTIONS_LIMIT)]
         limit: u32,
+    },
+    /// Read-only recent OS error/boot events and user crash dump metadata timeline.
+    LogsRecent {
+        #[arg(long, default_value = "cli-oneshot-1")]
+        request_id: String,
+        #[arg(long, default_value_t = DEFAULT_LOGS_RECENT_LIMIT)]
+        limit: u32,
+        #[arg(long, default_value_t = DEFAULT_LOGS_SINCE_HOURS)]
+        since_hours: u32,
+        #[arg(long, default_value = "error")]
+        severity: String,
+        /// Exclude crash dump file metadata entries from the timeline.
+        #[arg(long)]
+        no_crash_dumps: bool,
     },
 }
 
@@ -572,6 +586,23 @@ impl CliSubcommand {
                     arguments: args,
                 }
             }
+            Self::LogsRecent {
+                request_id,
+                limit,
+                since_hours,
+                severity,
+                no_crash_dumps,
+            } => RequestEnvelope {
+                protocol_version: PROTOCOL_VERSION,
+                request_id,
+                command: "logs.recent".to_string(),
+                arguments: serde_json::json!({
+                    "limit": limit,
+                    "since_hours": since_hours,
+                    "severity": severity,
+                    "include_crash_dumps": !no_crash_dumps,
+                }),
+            },
         }
     }
 }

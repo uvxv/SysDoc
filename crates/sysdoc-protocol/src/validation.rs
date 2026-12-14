@@ -7,19 +7,21 @@ use thiserror::Error;
 
 use crate::commands::{
     AuditListArgs, AuditVerifyArgs, CapabilitiesArgs, GuardStatusArgs, HardwareInventoryArgs,
-    HardwarePowerStateArgs, HardwareSensorsArgs, NetworkConnectionsArgs, NetworkInterfacesArgs,
-    SessionShutdownArgs, StartupApplyArgs, StartupBackupsArgs, StartupListArgs, StartupPreviewArgs,
-    StorageAnalyzeArgs, StorageApplyArgs, StoragePreviewArgs, StorageTreeArgs, SystemInfoArgs,
-    SystemProcessesArgs, ValidatedCommand, ValidatedRequest, ALL_SUPPORTED_COMMANDS,
+    HardwarePowerStateArgs, HardwareSensorsArgs, LogsRecentArgs, NetworkConnectionsArgs,
+    NetworkInterfacesArgs, SessionShutdownArgs, StartupApplyArgs, StartupBackupsArgs,
+    StartupListArgs, StartupPreviewArgs, StorageAnalyzeArgs, StorageApplyArgs, StoragePreviewArgs,
+    StorageTreeArgs, SystemInfoArgs, SystemProcessesArgs, ValidatedCommand, ValidatedRequest,
+    ALL_SUPPORTED_COMMANDS,
 };
 use crate::envelope::{MAX_REQUEST_BYTES, MAX_REQUEST_ID_CHARS, PROTOCOL_VERSION};
 use crate::exit_codes::ProtocolErrorCode;
 use sysdoc_core::{
-    validate_audit_list_limit, validate_network_connections_query, validate_process_query,
-    validate_startup_backups_query, validate_startup_preview_query, validate_storage_analyze_query,
-    validate_storage_preview_query, validate_storage_tree_query, NetworkConnectionsQuery,
-    ProcessQuery, SocketProtocol, StartupBackupsQuery, StartupListQuery, StartupPreviewQuery,
-    StartupScope, StartupState, StorageAnalyzeQuery, StoragePreviewQuery, StorageTreeQuery,
+    validate_audit_list_limit, validate_logs_recent_query, validate_network_connections_query,
+    validate_process_query, validate_startup_backups_query, validate_startup_preview_query,
+    validate_storage_analyze_query, validate_storage_preview_query, validate_storage_tree_query,
+    LogSeverityFilter, LogsRecentQuery, NetworkConnectionsQuery, ProcessQuery, SocketProtocol,
+    StartupBackupsQuery, StartupListQuery, StartupPreviewQuery, StartupScope, StartupState,
+    StorageAnalyzeQuery, StoragePreviewQuery, StorageTreeQuery,
 };
 
 /// Structured validation failure preserving best-effort `request_id` correlation.
@@ -447,6 +449,31 @@ fn validate_command_and_args(
                 .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
             Ok(ValidatedCommand::NetworkConnections(query))
         }
+        "logs.recent" => {
+            let parsed: LogsRecentArgs = serde_json::from_value(args_value)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            let severity = match parsed.severity.as_deref() {
+                None => LogSeverityFilter::Error,
+                Some(raw) => LogSeverityFilter::from_filter_str(raw).ok_or_else(|| {
+                    invalid_args_err(
+                        command_name,
+                        request_id,
+                        format!(
+                            "severity must be 'critical', 'error', 'warning', or 'all', got '{raw}'"
+                        ),
+                    )
+                })?,
+            };
+            let query = LogsRecentQuery {
+                limit: parsed.limit,
+                since_hours: parsed.since_hours,
+                severity,
+                include_crash_dumps: parsed.include_crash_dumps,
+            };
+            validate_logs_recent_query(&query)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            Ok(ValidatedCommand::LogsRecent(query))
+        }
         unknown => Err(ValidationError::new(
             ProtocolErrorCode::UnknownCommand,
             format!("Unknown protocol command '{unknown}'"),
@@ -635,7 +662,7 @@ mod tests {
 
     #[test]
     fn validates_phase5a_telemetry_tree_and_network_commands() {
-        assert_eq!(ALL_SUPPORTED_COMMANDS.len(), 20);
+        assert_eq!(ALL_SUPPORTED_COMMANDS.len(), 21);
 
         for cmd in [
             "hardware.inventory",
@@ -698,6 +725,31 @@ mod tests {
             r#"{"protocol_version":1,"request_id":"nc-b3","command":"network.connections","arguments":{"limit":0}}"#,
         ] {
             let err = parse_and_validate_str(conn_bad).expect_err("invalid connection filter");
+            assert_eq!(err.code, ProtocolErrorCode::InvalidArguments);
+            assert_eq!(err.code.exit_code(), ExitCode::InvalidArguments);
+        }
+
+        let logs_ok = r#"{"protocol_version":1,"request_id":"lr-1","command":"logs.recent","arguments":{"limit":25,"since_hours":48,"severity":"warning","include_crash_dumps":false}}"#;
+        match parse_and_validate_str(logs_ok)
+            .expect("valid logs.recent")
+            .command
+        {
+            ValidatedCommand::LogsRecent(q) => {
+                assert_eq!(q.limit, 25);
+                assert_eq!(q.since_hours, 48);
+                assert_eq!(q.severity, LogSeverityFilter::Warning);
+                assert!(!q.include_crash_dumps);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        for logs_bad in [
+            r#"{"protocol_version":1,"request_id":"lr-b1","command":"logs.recent","arguments":{"limit":0}}"#,
+            r#"{"protocol_version":1,"request_id":"lr-b2","command":"logs.recent","arguments":{"since_hours":721}}"#,
+            r#"{"protocol_version":1,"request_id":"lr-b3","command":"logs.recent","arguments":{"severity":"trace"}}"#,
+            r#"{"protocol_version":1,"request_id":"lr-b4","command":"logs.recent","arguments":{"extra":1}}"#,
+        ] {
+            let err = parse_and_validate_str(logs_bad).expect_err("invalid logs.recent filter");
             assert_eq!(err.code, ProtocolErrorCode::InvalidArguments);
             assert_eq!(err.code.exit_code(), ExitCode::InvalidArguments);
         }

@@ -1,13 +1,18 @@
-"""Human-readable terminal formatters for SysDoc Phase 1–4 outputs."""
+"""Human-readable terminal formatters for Protocol v1 responses and SysDoc reports."""
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from sysdoc.baseline.capture import BaselineCaptureReceipt
+    from sysdoc.baseline.diff import BaselineDiffReport
+    from sysdoc.bundle.exporter import BundleExportReceipt, BundleVerifyReport
+    from sysdoc.diagnostics.models import DiagnosticsAnalysisReport, TraceRecordReceipt
     from sysdoc.projects.profiles import ProjectProfile
     from sysdoc.projects.scaffold import ScaffoldResult
     from sysdoc.projects.toolchain import EnvCheckReport
+    from sysdoc.reports.generator import ReportWriteReceipt
 
 from sysdoc.protocol import (
     AuditListData,
@@ -18,6 +23,7 @@ from sysdoc.protocol import (
     HardwareInventoryData,
     HardwarePowerStateData,
     HardwareSensorsData,
+    LogsRecentData,
     NetworkConnectionsData,
     NetworkInterfacesData,
     StartupApplyData,
@@ -1010,3 +1016,164 @@ def _format_socket_endpoint(addr: str, port: int, ip_version: int) -> str:
     if ip_version == 6:
         return f"[{addr}]:{port}"
     return f"{addr}:{port}"
+
+
+def format_logs_recent(report: LogsRecentData) -> str:
+    """Render recent OS error/boot events and crash dump metadata in plain English."""
+    sandbox_tag = " [SANDBOX]" if report.sandbox_active else ""
+    dumps_tag = "included" if report.include_crash_dumps else "excluded"
+    lines = [
+        (
+            f"Crash & Boot Timeline{sandbox_tag} "
+            f"(last {report.since_hours}h, severity >= {report.severity_filter}, "
+            f"crash dumps: {dumps_tag})"
+        ),
+        "=" * 92,
+        f"Showing {report.returned_count} of {report.total_matched_count} matched event(s)",
+    ]
+    if not report.events:
+        lines.append("No matching OS errors, boot warnings, or crash dumps found in window.")
+    else:
+        for ev in report.events:
+            ev_id_str = f" [id={ev.event_id}]" if ev.event_id else ""
+            lines.append(
+                f"[{ev.timestamp_iso}] [{ev.severity.upper():<8}] "
+                f"({ev.category}) {ev.source}{ev_id_str}"
+            )
+            lines.append(f"  Summary : {ev.summary}")
+            if ev.artifact_path:
+                lines.append(f"  Artifact: {ev.artifact_path}")
+
+    _append_availability_notes(lines, report.availability_notes)
+    return "\n".join(lines)
+
+
+def format_diag_record_receipt(receipt: TraceRecordReceipt) -> str:
+    """Render a summary receipt after `sysdoc diag record` completes."""
+    lines = [
+        f"Workload Trace Recorded ({receipt.trace_id})",
+        "=" * 78,
+        f"Output Path   : {receipt.output_path}",
+        f"Samples       : {receipt.sample_count} ({receipt.total_duration_ms} ms)",
+        f"Stop Reason   : {receipt.stop_reason}",
+        f"File Size     : {format_bytes(receipt.size_bytes)} (SHA-256: {receipt.sha256[:16]}...)",
+    ]
+    if receipt.workload_result is not None:
+        wl = receipt.workload_result
+        lines.append(
+            f"Workload      : {' '.join(wl.command)} "
+            f"(exit={wl.exit_code}, timed_out={wl.timed_out}, {wl.duration_ms} ms)"
+        )
+    return "\n".join(lines)
+
+
+def format_diag_analysis(report: DiagnosticsAnalysisReport) -> str:
+    """Render evidence-based workload diagnostics findings."""
+    lines = [
+        f"Workload Diagnostics Analysis ({report.trace_id})",
+        "=" * 86,
+        f"Trace File     : {report.trace_path}",
+        f"Samples        : {report.sample_count} ({report.total_duration_ms} ms)",
+        f"Overall Status : {report.overall_status.upper()}",
+    ]
+    if report.workload_result is not None:
+        wl = report.workload_result
+        lines.append(
+            f"Workload       : {' '.join(wl.command)} "
+            f"(exit={wl.exit_code}, timed_out={wl.timed_out})"
+        )
+
+    for sec_key, sec in report.analyzers.items():
+        lines.append("")
+        reason_str = f" [{sec.reason}]" if sec.reason else ""
+        lines.append(f"[{sec.status.upper():<17}] {sec_key}{reason_str}")
+        lines.append(f"  Summary : {sec.summary}")
+        for finding in sec.findings:
+            lines.append(f"  * [{finding.severity.upper()}] {finding.title} ({finding.finding_id})")
+            lines.append(f"    {finding.explanation}")
+            for ev in finding.evidence:
+                lines.append(
+                    f"    - Evidence (tick #{ev.sample_index} @ {ev.timestamp_iso}): "
+                    f"{ev.field} = {ev.measured_value} {ev.unit} (threshold {ev.threshold})"
+                )
+    return "\n".join(lines)
+
+
+def format_baseline_capture_receipt(receipt: BaselineCaptureReceipt) -> str:
+    """Render a summary receipt after `sysdoc baseline capture` completes."""
+    lbl = f" [{receipt.label}]" if receipt.label else ""
+    lines = [
+        f"Golden Baseline Captured{lbl}",
+        "=" * 78,
+        f"Output Path     : {receipt.output_path}",
+        f"Captured (UTC)  : {receipt.captured_at_iso}",
+        f"Payload SHA-256 : {receipt.payload_sha256}",
+        f"Inventory       : {receipt.startup_entry_count} startup entries, "
+        f"{receipt.listening_port_count} listening ports, "
+        f"{receipt.available_tool_count} available developer tools",
+    ]
+    return "\n".join(lines)
+
+
+def format_baseline_diff(report: BaselineDiffReport) -> str:
+    """Render deterministic configuration drift between a golden baseline and target state."""
+    badge = "DRIFT DETECTED" if report.drift_detected else "NO DRIFT"
+    lines = [
+        f"Golden Baseline Drift Report [{badge}]",
+        "=" * 86,
+        f"Baseline : {report.baseline_source} (sha256={report.baseline_sha256[:16]}...)",
+        f"Target   : {report.target_source}",
+        f"Changes  : {report.total_changes}",
+    ]
+    if not report.changes:
+        lines.append("System state matches the verified golden baseline.")
+    else:
+        lines.append("")
+        for chg in report.changes:
+            lines.append(f"  [{chg.change_type.upper():<7}] {chg.category:<16} {chg.key}")
+            if chg.before is not None:
+                lines.append(f"    before: {chg.before}")
+            if chg.after is not None:
+                lines.append(f"    after : {chg.after}")
+    return "\n".join(lines)
+
+
+def format_report_write_receipt(receipt: ReportWriteReceipt) -> str:
+    """Render a terminal receipt when `sysdoc report generate --output` writes to disk."""
+    return (
+        f"Health report written to {receipt.output_path} "
+        f"(format={receipt.report_format}, size={format_bytes(receipt.size_bytes)}, "
+        f"sha256={receipt.sha256})"
+    )
+
+
+def format_bundle_export_receipt(receipt: BundleExportReceipt) -> str:
+    """Render a terminal receipt after `sysdoc bundle export` creates an archive."""
+    red_label = "ENABLED (privacy-safe default)" if receipt.redacted else "DISABLED (--no-redact)"
+    total_redactions = sum(receipt.redaction_counts.values())
+    lines = [
+        "Support Bundle Exported",
+        "=" * 78,
+        f"Output Path : {receipt.output_path}",
+        f"Format      : {receipt.archive_format} ({receipt.file_count} files, "
+        f"{format_bytes(receipt.size_bytes)})",
+        f"Redaction   : {red_label} ({total_redactions} token replacement(s))",
+        f"SHA-256     : {receipt.sha256}",
+    ]
+    return "\n".join(lines)
+
+
+def format_bundle_verify_report(report: BundleVerifyReport) -> str:
+    """Render verification results for `sysdoc bundle verify`."""
+    badge = "VALID" if report.valid else "INVALID"
+    lines = [
+        f"Support Bundle Verification [{badge}]",
+        "=" * 78,
+        f"Bundle Path    : {report.bundle_path}",
+        f"Archive Format : {report.archive_format}",
+        f"Files Verified : {report.files_verified}",
+        f"Redacted Flag  : {report.redacted}",
+    ]
+    if report.failure_reason:
+        lines.append(f"Failure Reason : {report.failure_reason}")
+    return "\n".join(lines)

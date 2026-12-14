@@ -4,6 +4,7 @@
 
 mod common;
 mod keystore_fs;
+mod logs_common;
 mod startup_common;
 mod startup_sandbox;
 mod storage_analyze;
@@ -22,11 +23,12 @@ mod windows;
 
 use sysdoc_core::{
     validate_startup_backups_query, validate_startup_preview_query, CoreError,
-    HardwareInspectionProvider, NetworkInspectionProvider, StartupAction, StartupBackupsQuery,
-    StartupBackupsReport, StartupInspectionProvider, StartupKind, StartupListQuery,
-    StartupListReport, StartupPreviewQuery, StartupPreviewReport, StorageAnalysisProvider,
-    StorageAnalyzeQuery, StorageAnalyzeReport, StoragePreviewQuery, StoragePreviewReport,
-    StorageTreeProvider, StorageTreeQuery, StorageTreeReport, SystemInspectionProvider,
+    HardwareInspectionProvider, LogsInspectionProvider, NetworkInspectionProvider, StartupAction,
+    StartupBackupsQuery, StartupBackupsReport, StartupInspectionProvider, StartupKind,
+    StartupListQuery, StartupListReport, StartupPreviewQuery, StartupPreviewReport,
+    StorageAnalysisProvider, StorageAnalyzeQuery, StorageAnalyzeReport, StoragePreviewQuery,
+    StoragePreviewReport, StorageTreeProvider, StorageTreeQuery, StorageTreeReport,
+    SystemInspectionProvider,
 };
 use sysdoc_guard::{
     resolve_custom_startup_dir, BackupReceipt, DenyZonePolicy, GuardEngine, GuardError,
@@ -36,6 +38,11 @@ use sysdoc_guard::{
 
 pub use common::{OsHardwareEnrichment, OsInterfaceHint, OsNetworkEnrichment};
 pub use keystore_fs::{FsSigningKeyStore, PlatformFsOps};
+pub use logs_common::{
+    build_crash_dump_metadata_entry, compute_cutoff_epoch_ms, current_unix_epoch_ms,
+    metadata_modified_epoch_ms, read_bounded_utf8_prefix, try_collect_sandbox_logs,
+    ENV_CUSTOM_LOGS_DIR, MAX_CRASH_DIR_SCAN_FILES, MAX_DIAGNOSTIC_REPORT_PREFIX_BYTES,
+};
 pub use startup_common::{
     compute_file_content_sha256, compute_registry_content_sha256, compute_startup_entry_id,
     parse_launchd_plist_bytes, parse_systemd_service_bytes, parse_xdg_desktop_bytes,
@@ -46,13 +53,15 @@ pub use storage_analyze::analyze_storage_with_ops;
 pub use storage_clean::{preview_storage_cleanup, PlatformStorageCleaner, StoragePreviewError};
 pub use storage_tree::analyze_storage_tree_with_ops;
 pub use telemetry_parsers::{
-    merge_macos_lsof_and_netstat, normalize_tcp_state_token, parse_linux_proc_net_ipv4,
-    parse_linux_proc_net_ipv6, parse_linux_proc_net_route_gateway, parse_linux_proc_net_table,
+    epoch_ms_to_iso8601_utc, merge_macos_lsof_and_netstat, normalize_tcp_state_token,
+    parse_linux_journalctl_jsonl, parse_linux_proc_net_ipv4, parse_linux_proc_net_ipv6,
+    parse_linux_proc_net_route_gateway, parse_linux_proc_net_table, parse_macos_crash_report,
     parse_macos_ioreg_smart_battery_plist, parse_macos_ioreg_wake_events_plist,
-    parse_macos_lsof_sockets, parse_macos_netstat_an, parse_macos_pmset_active_plan,
-    parse_macos_pmset_power_source, parse_macos_route_default_gateway, parse_macos_scutil_dns,
-    parse_resolv_conf_dns, parse_windows_powercfg_lastwake, ParsedMacSmartBattery,
-    ParsedProcNetSocket,
+    parse_macos_ips_report, parse_macos_lsof_sockets, parse_macos_netstat_an,
+    parse_macos_pmset_active_plan, parse_macos_pmset_power_source,
+    parse_macos_route_default_gateway, parse_macos_scutil_dns, parse_resolv_conf_dns,
+    parse_timestamp_to_epoch_ms, parse_windows_powercfg_lastwake, parse_windows_wevtutil_xml,
+    ParsedMacSmartBattery, ParsedProcNetSocket,
 };
 
 #[cfg(target_os = "linux")]
@@ -100,6 +109,7 @@ pub trait PlatformRuntime:
     + PlatformStartupOps
     + HardwareInspectionProvider
     + NetworkInspectionProvider
+    + LogsInspectionProvider
 {
 }
 
@@ -111,6 +121,7 @@ impl<T> PlatformRuntime for T where
         + PlatformStartupOps
         + HardwareInspectionProvider
         + NetworkInspectionProvider
+        + LogsInspectionProvider
 {
 }
 

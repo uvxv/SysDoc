@@ -26,6 +26,7 @@ from sysdoc.protocol import (
     HardwareInventoryData,
     HardwarePowerStateData,
     HardwareSensorsData,
+    LogsRecentData,
     NetworkConnectionsData,
     NetworkInterfacesData,
     ResponseEnvelope,
@@ -523,6 +524,27 @@ class _TypedCommandsMixin:
         resp = self.call("network.connections", args)
         assert resp.data is not None
         return NetworkConnectionsData.from_dict(resp.data)
+
+    def get_logs_recent(
+        self,
+        *,
+        limit: int = 50,
+        since_hours: int = 24,
+        severity: str = "error",
+        include_crash_dumps: bool = True,
+    ) -> LogsRecentData:
+        """Query bounded recent unprivileged OS error/boot events and user crash dump metadata."""
+        resp = self.call(
+            "logs.recent",
+            {
+                "limit": limit,
+                "since_hours": since_hours,
+                "severity": severity,
+                "include_crash_dumps": include_crash_dumps,
+            },
+        )
+        assert resp.data is not None
+        return LogsRecentData.from_dict(resp.data)
 
 
 class EngineClient(_TypedCommandsMixin):

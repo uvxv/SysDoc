@@ -1077,6 +1077,7 @@ dependencies = [
  "getrandom",
  "netstat2",
  "plist",
+ "serde_json",
  "sha2",
  "starship-battery",
  "sysdoc-core",

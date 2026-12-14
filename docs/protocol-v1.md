@@ -25,7 +25,7 @@ SysDoc splits its runtime into a **headless Rust system engine (`sysdoc-cli`)** 
 
 All invocation modes normalize into a canonical `RequestEnvelope` and execute through the same dispatcher (`dispatch::handle_raw_bytes`), supporting both stateless one-shot execution and a warm session-scoped `serve` worker loop over NDJSON pipes.
 
-1. **Session-scoped NDJSON worker mode (Phase 3A):**
+1. **Session-scoped NDJSON worker mode (`WarmTelemetrySession` / `sysdoc-cli serve`):**
    ```text
    sysdoc-cli serve
    ```
@@ -61,6 +61,7 @@ All invocation modes normalize into a canonical `RequestEnvelope` and execute th
    - `sysdoc-cli hardware-power-state [--request-id <ID>]`
    - `sysdoc-cli network-interfaces [--request-id <ID>]`
    - `sysdoc-cli network-connections [--protocol <tcp|udp|all>] [--listening-only] [--port <PORT>] [--pid <PID>] [--limit <N>] [--request-id <ID>]`
+   - `sysdoc-cli logs-recent [--limit <N>] [--since-hours <H>] [--severity <critical|error|warning|all>] [--no-crash-dumps] [--request-id <ID>]`
 5. **Debugging flags (manual one-shot inspection only):**
    - `--pretty`: Pretty-prints JSON output on `stdout` (Python clients must not use `--pretty`).
    - `--log-level <error|warn|info|debug|trace>` (or `SYSDOC_LOG`): Controls `stderr` logging verbosity.
@@ -80,7 +81,7 @@ All invocation modes normalize into a canonical `RequestEnvelope` and execute th
 ```
 - `protocol_version` (`u32`, required): Must be `1`.
 - `request_id` (`string`, required): Non-empty correlation ID, max 128 Unicode scalar characters.
-- `command` (`string`, required): One of the 20 supported Protocol v1 commands (`"capabilities"`, `"system.info"`, `"system.processes"`, `"session.shutdown"`, `"guard.status"`, `"audit.verify"`, `"audit.list"`, `"storage.analyze"`, `"storage.preview"`, `"storage.apply"`, `"storage.tree"`, `"startup.list"`, `"startup.preview"`, `"startup.apply"`, `"startup.backups"`, `"hardware.inventory"`, `"hardware.sensors"`, `"hardware.power_state"`, `"network.interfaces"`, or `"network.connections"`).
+- `command` (`string`, required): One of the 21 supported Protocol v1 commands (`"capabilities"`, `"system.info"`, `"system.processes"`, `"session.shutdown"`, `"guard.status"`, `"audit.verify"`, `"audit.list"`, `"storage.analyze"`, `"storage.preview"`, `"storage.apply"`, `"storage.tree"`, `"startup.list"`, `"startup.preview"`, `"startup.apply"`, `"startup.backups"`, `"hardware.inventory"`, `"hardware.sensors"`, `"hardware.power_state"`, `"network.interfaces"`, `"network.connections"`, or `"logs.recent"`).
 - `arguments` (`object`, optional, defaults to `{}`): Command-specific parameters.
 
 ### Success Response Envelope
@@ -120,7 +121,7 @@ Every Protocol v1 response uses `"status": "success" | "error"` as its canonical
 
 ---
 
-## 4. Phase 1 Commands
+## 4. Core System Intelligence Commands (`sysdoc-platform`)
 
 ### A. `capabilities`
 - **Arguments:** `{}` (no fields permitted)
@@ -157,7 +158,8 @@ Every Protocol v1 response uses `"status": "success" | "error"` as its canonical
     "hardware.sensors",
     "hardware.power_state",
     "network.interfaces",
-    "network.connections"
+    "network.connections",
+    "logs.recent"
   ],
   "feature_flags": {
     "system_info": true,
@@ -171,7 +173,8 @@ Every Protocol v1 response uses `"status": "success" | "error"` as its canonical
     "startup_management": true,
     "hardware_telemetry": true,
     "storage_tree": true,
-    "network_visibility": true
+    "network_visibility": true,
+    "logs_inspection": true
   },
   "requires_elevation": false
 }
@@ -301,7 +304,7 @@ Defined identically in `crates/sysdoc-protocol/src/exit_codes.rs` and `python/sy
 
 ---
 
-## 6. Phase 2 Commands (Guard, Audit & Safe Storage Maintenance)
+## 6. Security Guard, Audit & Safe Storage Maintenance Commands (`sysdoc-guard` & `sysdoc-platform`)
 
 ### A. `guard.status`
 - **Arguments:** `{}` (`deny_unknown_fields`)
@@ -330,7 +333,7 @@ Defined identically in `crates/sysdoc-protocol/src/exit_codes.rs` and `python/sy
 
 ---
 
-## 7. Phase 3 Commands (Session Control & Safe User-Scoped Startup Management)
+## 7. Warm Session Control & User-Scoped Startup Management Commands (`sysdoc-cli serve`, `sysdoc-platform` & `sysdoc-guard`)
 
 ### A. `session.shutdown`
 - **Arguments:** `{}` (`deny_unknown_fields`)
@@ -355,9 +358,9 @@ Defined identically in `crates/sysdoc-protocol/src/exit_codes.rs` and `python/sy
 
 ---
 
-## 8. Phase 5A Commands (Read-Only Hardware Telemetry, Disk Tree & Network Visibility)
+## 8. Read-Only Hardware Telemetry, Disk Space Explorer & Network Visibility Commands (`sysdoc-platform`)
 
-All Phase 5A commands are **100% read-only and unprivileged** (zero ring-0 drivers, zero OS mutations).
+All `sysdoc-platform` hardware telemetry, `storage.tree` explorer, and network visibility commands are **100% read-only and unprivileged** (zero ring-0 drivers, zero OS mutations).
 
 ### A. `hardware.inventory`
 - **Arguments:** `{}` (`deny_unknown_fields`)
@@ -396,3 +399,10 @@ All Phase 5A commands are **100% read-only and unprivileged** (zero ring-0 drive
 - **Semantics:** Unprivileged active TCP/UDP sockets and listeners (`{ protocol, ip_version, local_addr, local_port, remote_addr, remote_port, state, pid, process_name }`).
   - Cross-OS `listening_only: true` matches TCP sockets with `state == "listen"` and unbound UDP sockets with `remote_port == null`.
   - Restricted foreign/kernel sockets emit `pid: null, process_name: null` with an `AvailabilityNote` rather than requiring elevation.
+
+### G. `logs.recent`
+- **Arguments:** `{ "limit"?: 1..=500 (default 50), "since_hours"?: 1..=720 (default 24), "severity"?: "critical" | "error" | "warning" | "all" (default "error"), "include_crash_dumps"?: bool (default true) }` (`deny_unknown_fields`)
+- **Returns:** `{ sandbox_active, since_hours, cutoff_epoch_ms, severity_filter, include_crash_dumps, total_matched_count, returned_count, events: LogEventEntry[], availability_notes: AvailabilityNote[] }`.
+  - Each `LogEventEntry` exposes `{ timestamp_epoch_ms, timestamp_iso, severity ("critical" | "error" | "warning" | "info"), source, event_id, category ("os_error" | "boot_warning" | "crash_dump"), summary, details, artifact_path }`.
+  - `severity` threshold semantics: `"critical"` matches `"critical"` only; `"error"` matches `"critical"` + `"error"`; `"warning"` matches `"critical"` + `"error"` + `"warning"`; `"all"` matches all severities.
+  - Strictly read-only and unprivileged: inspects Windows Event Log (`System` & `Application` via fixed `%SystemRoot%\System32\wevtutil.exe`) + `%LOCALAPPDATA%\CrashDumps` metadata, Linux `journalctl -o json --since @<epoch>` + accessible crash dump metadata, and macOS `DiagnosticReports` `.ips`/`.crash` headers (reading at most a `64 KiB` prefix for text/JSON reports and zero payload bytes for binary `.dmp`/`.core` crash dumps).

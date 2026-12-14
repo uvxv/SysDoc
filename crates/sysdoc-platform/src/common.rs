@@ -476,6 +476,7 @@ pub fn build_capabilities(
             "hardware.power_state".to_string(),
             "network.interfaces".to_string(),
             "network.connections".to_string(),
+            "logs.recent".to_string(),
         ],
         feature_flags: FeatureFlags {
             system_info: true,
@@ -490,6 +491,7 @@ pub fn build_capabilities(
             hardware_telemetry: true,
             storage_tree: true,
             network_visibility: true,
+            logs_inspection: true,
         },
         requires_elevation: false,
     }

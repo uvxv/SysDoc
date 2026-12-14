@@ -2,10 +2,11 @@
 
 use serde::{Deserialize, Serialize};
 use sysdoc_core::{
-    NetworkConnectionsQuery, ProcessQuery, ProcessSortField, StartupAction, StartupBackupsQuery,
-    StartupListQuery, StartupPreviewQuery, StorageAnalyzeQuery, StoragePreviewQuery,
-    StorageTreeQuery, SystemInfoQuery, DEFAULT_ANALYZE_MAX_DEPTH, DEFAULT_ANALYZE_MAX_ENTRIES,
-    DEFAULT_ANALYZE_TOP_N, DEFAULT_AUDIT_LIST_LIMIT, DEFAULT_CONNECTIONS_LIMIT,
+    LogSeverityFilter, LogsRecentQuery, NetworkConnectionsQuery, ProcessQuery, ProcessSortField,
+    StartupAction, StartupBackupsQuery, StartupListQuery, StartupPreviewQuery, StorageAnalyzeQuery,
+    StoragePreviewQuery, StorageTreeQuery, SystemInfoQuery, DEFAULT_ANALYZE_MAX_DEPTH,
+    DEFAULT_ANALYZE_MAX_ENTRIES, DEFAULT_ANALYZE_TOP_N, DEFAULT_AUDIT_LIST_LIMIT,
+    DEFAULT_CONNECTIONS_LIMIT, DEFAULT_LOGS_RECENT_LIMIT, DEFAULT_LOGS_SINCE_HOURS,
     DEFAULT_MAX_DUPLICATE_GROUPS, DEFAULT_MIN_DUPLICATE_BYTES, DEFAULT_PREVIEW_MAX_CANDIDATES,
     DEFAULT_PREVIEW_MIN_AGE_SECONDS, DEFAULT_PROCESS_LIMIT, DEFAULT_STARTUP_BACKUPS_LIMIT,
     DEFAULT_TREE_MAX_DEPTH, DEFAULT_TREE_MAX_ENTRIES, DEFAULT_TREE_TOP_DIRS,
@@ -13,7 +14,7 @@ use sysdoc_core::{
 };
 use sysdoc_guard::{ManifestTarget, DEFAULT_TOKEN_TTL_SECONDS};
 
-/// Canonical list of all Protocol v1 commands supported in Phase 1–5A (20 commands).
+/// Canonical list of all Protocol v1 commands supported by the engine (21 commands).
 pub const ALL_SUPPORTED_COMMANDS: &[&str] = &[
     "capabilities",
     "system.info",
@@ -35,6 +36,7 @@ pub const ALL_SUPPORTED_COMMANDS: &[&str] = &[
     "hardware.power_state",
     "network.interfaces",
     "network.connections",
+    "logs.recent",
 ];
 
 /// Arguments for the `capabilities` command (`{}`).
@@ -402,6 +404,31 @@ impl Default for NetworkConnectionsArgs {
     }
 }
 
+/// Arguments for `logs.recent`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LogsRecentArgs {
+    #[serde(default = "default_logs_limit")]
+    pub limit: u32,
+    #[serde(default = "default_logs_since_hours")]
+    pub since_hours: u32,
+    #[serde(default)]
+    pub severity: Option<String>,
+    #[serde(default = "default_true")]
+    pub include_crash_dumps: bool,
+}
+
+impl Default for LogsRecentArgs {
+    fn default() -> Self {
+        Self {
+            limit: DEFAULT_LOGS_RECENT_LIMIT,
+            since_hours: DEFAULT_LOGS_SINCE_HOURS,
+            severity: Some(LogSeverityFilter::Error.as_str().to_string()),
+            include_crash_dumps: true,
+        }
+    }
+}
+
 /// Validated Protocol v1 command ready for execution.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ValidatedCommand {
@@ -425,6 +452,7 @@ pub enum ValidatedCommand {
     HardwarePowerState(HardwarePowerStateArgs),
     NetworkInterfaces(NetworkInterfacesArgs),
     NetworkConnections(NetworkConnectionsQuery),
+    LogsRecent(LogsRecentQuery),
 }
 
 /// Validated request carrying correlation metadata and typed command query.
@@ -500,4 +528,12 @@ const fn default_max_duplicate_groups() -> u32 {
 
 const fn default_connections_limit() -> u32 {
     DEFAULT_CONNECTIONS_LIMIT
+}
+
+const fn default_logs_limit() -> u32 {
+    DEFAULT_LOGS_RECENT_LIMIT
+}
+
+const fn default_logs_since_hours() -> u32 {
+    DEFAULT_LOGS_SINCE_HOURS
 }

@@ -1,4 +1,4 @@
-"""CLI entrypoint for `sysdoc` (Phases 1–4)."""
+"""CLI entrypoint for `sysdoc` (`EngineClient`, `SessionEngineClient` & `sysdoc.projects`)."""
 
 from __future__ import annotations
 
@@ -9,6 +9,23 @@ import sys
 import time
 from collections.abc import Sequence
 
+from sysdoc.baseline import (
+    BaselineError,
+    BaselineIntegrityError,
+    capture_baseline,
+    diff_baseline,
+)
+from sysdoc.bundle import (
+    BundleError,
+    export_support_bundle,
+    verify_support_bundle,
+)
+from sysdoc.diagnostics import (
+    DiagnosticsError,
+    DiagnosticsValidationError,
+    analyze_trace_file,
+    record_workload_trace,
+)
 from sysdoc.engine_client import (
     EngineClient,
     ExitCode,
@@ -18,19 +35,27 @@ from sysdoc.engine_client import (
 from sysdoc.formatters import (
     format_audit_list,
     format_audit_verify,
+    format_baseline_capture_receipt,
+    format_baseline_diff,
+    format_bundle_export_receipt,
+    format_bundle_verify_report,
     format_bytes,
     format_capabilities,
+    format_diag_analysis,
+    format_diag_record_receipt,
     format_env_check,
     format_guard_status,
     format_hardware_inventory,
     format_hardware_power_state,
     format_hardware_sensors,
+    format_logs_recent,
     format_monitor_tick,
     format_network_connections,
     format_network_interfaces,
     format_profile_detail,
     format_profiles_list,
     format_project_create,
+    format_report_write_receipt,
     format_startup_apply,
     format_startup_backups,
     format_startup_list,
@@ -42,6 +67,7 @@ from sysdoc.formatters import (
     format_system_info,
     format_system_processes,
 )
+from sysdoc.fs_output import ArtifactOutputError
 from sysdoc.projects import (
     SUPPORTED_STACKS,
     ProjectError,
@@ -52,6 +78,12 @@ from sysdoc.projects import (
     scaffold_project,
 )
 from sysdoc.protocol import SystemInfoData, SystemProcessesData
+from sysdoc.reports import (
+    ReportError,
+    collect_health_report_data,
+    render_health_report_markdown,
+    write_health_report_file,
+)
 
 SORT_ALIASES = {
     "memory": "memory_desc",
@@ -519,6 +551,218 @@ def build_parser() -> argparse.ArgumentParser:
     )
     net_conn.add_argument("--json", action="store_true", dest="as_json")
 
+    # logs {recent}
+    logs_parser = subparsers.add_parser(
+        "logs",
+        help="Read-only OS error, boot warning, and user crash dump timeline.",
+    )
+    logs_sub = logs_parser.add_subparsers(dest="logs_command", required=True)
+    logs_rec = logs_sub.add_parser(
+        "recent",
+        help="Inspect bounded recent OS critical/error events and crash dump metadata.",
+    )
+    logs_rec.add_argument(
+        "--since-hours",
+        type=int,
+        default=24,
+        help="Lookback window in hours (1..720, default: 24).",
+    )
+    logs_rec.add_argument(
+        "--severity",
+        choices=("critical", "error", "warning", "all"),
+        default="error",
+        help="Minimum severity filter (default: error).",
+    )
+    logs_rec.add_argument(
+        "--limit",
+        type=int,
+        default=50,
+        help="Maximum events to return (1..500, default: 50).",
+    )
+    logs_rec.add_argument(
+        "--no-crash-dumps",
+        action="store_true",
+        help="Exclude user crash dump file metadata entries.",
+    )
+    logs_rec.add_argument("--json", action="store_true", dest="as_json")
+
+    # diag {record, analyze}
+    diag_parser = subparsers.add_parser(
+        "diag",
+        help="Record warm workload telemetry traces and run evidence-based diagnostic analyzers.",
+    )
+    diag_sub = diag_parser.add_subparsers(dest="diag_command", required=True)
+    diag_rec = diag_sub.add_parser(
+        "record",
+        help="Record time-series JSONL telemetry via a warm serve session.",
+    )
+    diag_rec.add_argument(
+        "--output",
+        required=True,
+        help="Destination `.jsonl` trace file path.",
+    )
+    diag_rec.add_argument(
+        "--duration",
+        type=float,
+        default=None,
+        help="Recording duration / max workload timeout in seconds (default: 5.0s or 60.0s).",
+    )
+    diag_rec.add_argument(
+        "--interval",
+        type=float,
+        default=1.0,
+        help="Sampling interval in seconds (>= 0.2, default: 1.0).",
+    )
+    diag_rec.add_argument(
+        "--max-samples",
+        type=int,
+        default=600,
+        help="Maximum telemetry samples to capture (1..3600, default: 600).",
+    )
+    diag_rec.add_argument(
+        "--process-limit",
+        type=int,
+        default=25,
+        help="Top processes captured per sample (1..200, default: 25).",
+    )
+    diag_rec.add_argument("--json", action="store_true", dest="as_json")
+    diag_rec.add_argument(
+        "workload_remainder",
+        nargs=argparse.REMAINDER,
+        help="Optional wrapped workload command after `--` (`shell=False`).",
+    )
+
+    diag_an = diag_sub.add_parser(
+        "analyze",
+        help="Analyze a recorded `.jsonl` workload trace across memory, thermal, power, and CPU.",
+    )
+    diag_an.add_argument("trace_path", help="Path to a recorded `.jsonl` trace file.")
+    diag_an.add_argument("--json", action="store_true", dest="as_json")
+
+    # baseline {capture, diff}
+    base_parser = subparsers.add_parser(
+        "baseline",
+        help="Capture SHA-256-sealed golden baselines and detect configuration drift.",
+    )
+    base_sub = base_parser.add_subparsers(dest="baseline_command", required=True)
+    base_cap = base_sub.add_parser(
+        "capture",
+        help="Capture normalized hardware, startup, port, and toolchain baseline.",
+    )
+    base_cap.add_argument(
+        "--output",
+        required=True,
+        help="Destination `.json` baseline file path.",
+    )
+    base_cap.add_argument(
+        "--label",
+        default=None,
+        help="Optional human-readable label for the baseline snapshot.",
+    )
+    base_cap.add_argument("--json", action="store_true", dest="as_json")
+
+    base_diff = base_sub.add_parser(
+        "diff",
+        help="Verify baseline SHA-256 integrity and compute drift against live or saved state.",
+    )
+    base_diff.add_argument("baseline_path", help="Path to the golden baseline `.json` file.")
+    base_diff.add_argument(
+        "--against",
+        dest="against_path",
+        default=None,
+        help="Optional second baseline `.json` file to compare against instead of live state.",
+    )
+    base_diff.add_argument("--json", action="store_true", dest="as_json")
+
+    # report {generate}
+    rep_parser = subparsers.add_parser(
+        "report",
+        help="Generate consolidated Markdown and JSON system health reports.",
+    )
+    rep_sub = rep_parser.add_subparsers(dest="report_command", required=True)
+    rep_gen = rep_sub.add_parser(
+        "generate",
+        help="Consolidate telemetry, crash timeline, verified audit log, and optional trace/drift.",
+    )
+    rep_gen.add_argument(
+        "--output",
+        default=None,
+        help="Optional output file path (prints report to stdout when omitted).",
+    )
+    rep_gen.add_argument(
+        "--format",
+        dest="report_format",
+        choices=("markdown", "json"),
+        default="markdown",
+        help="Report format to generate (default: markdown).",
+    )
+    rep_gen.add_argument(
+        "--trace",
+        dest="trace_path",
+        default=None,
+        help="Optional recorded `.jsonl` workload trace to analyze and include.",
+    )
+    rep_gen.add_argument(
+        "--baseline",
+        dest="baseline_path",
+        default=None,
+        help="Optional golden baseline `.json` to verify and diff against live state.",
+    )
+    rep_gen.add_argument(
+        "--since-hours",
+        type=int,
+        default=24,
+        help="Crash & boot timeline lookback window in hours (1..720, default: 24).",
+    )
+    rep_gen.add_argument("--json", action="store_true", dest="as_json")
+
+    # bundle {export, verify}
+    bun_parser = subparsers.add_parser(
+        "bundle",
+        help="Export and verify privacy-safe redacted diagnostic support bundles.",
+    )
+    bun_sub = bun_parser.add_subparsers(dest="bundle_command", required=True)
+    bun_exp = bun_sub.add_parser(
+        "export",
+        help="Export telemetry, audit log, crash timeline, and manifest into `.zip` or `.tar.gz`.",
+    )
+    bun_exp.add_argument(
+        "--output",
+        required=True,
+        help="Destination archive path ending in `.zip` or `.tar.gz`.",
+    )
+    redact_grp = bun_exp.add_mutually_exclusive_group()
+    redact_grp.add_argument(
+        "--redact",
+        dest="redact",
+        action="store_true",
+        default=True,
+        help="Redact usernames, home paths, hostnames, private IPs, MACs, SIDs, and secrets.",
+    )
+    redact_grp.add_argument(
+        "--no-redact",
+        dest="redact",
+        action="store_false",
+        help="Explicitly disable privacy redaction (`redacted: false` recorded in manifest).",
+    )
+    bun_exp.add_argument(
+        "--archive-format",
+        choices=("zip", "tar.gz"),
+        default=None,
+        help="Optional explicit archive format (inferred from `--output` suffix by default).",
+    )
+    bun_exp.add_argument("--trace", dest="trace_path", default=None)
+    bun_exp.add_argument("--baseline", dest="baseline_path", default=None)
+    bun_exp.add_argument("--since-hours", type=int, default=24)
+    bun_exp.add_argument("--json", action="store_true", dest="as_json")
+
+    bun_ver = bun_sub.add_parser(
+        "verify",
+        help="Verify archive member safety and `manifest.json` SHA-256 digests in memory.",
+    )
+    bun_ver.add_argument("bundle_path", help="Path to a `.zip` or `.tar.gz` support bundle.")
+    bun_ver.add_argument("--json", action="store_true", dest="as_json")
+
     return parser
 
 
@@ -543,8 +787,9 @@ def _add_startup_mutation_flags(sub_parser: argparse.ArgumentParser) -> None:
 
 def main(argv: Sequence[str] | None = None) -> int:
     _ensure_utf8_streams()
+    raw_argv = list(argv) if argv is not None else sys.argv[1:]
     parser = build_parser()
-    args = parser.parse_args(list(argv) if argv is not None else None)
+    args = parser.parse_args(raw_argv)
 
     try:
         if args.top_command == "env":
@@ -552,6 +797,18 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         if args.top_command == "project":
             return _handle_project(args)
+
+        if args.top_command == "diag":
+            return _handle_diag(args, raw_argv)
+
+        if args.top_command == "baseline":
+            return _handle_baseline(args)
+
+        if args.top_command == "report":
+            return _handle_report(args)
+
+        if args.top_command == "bundle":
+            return _handle_bundle(args)
 
         if args.top_command == "system" and args.system_command == "monitor":
             return _handle_system_monitor(args)
@@ -601,20 +858,34 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.top_command == "network":
             return _handle_network(client, args)
 
+        if args.top_command == "logs":
+            return _handle_logs(client, args)
+
         parser.error("Unknown command")
         return 2
-    except ProjectValidationError as exc:
+    except (
+        ProjectValidationError,
+        ArtifactOutputError,
+        DiagnosticsValidationError,
+        BaselineIntegrityError,
+    ) as exc:
         if getattr(args, "as_json", False):
             _print_json_envelope(exc.to_error_envelope())
         else:
             print(f"sysdoc error: {exc.message}", file=sys.stderr)
         return 2
-    except ProjectError as exc:
+    except (
+        ProjectError,
+        DiagnosticsError,
+        BaselineError,
+        ReportError,
+        BundleError,
+    ) as exc:
         if getattr(args, "as_json", False):
             _print_json_envelope(exc.to_error_envelope())
         else:
             print(f"sysdoc error: {exc.message}", file=sys.stderr)
-        return 1
+        return 2 if exc.code.startswith("INVALID_") else 1
     except SysDocEngineError as exc:
         print(f"sysdoc error: {exc}", file=sys.stderr)
         return 1
@@ -1146,6 +1417,169 @@ def _handle_network(client: EngineClient, args: argparse.Namespace) -> int:
             )
             print(format_network_connections(data))
         return 0
+
+    return 2
+
+
+def _handle_logs(client: EngineClient, args: argparse.Namespace) -> int:
+    if args.logs_command == "recent":
+        include_dumps = not args.no_crash_dumps
+        req_args: dict[str, object] = {
+            "limit": args.limit,
+            "since_hours": args.since_hours,
+            "severity": args.severity,
+            "include_crash_dumps": include_dumps,
+        }
+        if args.as_json:
+            _print_json_envelope(client.call("logs.recent", req_args))
+        else:
+            data = client.get_logs_recent(
+                limit=args.limit,
+                since_hours=args.since_hours,
+                severity=args.severity,
+                include_crash_dumps=include_dumps,
+            )
+            print(format_logs_recent(data))
+        return 0
+    return 2
+
+
+def _extract_diag_workload_command(
+    raw_argv: Sequence[str],
+    remainder: Sequence[str],
+) -> list[str] | None:
+    has_dash_sep = "--" in raw_argv
+    rem = list(remainder)
+    if rem and rem[0] == "--":
+        rem = rem[1:]
+    if has_dash_sep:
+        if not rem:
+            raise DiagnosticsValidationError(
+                "EMPTY_WORKLOAD_COMMAND",
+                "Expected a workload command after `--`, got nothing.",
+            )
+        return rem
+    if rem:
+        return rem
+    return None
+
+
+def _handle_diag(args: argparse.Namespace, raw_argv: Sequence[str]) -> int:
+    if args.diag_command == "record":
+        workload_cmd = _extract_diag_workload_command(raw_argv, args.workload_remainder)
+        receipt = record_workload_trace(
+            args.output,
+            duration_seconds=args.duration,
+            interval_seconds=args.interval,
+            max_samples=args.max_samples,
+            process_limit=args.process_limit,
+            workload_command=workload_cmd,
+            engine_bin=args.engine_bin,
+            engine_timeout_seconds=args.timeout,
+        )
+        if args.as_json:
+            _print_json_envelope(receipt.to_dict())
+        else:
+            print(format_diag_record_receipt(receipt))
+        return 0
+
+    if args.diag_command == "analyze":
+        report = analyze_trace_file(args.trace_path)
+        if args.as_json:
+            _print_json_envelope(report.to_dict())
+        else:
+            print(format_diag_analysis(report))
+        return 0
+
+    return 2
+
+
+def _handle_baseline(args: argparse.Namespace) -> int:
+    if args.baseline_command == "capture":
+        receipt = capture_baseline(
+            args.output,
+            label=args.label,
+            engine_bin=args.engine_bin,
+            timeout_seconds=args.timeout,
+        )
+        if args.as_json:
+            _print_json_envelope(receipt.to_dict())
+        else:
+            print(format_baseline_capture_receipt(receipt))
+        return 0
+
+    if args.baseline_command == "diff":
+        diff_rep = diff_baseline(
+            args.baseline_path,
+            against_path=args.against_path,
+            engine_bin=args.engine_bin,
+            timeout_seconds=args.timeout,
+        )
+        if args.as_json:
+            _print_json_envelope(diff_rep.to_dict())
+        else:
+            print(format_baseline_diff(diff_rep))
+        return 0
+
+    return 2
+
+
+def _handle_report(args: argparse.Namespace) -> int:
+    if args.report_command == "generate":
+        report_data = collect_health_report_data(
+            since_hours=args.since_hours,
+            trace_path=args.trace_path,
+            baseline_path=args.baseline_path,
+            engine_bin=args.engine_bin,
+            timeout_seconds=args.timeout,
+        )
+        # Adjustment #6: consistent `--output` + `--json` semantics
+        if args.output is None:
+            if args.as_json or args.report_format == "json":
+                _print_json_envelope(report_data)
+            else:
+                print(render_health_report_markdown(report_data))
+            return 0
+
+        receipt = write_health_report_file(
+            report_data,
+            args.output,
+            report_format=args.report_format,
+        )
+        if args.as_json:
+            _print_json_envelope(receipt.to_dict())
+        else:
+            print(format_report_write_receipt(receipt))
+        return 0
+
+    return 2
+
+
+def _handle_bundle(args: argparse.Namespace) -> int:
+    if args.bundle_command == "export":
+        receipt = export_support_bundle(
+            args.output,
+            redact=args.redact,
+            archive_format=args.archive_format,
+            since_hours=args.since_hours,
+            trace_path=args.trace_path,
+            baseline_path=args.baseline_path,
+            engine_bin=args.engine_bin,
+            timeout_seconds=args.timeout,
+        )
+        if args.as_json:
+            _print_json_envelope(receipt.to_dict())
+        else:
+            print(format_bundle_export_receipt(receipt))
+        return 0
+
+    if args.bundle_command == "verify":
+        ver_report = verify_support_bundle(args.bundle_path)
+        if args.as_json:
+            _print_json_envelope(ver_report.to_dict())
+        else:
+            print(format_bundle_verify_report(ver_report))
+        return 0 if ver_report.valid else 1
 
     return 2
 

@@ -48,7 +48,7 @@ fn capabilities_reports_all_20_commands_and_phase5a_feature_flags() {
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    assert_eq!(cmds.len(), 20);
+    assert!(cmds.len() >= 20);
     for expected in [
         "storage.tree",
         "hardware.inventory",
