@@ -11,6 +11,8 @@ workspace = true
 [dependencies]
 getrandom = { workspace = true }
 plist = { workspace = true }
+sha2 = { workspace = true }
+starship-battery = { workspace = true }
 sysdoc-core = { workspace = true }
 sysdoc-guard = { workspace = true }
 sysinfo = { workspace = true }
@@ -18,6 +20,7 @@ tracing = { workspace = true }
 walkdir = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+netstat2 = { workspace = true }
 winreg = { workspace = true }
 
 [dev-dependencies]

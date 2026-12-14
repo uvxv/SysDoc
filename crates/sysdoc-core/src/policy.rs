@@ -2,8 +2,8 @@
 
 use crate::error::CoreError;
 use crate::models::{
-    ProcessQuery, StartupAction, StartupBackupsQuery, StartupPreviewQuery, StorageAnalyzeQuery,
-    StoragePreviewQuery,
+    NetworkConnectionsQuery, ProcessQuery, StartupAction, StartupBackupsQuery, StartupPreviewQuery,
+    StorageAnalyzeQuery, StoragePreviewQuery, StorageTreeQuery,
 };
 
 /// Default number of process records returned when `limit` is omitted.
@@ -68,6 +68,30 @@ pub const DEFAULT_STARTUP_BACKUPS_LIMIT: u32 = 50;
 pub const MIN_STARTUP_BACKUPS_LIMIT: u32 = 1;
 pub const MAX_STARTUP_BACKUPS_LIMIT: u32 = 200;
 pub const MAX_STARTUP_ID_CHARS: usize = 128;
+
+/// Defaults and bounds for `storage.tree` (Phase 5A).
+pub const DEFAULT_TREE_MAX_DEPTH: u32 = 4;
+pub const MIN_TREE_MAX_DEPTH: u32 = 1;
+pub const MAX_TREE_MAX_DEPTH: u32 = 16;
+pub const DEFAULT_TREE_TOP_DIRS: u32 = 20;
+pub const DEFAULT_TREE_TOP_FILES: u32 = 20;
+pub const MIN_TREE_TOP_ITEMS: u32 = 1;
+pub const MAX_TREE_TOP_ITEMS: u32 = 200;
+pub const DEFAULT_TREE_MAX_ENTRIES: u32 = 200_000;
+pub const MIN_TREE_MAX_ENTRIES: u32 = 100;
+pub const MAX_TREE_MAX_ENTRIES: u32 = 500_000;
+pub const DEFAULT_MIN_DUPLICATE_BYTES: u64 = 1_048_576;
+pub const MIN_DUPLICATE_BYTES_FLOOR: u64 = 1;
+pub const MAX_MIN_DUPLICATE_BYTES: u64 = 1_099_511_627_776;
+pub const DEFAULT_MAX_DUPLICATE_GROUPS: u32 = 50;
+pub const MIN_MAX_DUPLICATE_GROUPS: u32 = 1;
+pub const MAX_MAX_DUPLICATE_GROUPS: u32 = 200;
+
+/// Defaults and bounds for `network.connections` (Phase 5A).
+// Adjustable:
+pub const DEFAULT_CONNECTIONS_LIMIT: u32 = 100;
+pub const MIN_CONNECTIONS_LIMIT: u32 = 1;
+pub const MAX_CONNECTIONS_LIMIT: u32 = 2000;
 
 /// Validates a `ProcessQuery` against Phase 1 + Phase 3A safety and resource bounds.
 pub fn validate_process_query(query: &ProcessQuery) -> Result<(), CoreError> {
@@ -232,6 +256,73 @@ pub fn validate_startup_backups_query(query: &StartupBackupsQuery) -> Result<(),
     Ok(())
 }
 
+/// Validates bounds for `storage.tree`.
+pub fn validate_storage_tree_query(query: &StorageTreeQuery) -> Result<(), CoreError> {
+    if !(MIN_TREE_MAX_DEPTH..=MAX_TREE_MAX_DEPTH).contains(&query.max_depth) {
+        return Err(CoreError::InvalidQuery(format!(
+            "max_depth must be between {MIN_TREE_MAX_DEPTH} and {MAX_TREE_MAX_DEPTH}, got {}",
+            query.max_depth
+        )));
+    }
+    if !(MIN_TREE_TOP_ITEMS..=MAX_TREE_TOP_ITEMS).contains(&query.top_dirs) {
+        return Err(CoreError::InvalidQuery(format!(
+            "top_dirs must be between {MIN_TREE_TOP_ITEMS} and {MAX_TREE_TOP_ITEMS}, got {}",
+            query.top_dirs
+        )));
+    }
+    if !(MIN_TREE_TOP_ITEMS..=MAX_TREE_TOP_ITEMS).contains(&query.top_files) {
+        return Err(CoreError::InvalidQuery(format!(
+            "top_files must be between {MIN_TREE_TOP_ITEMS} and {MAX_TREE_TOP_ITEMS}, got {}",
+            query.top_files
+        )));
+    }
+    if !(MIN_TREE_MAX_ENTRIES..=MAX_TREE_MAX_ENTRIES).contains(&query.max_entries) {
+        return Err(CoreError::InvalidQuery(format!(
+            "max_entries must be between {MIN_TREE_MAX_ENTRIES} and {MAX_TREE_MAX_ENTRIES}, got {}",
+            query.max_entries
+        )));
+    }
+    if !(MIN_DUPLICATE_BYTES_FLOOR..=MAX_MIN_DUPLICATE_BYTES).contains(&query.min_duplicate_bytes) {
+        return Err(CoreError::InvalidQuery(format!(
+            "min_duplicate_bytes must be between {MIN_DUPLICATE_BYTES_FLOOR} and {MAX_MIN_DUPLICATE_BYTES}, got {}",
+            query.min_duplicate_bytes
+        )));
+    }
+    if !(MIN_MAX_DUPLICATE_GROUPS..=MAX_MAX_DUPLICATE_GROUPS).contains(&query.max_duplicate_groups)
+    {
+        return Err(CoreError::InvalidQuery(format!(
+            "max_duplicate_groups must be between {MIN_MAX_DUPLICATE_GROUPS} and {MAX_MAX_DUPLICATE_GROUPS}, got {}",
+            query.max_duplicate_groups
+        )));
+    }
+    if let Some(p) = &query.path {
+        if p.trim().is_empty() || p.contains('\0') {
+            return Err(CoreError::InvalidQuery(
+                "path must be a non-empty string without null bytes".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validates bounds for `network.connections`.
+pub fn validate_network_connections_query(
+    query: &NetworkConnectionsQuery,
+) -> Result<(), CoreError> {
+    if !(MIN_CONNECTIONS_LIMIT..=MAX_CONNECTIONS_LIMIT).contains(&query.limit) {
+        return Err(CoreError::InvalidQuery(format!(
+            "limit must be between {MIN_CONNECTIONS_LIMIT} and {MAX_CONNECTIONS_LIMIT}, got {}",
+            query.limit
+        )));
+    }
+    if query.port == Some(0) {
+        return Err(CoreError::InvalidQuery(
+            "port must be between 1 and 65535 when specified, got 0".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_required_identifier(raw: Option<&str>, field_name: &str) -> Result<(), CoreError> {
     let Some(val) = raw else {
         return Err(CoreError::InvalidQuery(format!(
@@ -323,5 +414,41 @@ mod tests {
             };
             assert!(validate_process_query(&q).is_err());
         }
+    }
+
+    #[test]
+    fn validates_storage_tree_and_network_connections_bounds() {
+        assert!(validate_storage_tree_query(&StorageTreeQuery::default()).is_ok());
+        assert!(validate_storage_tree_query(&StorageTreeQuery {
+            max_depth: 0,
+            ..StorageTreeQuery::default()
+        })
+        .is_err());
+        assert!(validate_storage_tree_query(&StorageTreeQuery {
+            max_depth: MAX_TREE_MAX_DEPTH + 1,
+            ..StorageTreeQuery::default()
+        })
+        .is_err());
+        assert!(validate_storage_tree_query(&StorageTreeQuery {
+            min_duplicate_bytes: 0,
+            ..StorageTreeQuery::default()
+        })
+        .is_err());
+
+        assert!(validate_network_connections_query(&NetworkConnectionsQuery::default()).is_ok());
+        assert!(
+            validate_network_connections_query(&NetworkConnectionsQuery {
+                port: Some(0),
+                ..NetworkConnectionsQuery::default()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_network_connections_query(&NetworkConnectionsQuery {
+                limit: MAX_CONNECTIONS_LIMIT + 1,
+                ..NetworkConnectionsQuery::default()
+            })
+            .is_err()
+        );
     }
 }

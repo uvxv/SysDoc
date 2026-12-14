@@ -15,8 +15,8 @@ SysDoc enforces a strict one-way 5-crate Rust dependency graph (`unsafe_code = "
    - **HMAC-SHA256 `sd2.` Tokens & Replay Ledger:** Constant-time verified Preview -> Apply tokens bound to canonical `CleanupManifest` or `StartupMutationManifest` SHA-256 digests and consumed once via kernel-atomic `create_new(true)` markers (`<guard_dir>/consumed/<token_id>.used`).
    - **HMAC-Authenticated Startup Backups (`StartupBackupManager`):** Writes `<guard_dir>/backups/startup/<backup_id>.json` containing verbatim raw payload bytes (`payload_hex`), `payload_sha256`, and `snapshot_hmac_sha256` over all backup metadata, returning a sealed move-only `BackupReceipt` before any OS mutation can execute.
    - **Hash-Chained Audit Log (`audit.jsonl`):** `std::fs::File::lock()`-protected append-only SHA-256 hash chain verified **before** every `storage.apply` or `startup.apply` mutation (failing closed with exit code `10` if tampered).
-3. **`crates/sysdoc-platform`** *(depends on `sysdoc-core`, `sysdoc-guard`)* — **Sole crate allowed to contain `#[cfg(target_os = "...")]` (`src/lib.rs`)** and OS modules (`windows/`, `linux/`, `macos/`). Hosts `WarmTelemetrySession` (warm `sysinfo::System`), read-only storage analysis, TOCTOU-safe storage cleanup, cross-platform startup discovery, and token + backup-gated `SafeStartupMutator` adapters.
-4. **`crates/sysdoc-protocol`** *(depends on `sysdoc-core`, `sysdoc-guard`)* — Strict `#[serde(deny_unknown_fields)]` request parsing across 14 Protocol v1 commands, `1 MiB` frame cap, and canonical exit codes (`0, 2..=10`).
+3. **`crates/sysdoc-platform`** *(depends on `sysdoc-core`, `sysdoc-guard`)* — **Sole crate allowed to contain `#[cfg(target_os = "...")]` (`src/lib.rs`)** and OS modules (`windows/`, `linux/`, `macos/`). Hosts `WarmTelemetrySession` (warm `sysinfo::System` + warm `network.interfaces` throughput baselines), read-only storage analysis & `storage.tree` explorer (with 3-stage SHA-256 duplicate finder), unprivileged hardware/sensor/power/socket collectors, TOCTOU-safe storage cleanup, cross-platform startup discovery, and token + backup-gated `SafeStartupMutator` adapters.
+4. **`crates/sysdoc-protocol`** *(depends on `sysdoc-core`, `sysdoc-guard`)* — Strict `#[serde(deny_unknown_fields)]` request parsing across 20 Protocol v1 commands, `1 MiB` frame cap, and canonical exit codes (`0, 2..=10`).
 5. **`crates/sysdoc-cli`** *(depends on all four)* — Headless binary supporting one-shot execution (`--stdin`, `--request-json`, subcommands) and persistent session-scoped `sysdoc-cli serve` mode (`stdout` = NDJSON only; `stderr` = `tracing` diagnostics).
 6. **`python/sysdoc/`** — Installable Python 3.11+ package (`shell=False`, explicit per-request timeouts, `EngineClient` for one-shot commands, `SessionEngineClient` for warm `serve` sessions, terminal/JSON formatters, and the **Phase 4 Developer Environment Manager** under `projects/` + `templates/` loaded via `importlib.resources`).
 
@@ -35,6 +35,15 @@ sysdoc system processes --limit 15 --sort cpu --status running --min-memory 1048
 # Live polling over a single warm `sysdoc-cli serve` worker (Ctrl+C or finite --iterations)
 sysdoc system monitor --interval 1.0 --limit 15 --sort cpu
 sysdoc system monitor --interval 0.5 --iterations 3 --json
+
+# Phase 5A Unprivileged Hardware Telemetry, Disk Tree & Network Visibility (100% Read-Only)
+sysdoc hardware inventory
+sysdoc hardware sensors
+sysdoc hardware power
+sysdoc storage tree ~/Projects --max-depth 4 --top-dirs 15 --top-files 15
+sysdoc storage tree ~/Projects --duplicates --min-duplicate-bytes 1048576
+sysdoc network interfaces
+sysdoc network connections --protocol tcp --listening --limit 25
 ```
 
 ### Safe Storage Analysis & Temp/Cache Cleanup (`LockMode::Standard` or `ElevatedMaintenance`)

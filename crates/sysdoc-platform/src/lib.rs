@@ -8,6 +8,8 @@ mod startup_common;
 mod startup_sandbox;
 mod storage_analyze;
 mod storage_clean;
+mod storage_tree;
+mod telemetry_parsers;
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -19,11 +21,12 @@ mod macos;
 mod windows;
 
 use sysdoc_core::{
-    validate_startup_backups_query, validate_startup_preview_query, CoreError, StartupAction,
-    StartupBackupsQuery, StartupBackupsReport, StartupInspectionProvider, StartupKind,
-    StartupListQuery, StartupListReport, StartupPreviewQuery, StartupPreviewReport,
-    StorageAnalysisProvider, StorageAnalyzeQuery, StorageAnalyzeReport, StoragePreviewQuery,
-    StoragePreviewReport, SystemInspectionProvider,
+    validate_startup_backups_query, validate_startup_preview_query, CoreError,
+    HardwareInspectionProvider, NetworkInspectionProvider, StartupAction, StartupBackupsQuery,
+    StartupBackupsReport, StartupInspectionProvider, StartupKind, StartupListQuery,
+    StartupListReport, StartupPreviewQuery, StartupPreviewReport, StorageAnalysisProvider,
+    StorageAnalyzeQuery, StorageAnalyzeReport, StoragePreviewQuery, StoragePreviewReport,
+    StorageTreeProvider, StorageTreeQuery, StorageTreeReport, SystemInspectionProvider,
 };
 use sysdoc_guard::{
     resolve_custom_startup_dir, BackupReceipt, DenyZonePolicy, GuardEngine, GuardError,
@@ -31,6 +34,7 @@ use sysdoc_guard::{
     StartupMutationExecution, StartupMutationManifest, VerifiedExecutionToken,
 };
 
+pub use common::{OsHardwareEnrichment, OsInterfaceHint, OsNetworkEnrichment};
 pub use keystore_fs::{FsSigningKeyStore, PlatformFsOps};
 pub use startup_common::{
     compute_file_content_sha256, compute_registry_content_sha256, compute_startup_entry_id,
@@ -40,6 +44,16 @@ pub use startup_common::{
 };
 pub use storage_analyze::analyze_storage_with_ops;
 pub use storage_clean::{preview_storage_cleanup, PlatformStorageCleaner, StoragePreviewError};
+pub use storage_tree::analyze_storage_tree_with_ops;
+pub use telemetry_parsers::{
+    merge_macos_lsof_and_netstat, normalize_tcp_state_token, parse_linux_proc_net_ipv4,
+    parse_linux_proc_net_ipv6, parse_linux_proc_net_route_gateway, parse_linux_proc_net_table,
+    parse_macos_ioreg_smart_battery_plist, parse_macos_ioreg_wake_events_plist,
+    parse_macos_lsof_sockets, parse_macos_netstat_an, parse_macos_pmset_active_plan,
+    parse_macos_pmset_power_source, parse_macos_route_default_gateway, parse_macos_scutil_dns,
+    parse_resolv_conf_dns, parse_windows_powercfg_lastwake, ParsedMacSmartBattery,
+    ParsedProcNetSocket,
+};
 
 #[cfg(target_os = "linux")]
 pub use linux::LinuxPlatformProvider;
@@ -77,17 +91,26 @@ pub trait PlatformStartupOps: PlatformFsOps {
     fn host_startup_mutator(&self) -> Box<dyn SafeStartupMutator + '_>;
 }
 
-/// Composite OS runtime bundle exposing Phase 1–3 inspection, guard, storage, and startup providers.
+/// Composite OS runtime bundle exposing Phase 1–5A inspection, guard, storage, startup, hardware, and network providers.
 pub trait PlatformRuntime:
-    SystemInspectionProvider + StorageAnalysisProvider + StartupInspectionProvider + PlatformStartupOps
+    SystemInspectionProvider
+    + StorageAnalysisProvider
+    + StorageTreeProvider
+    + StartupInspectionProvider
+    + PlatformStartupOps
+    + HardwareInspectionProvider
+    + NetworkInspectionProvider
 {
 }
 
 impl<T> PlatformRuntime for T where
     T: SystemInspectionProvider
         + StorageAnalysisProvider
+        + StorageTreeProvider
         + StartupInspectionProvider
         + PlatformStartupOps
+        + HardwareInspectionProvider
+        + NetworkInspectionProvider
 {
 }
 
@@ -118,6 +141,27 @@ impl StorageAnalysisProvider for MacosPlatformProvider {
         query: &StorageAnalyzeQuery,
     ) -> Result<StorageAnalyzeReport, CoreError> {
         analyze_storage_with_ops(self, query)
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl StorageTreeProvider for WindowsPlatformProvider {
+    fn storage_tree(&self, query: &StorageTreeQuery) -> Result<StorageTreeReport, CoreError> {
+        analyze_storage_tree_with_ops(self, query)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl StorageTreeProvider for LinuxPlatformProvider {
+    fn storage_tree(&self, query: &StorageTreeQuery) -> Result<StorageTreeReport, CoreError> {
+        analyze_storage_tree_with_ops(self, query)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl StorageTreeProvider for MacosPlatformProvider {
+    fn storage_tree(&self, query: &StorageTreeQuery) -> Result<StorageTreeReport, CoreError> {
+        analyze_storage_tree_with_ops(self, query)
     }
 }
 

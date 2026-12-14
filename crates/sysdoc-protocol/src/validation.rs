@@ -6,18 +6,20 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::commands::{
-    AuditListArgs, AuditVerifyArgs, CapabilitiesArgs, GuardStatusArgs, SessionShutdownArgs,
-    StartupApplyArgs, StartupBackupsArgs, StartupListArgs, StartupPreviewArgs, StorageAnalyzeArgs,
-    StorageApplyArgs, StoragePreviewArgs, SystemInfoArgs, SystemProcessesArgs, ValidatedCommand,
-    ValidatedRequest, ALL_SUPPORTED_COMMANDS,
+    AuditListArgs, AuditVerifyArgs, CapabilitiesArgs, GuardStatusArgs, HardwareInventoryArgs,
+    HardwarePowerStateArgs, HardwareSensorsArgs, NetworkConnectionsArgs, NetworkInterfacesArgs,
+    SessionShutdownArgs, StartupApplyArgs, StartupBackupsArgs, StartupListArgs, StartupPreviewArgs,
+    StorageAnalyzeArgs, StorageApplyArgs, StoragePreviewArgs, StorageTreeArgs, SystemInfoArgs,
+    SystemProcessesArgs, ValidatedCommand, ValidatedRequest, ALL_SUPPORTED_COMMANDS,
 };
 use crate::envelope::{MAX_REQUEST_BYTES, MAX_REQUEST_ID_CHARS, PROTOCOL_VERSION};
 use crate::exit_codes::ProtocolErrorCode;
 use sysdoc_core::{
-    validate_audit_list_limit, validate_process_query, validate_startup_backups_query,
-    validate_startup_preview_query, validate_storage_analyze_query, validate_storage_preview_query,
-    ProcessQuery, StartupBackupsQuery, StartupListQuery, StartupPreviewQuery, StartupScope,
-    StartupState, StorageAnalyzeQuery, StoragePreviewQuery,
+    validate_audit_list_limit, validate_network_connections_query, validate_process_query,
+    validate_startup_backups_query, validate_startup_preview_query, validate_storage_analyze_query,
+    validate_storage_preview_query, validate_storage_tree_query, NetworkConnectionsQuery,
+    ProcessQuery, SocketProtocol, StartupBackupsQuery, StartupListQuery, StartupPreviewQuery,
+    StartupScope, StartupState, StorageAnalyzeQuery, StoragePreviewQuery, StorageTreeQuery,
 };
 
 /// Structured validation failure preserving best-effort `request_id` correlation.
@@ -386,6 +388,65 @@ fn validate_command_and_args(
                 .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
             Ok(ValidatedCommand::StartupBackups(query))
         }
+        "storage.tree" => {
+            let parsed: StorageTreeArgs = serde_json::from_value(args_value)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            let query: StorageTreeQuery = parsed.into();
+            validate_storage_tree_query(&query)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            Ok(ValidatedCommand::StorageTree(query))
+        }
+        "hardware.inventory" => {
+            let parsed: HardwareInventoryArgs = serde_json::from_value(args_value)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            Ok(ValidatedCommand::HardwareInventory(parsed))
+        }
+        "hardware.sensors" => {
+            let parsed: HardwareSensorsArgs = serde_json::from_value(args_value)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            Ok(ValidatedCommand::HardwareSensors(parsed))
+        }
+        "hardware.power_state" => {
+            let parsed: HardwarePowerStateArgs = serde_json::from_value(args_value)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            Ok(ValidatedCommand::HardwarePowerState(parsed))
+        }
+        "network.interfaces" => {
+            let parsed: NetworkInterfacesArgs = serde_json::from_value(args_value)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            Ok(ValidatedCommand::NetworkInterfaces(parsed))
+        }
+        "network.connections" => {
+            let parsed: NetworkConnectionsArgs = serde_json::from_value(args_value)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            let protocol = match parsed
+                .protocol
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+            {
+                None => None,
+                Some(s) if s == "all" => None,
+                Some(s) if s == "tcp" => Some(SocketProtocol::Tcp),
+                Some(s) if s == "udp" => Some(SocketProtocol::Udp),
+                Some(other) => {
+                    return Err(invalid_args_err(
+                        command_name,
+                        request_id,
+                        format!("protocol must be 'tcp', 'udp', or 'all', got '{other}'"),
+                    ));
+                }
+            };
+            let query = NetworkConnectionsQuery {
+                protocol,
+                listening_only: parsed.listening_only,
+                port: parsed.port,
+                pid: parsed.pid,
+                limit: parsed.limit,
+            };
+            validate_network_connections_query(&query)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            Ok(ValidatedCommand::NetworkConnections(query))
+        }
         unknown => Err(ValidationError::new(
             ProtocolErrorCode::UnknownCommand,
             format!("Unknown protocol command '{unknown}'"),
@@ -570,5 +631,75 @@ mod tests {
             ProtocolErrorCode::PolicyDenied.exit_code(),
             ExitCode::PolicyDenied
         );
+    }
+
+    #[test]
+    fn validates_phase5a_telemetry_tree_and_network_commands() {
+        assert_eq!(ALL_SUPPORTED_COMMANDS.len(), 20);
+
+        for cmd in [
+            "hardware.inventory",
+            "hardware.sensors",
+            "hardware.power_state",
+            "network.interfaces",
+        ] {
+            let raw = format!(
+                r#"{{"protocol_version":1,"request_id":"p5a-ok","command":"{cmd}","arguments":{{}}}}"#
+            );
+            assert!(parse_and_validate_str(&raw).is_ok());
+
+            let bad_extra = format!(
+                r#"{{"protocol_version":1,"request_id":"p5a-bad","command":"{cmd}","arguments":{{"bogus":1}}}}"#
+            );
+            let err = parse_and_validate_str(&bad_extra).expect_err("unknown arg must fail");
+            assert_eq!(err.code, ProtocolErrorCode::InvalidArguments);
+            assert_eq!(err.code.exit_code(), ExitCode::InvalidArguments);
+        }
+
+        let tree_ok = r#"{"protocol_version":1,"request_id":"st-1","command":"storage.tree","arguments":{"max_depth":3,"top_dirs":5,"top_files":5,"find_duplicates":true,"min_duplicate_bytes":128}}"#;
+        match parse_and_validate_str(tree_ok)
+            .expect("valid storage.tree")
+            .command
+        {
+            ValidatedCommand::StorageTree(q) => {
+                assert_eq!(q.max_depth, 3);
+                assert!(q.find_duplicates);
+                assert_eq!(q.min_duplicate_bytes, 128);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let tree_bad = r#"{"protocol_version":1,"request_id":"st-bad","command":"storage.tree","arguments":{"max_depth":99}}"#;
+        assert_eq!(
+            parse_and_validate_str(tree_bad)
+                .expect_err("max_depth > 16")
+                .code
+                .exit_code(),
+            ExitCode::InvalidArguments
+        );
+
+        let conn_ok = r#"{"protocol_version":1,"request_id":"nc-1","command":"network.connections","arguments":{"protocol":"tcp","listening_only":true,"port":8080,"limit":25}}"#;
+        match parse_and_validate_str(conn_ok)
+            .expect("valid network.connections")
+            .command
+        {
+            ValidatedCommand::NetworkConnections(q) => {
+                assert_eq!(q.protocol, Some(SocketProtocol::Tcp));
+                assert!(q.listening_only);
+                assert_eq!(q.port, Some(8080));
+                assert_eq!(q.limit, 25);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        for conn_bad in [
+            r#"{"protocol_version":1,"request_id":"nc-b1","command":"network.connections","arguments":{"protocol":"icmp"}}"#,
+            r#"{"protocol_version":1,"request_id":"nc-b2","command":"network.connections","arguments":{"port":0}}"#,
+            r#"{"protocol_version":1,"request_id":"nc-b3","command":"network.connections","arguments":{"limit":0}}"#,
+        ] {
+            let err = parse_and_validate_str(conn_bad).expect_err("invalid connection filter");
+            assert_eq!(err.code, ProtocolErrorCode::InvalidArguments);
+            assert_eq!(err.code.exit_code(), ExitCode::InvalidArguments);
+        }
     }
 }

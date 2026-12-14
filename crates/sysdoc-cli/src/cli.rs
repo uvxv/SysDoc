@@ -3,8 +3,11 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use sysdoc_core::{
     ProcessSortField, StartupAction, DEFAULT_ANALYZE_MAX_DEPTH, DEFAULT_ANALYZE_MAX_ENTRIES,
-    DEFAULT_ANALYZE_TOP_N, DEFAULT_AUDIT_LIST_LIMIT, DEFAULT_PREVIEW_MAX_CANDIDATES,
+    DEFAULT_ANALYZE_TOP_N, DEFAULT_AUDIT_LIST_LIMIT, DEFAULT_CONNECTIONS_LIMIT,
+    DEFAULT_MAX_DUPLICATE_GROUPS, DEFAULT_MIN_DUPLICATE_BYTES, DEFAULT_PREVIEW_MAX_CANDIDATES,
     DEFAULT_PREVIEW_MIN_AGE_SECONDS, DEFAULT_PROCESS_LIMIT, DEFAULT_STARTUP_BACKUPS_LIMIT,
+    DEFAULT_TREE_MAX_DEPTH, DEFAULT_TREE_MAX_ENTRIES, DEFAULT_TREE_TOP_DIRS,
+    DEFAULT_TREE_TOP_FILES,
 };
 use sysdoc_guard::DEFAULT_TOKEN_TTL_SECONDS;
 use sysdoc_protocol::{RequestEnvelope, PROTOCOL_VERSION};
@@ -169,6 +172,62 @@ pub enum CliSubcommand {
         limit: u32,
         #[arg(long)]
         entry_id: Option<String>,
+    },
+    /// Read-only hierarchical storage tree explorer and opt-in SHA-256 duplicate finder.
+    StorageTree {
+        #[arg(long, default_value = "cli-oneshot-1")]
+        request_id: String,
+        #[arg(long)]
+        path: Option<String>,
+        #[arg(long, default_value_t = DEFAULT_TREE_MAX_DEPTH)]
+        max_depth: u32,
+        #[arg(long, default_value_t = DEFAULT_TREE_TOP_DIRS)]
+        top_dirs: u32,
+        #[arg(long, default_value_t = DEFAULT_TREE_TOP_FILES)]
+        top_files: u32,
+        #[arg(long, default_value_t = DEFAULT_TREE_MAX_ENTRIES)]
+        max_entries: u32,
+        #[arg(long)]
+        find_duplicates: bool,
+        #[arg(long, default_value_t = DEFAULT_MIN_DUPLICATE_BYTES)]
+        min_duplicate_bytes: u64,
+        #[arg(long, default_value_t = DEFAULT_MAX_DUPLICATE_GROUPS)]
+        max_duplicate_groups: u32,
+    },
+    /// Read-only unprivileged CPU, RAM, motherboard, GPU, and storage device inventory.
+    HardwareInventory {
+        #[arg(long, default_value = "cli-oneshot-1")]
+        request_id: String,
+    },
+    /// Read-only unprivileged user-space temperature and fan sensor readings.
+    HardwareSensors {
+        #[arg(long, default_value = "cli-oneshot-1")]
+        request_id: String,
+    },
+    /// Read-only AC/battery power source, active OS power plan, battery health, and wake history.
+    HardwarePowerState {
+        #[arg(long, default_value = "cli-oneshot-1")]
+        request_id: String,
+    },
+    /// Read-only network interface inventory, byte/packet counters, and DNS/gateway hints.
+    NetworkInterfaces {
+        #[arg(long, default_value = "cli-oneshot-1")]
+        request_id: String,
+    },
+    /// Read-only active TCP/UDP sockets, listeners, and accessible owning PIDs.
+    NetworkConnections {
+        #[arg(long, default_value = "cli-oneshot-1")]
+        request_id: String,
+        #[arg(long)]
+        protocol: Option<String>,
+        #[arg(long)]
+        listening_only: bool,
+        #[arg(long)]
+        port: Option<u16>,
+        #[arg(long)]
+        pid: Option<u32>,
+        #[arg(long, default_value_t = DEFAULT_CONNECTIONS_LIMIT)]
+        limit: u32,
     },
 }
 
@@ -428,6 +487,88 @@ impl CliSubcommand {
                     protocol_version: PROTOCOL_VERSION,
                     request_id,
                     command: "startup.backups".to_string(),
+                    arguments: args,
+                }
+            }
+            Self::StorageTree {
+                request_id,
+                path,
+                max_depth,
+                top_dirs,
+                top_files,
+                max_entries,
+                find_duplicates,
+                min_duplicate_bytes,
+                max_duplicate_groups,
+            } => {
+                let mut args = serde_json::json!({
+                    "max_depth": max_depth,
+                    "top_dirs": top_dirs,
+                    "top_files": top_files,
+                    "max_entries": max_entries,
+                    "find_duplicates": find_duplicates,
+                    "min_duplicate_bytes": min_duplicate_bytes,
+                    "max_duplicate_groups": max_duplicate_groups,
+                });
+                if let Some(p) = path {
+                    args["path"] = serde_json::Value::String(p);
+                }
+                RequestEnvelope {
+                    protocol_version: PROTOCOL_VERSION,
+                    request_id,
+                    command: "storage.tree".to_string(),
+                    arguments: args,
+                }
+            }
+            Self::HardwareInventory { request_id } => RequestEnvelope {
+                protocol_version: PROTOCOL_VERSION,
+                request_id,
+                command: "hardware.inventory".to_string(),
+                arguments: serde_json::json!({}),
+            },
+            Self::HardwareSensors { request_id } => RequestEnvelope {
+                protocol_version: PROTOCOL_VERSION,
+                request_id,
+                command: "hardware.sensors".to_string(),
+                arguments: serde_json::json!({}),
+            },
+            Self::HardwarePowerState { request_id } => RequestEnvelope {
+                protocol_version: PROTOCOL_VERSION,
+                request_id,
+                command: "hardware.power_state".to_string(),
+                arguments: serde_json::json!({}),
+            },
+            Self::NetworkInterfaces { request_id } => RequestEnvelope {
+                protocol_version: PROTOCOL_VERSION,
+                request_id,
+                command: "network.interfaces".to_string(),
+                arguments: serde_json::json!({}),
+            },
+            Self::NetworkConnections {
+                request_id,
+                protocol,
+                listening_only,
+                port,
+                pid,
+                limit,
+            } => {
+                let mut args = serde_json::json!({
+                    "listening_only": listening_only,
+                    "limit": limit,
+                });
+                if let Some(proto) = protocol {
+                    args["protocol"] = serde_json::Value::String(proto);
+                }
+                if let Some(p) = port {
+                    args["port"] = serde_json::json!(p);
+                }
+                if let Some(id) = pid {
+                    args["pid"] = serde_json::json!(id);
+                }
+                RequestEnvelope {
+                    protocol_version: PROTOCOL_VERSION,
+                    request_id,
+                    command: "network.connections".to_string(),
                     arguments: args,
                 }
             }

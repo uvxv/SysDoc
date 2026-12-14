@@ -12,8 +12,14 @@ if TYPE_CHECKING:
 from sysdoc.protocol import (
     AuditListData,
     AuditVerifyData,
+    AvailabilityNote,
     CapabilitiesData,
     GuardStatusData,
+    HardwareInventoryData,
+    HardwarePowerStateData,
+    HardwareSensorsData,
+    NetworkConnectionsData,
+    NetworkInterfacesData,
     StartupApplyData,
     StartupBackupsData,
     StartupListData,
@@ -21,6 +27,8 @@ from sysdoc.protocol import (
     StorageAnalyzeData,
     StorageApplyData,
     StoragePreviewData,
+    StorageTreeData,
+    StorageTreeNodeData,
     SystemInfoData,
     SystemProcessesData,
 )
@@ -648,3 +656,357 @@ def format_profile_detail(profile: ProjectProfile) -> str:
         ]
     )
     return "\n".join(lines)
+
+
+# --- Phase 5A Hardware, Storage Tree & Network Formatters ---
+
+
+def _append_availability_notes(lines: list[str], notes: list[AvailabilityNote]) -> None:
+    if not notes:
+        return
+    lines.append("")
+    lines.append("Availability Notes")
+    lines.append("------------------")
+    for note in notes:
+        lines.append(f"- {note.field}: {note.reason}")
+
+
+def format_hardware_inventory(report: HardwareInventoryData) -> str:
+    """Render unprivileged CPU, RAM, motherboard/BIOS, GPU, and storage device inventory."""
+    cpu = report.cpu
+    mem = report.memory
+    board = report.board
+
+    phys_str = str(cpu.physical_core_count) if cpu.physical_core_count is not None else "N/A"
+    freq_str = f"{cpu.base_frequency_mhz} MHz" if cpu.base_frequency_mhz is not None else "N/A"
+    slots_str = (
+        f"{mem.populated_slots}/{mem.total_slots}"
+        if mem.populated_slots is not None or mem.total_slots is not None
+        else "N/A"
+    )
+    mem_speed_str = f"{mem.speed_mts} MT/s" if mem.speed_mts is not None else "N/A"
+
+    lines = [
+        "Hardware Inventory",
+        "==================",
+        "CPU",
+        "---",
+        f"Brand          : {cpu.brand or 'N/A'}",
+        f"Vendor / Arch  : {cpu.vendor_id or 'N/A'} / {cpu.arch}",
+        f"Cores          : {phys_str} physical / {cpu.logical_core_count} logical",
+        f"Base Frequency : {freq_str}",
+        "",
+        "Memory",
+        "------",
+        f"Total RAM      : {format_bytes(mem.total_bytes)}",
+        f"Total Swap     : {format_bytes(mem.total_swap_bytes)}",
+        f"DIMM Slots     : {slots_str} (type={mem.memory_type or 'N/A'}, speed={mem_speed_str})",
+        "",
+        "System & Board",
+        "--------------",
+        f"System Vendor  : {board.system_vendor or 'N/A'}",
+        f"Product        : {board.product_name or 'N/A'} ({board.product_version or 'N/A'})",
+        f"Board          : {board.board_vendor or 'N/A'} {board.board_name or ''}".rstrip(),
+        f"BIOS / Firmware: {board.bios_version or 'N/A'}",
+        "",
+        "GPUs",
+        "----",
+    ]
+    if not report.gpus:
+        lines.append("No GPUs detected.")
+    else:
+        for gpu in report.gpus:
+            vram = format_bytes(gpu.vram_bytes)
+            pci = gpu.pci_address or "N/A"
+            drv = gpu.driver_version or "N/A"
+            lines.append(
+                f"- {gpu.name} (vendor={gpu.vendor or 'N/A'}, vram={vram}, pci={pci}, driver={drv})"
+            )
+
+    lines.append("")
+    lines.append("Storage Devices")
+    lines.append("---------------")
+    if not report.storage_devices:
+        lines.append("No storage devices detected.")
+    else:
+        for dev in report.storage_devices:
+            fs = dev.file_system or "N/A"
+            model_tag = f" [{dev.model}]" if dev.model else ""
+            flags = []
+            if dev.is_removable:
+                flags.append("removable")
+            if dev.is_read_only:
+                flags.append("ro")
+            flag_str = f" ({', '.join(flags)})" if flags else ""
+            lines.append(
+                f"- {dev.mount_point:<16} {dev.kind:<7} {fs:<8} "
+                f"{format_bytes(dev.capacity_bytes):>10} "
+                f"(free {format_bytes(dev.available_bytes)}){model_tag}{flag_str}"
+            )
+
+    _append_availability_notes(lines, report.availability_notes)
+    return "\n".join(lines)
+
+
+def format_hardware_sensors(report: HardwareSensorsData) -> str:
+    """Render user-space temperature and fan speed sensor readings."""
+    lines = [
+        f"Hardware Sensors ({len(report.readings)} readings)",
+        "=" * 76,
+    ]
+    if not report.readings:
+        lines.append("No unprivileged user-space hardware sensors available on this host.")
+    else:
+        lines.append(
+            f"{'CATEGORY':<12}  {'VALUE':>12}  {'MAX / CRIT':<18}  {'SOURCE':<18}  {'LABEL'}"
+        )
+        lines.append(f"{'-' * 12}  {'-' * 12}  {'-' * 18}  {'-' * 18}  {'-' * 20}")
+        for item in report.readings:
+            if item.rpm is not None:
+                val_str = f"{item.rpm} RPM"
+            elif item.temperature_celsius is not None:
+                val_str = f"{item.temperature_celsius:.1f} C"
+            else:
+                val_str = "N/A"
+            max_str = f"{item.max_celsius:.1f} C" if item.max_celsius is not None else "-"
+            crit_str = (
+                f"{item.critical_celsius:.1f} C" if item.critical_celsius is not None else "-"
+            )
+            limits = f"{max_str} / {crit_str}"
+            lines.append(
+                f"{item.category:<12}  {val_str:>12}  {limits:<18}  {item.source:<18}  {item.label}"
+            )
+
+    _append_availability_notes(lines, report.availability_notes)
+    return "\n".join(lines)
+
+
+def format_hardware_power_state(report: HardwarePowerStateData) -> str:
+    """Render AC/battery power source, active OS power plan, battery health, and wake events."""
+    lines = [
+        "Hardware Power State",
+        "====================",
+        f"Power Source     : {report.power_source}",
+        f"Active Power Plan: {report.active_power_plan or 'N/A'}",
+        "",
+        "Batteries",
+        "---------",
+    ]
+    if not report.batteries:
+        lines.append("No physical batteries detected.")
+    else:
+        for bat in report.batteries:
+            chg = f"{bat.charge_percent:.1f}%" if bat.charge_percent is not None else "N/A"
+            des = f"{bat.design_capacity_mwh} mWh" if bat.design_capacity_mwh is not None else "N/A"
+            full = (
+                f"{bat.full_charge_capacity_mwh} mWh"
+                if bat.full_charge_capacity_mwh is not None
+                else "N/A"
+            )
+            wear = f"{bat.wear_percent:.1f}%" if bat.wear_percent is not None else "N/A"
+            cycles = str(bat.cycle_count) if bat.cycle_count is not None else "N/A"
+            eta = "N/A"
+            if bat.time_to_empty_seconds is not None:
+                eta = f"{format_duration_seconds(bat.time_to_empty_seconds)} remaining"
+            elif bat.time_to_full_seconds is not None:
+                eta = f"{format_duration_seconds(bat.time_to_full_seconds)} until full"
+            lines.extend(
+                [
+                    f"- {bat.name} ({bat.vendor or 'N/A'} {bat.model or 'N/A'}) [{bat.state}]",
+                    f"  Charge / ETA    : {chg} ({eta})",
+                    f"  Capacity (F/D)  : {full} / {des} (wear: {wear}, cycles: {cycles})",
+                ]
+            )
+
+    lines.append("")
+    lines.append("Recent Wake Events")
+    lines.append("------------------")
+    if not report.recent_wake_events:
+        lines.append("No recent wake events available.")
+    else:
+        for wake in report.recent_wake_events:
+            wtype = f"[{wake.wake_type}] " if wake.wake_type else ""
+            ts = f"{wake.timestamp} " if wake.timestamp else ""
+            lines.append(f"- {ts}{wtype}{wake.reason} (source: {wake.source})")
+
+    _append_availability_notes(lines, report.availability_notes)
+    return "\n".join(lines)
+
+
+def format_storage_tree(report: StorageTreeData) -> str:
+    """Render hierarchical disk space tree, top dirs/files, and optional SHA-256 duplicates."""
+    lines = [
+        "Storage Space Explorer (Read-Only)",
+        "==================================",
+        f"Root Path        : {report.root_path}",
+        f"Max Depth        : {report.max_depth}",
+        f"Total Size       : {format_bytes(report.total_bytes)}",
+        f"Walked Entries   : {report.walked_entries} "
+        f"({report.total_files} files, {report.total_directories} dirs)",
+        f"Symlinks Skipped : {report.skipped_symlinks}",
+        f"Permission Denied: {report.skipped_permission_denied}",
+        f"Truncated        : {'yes' if report.truncated else 'no'}",
+    ]
+    if report.truncation_reasons:
+        lines.append(f"Truncation Why   : {', '.join(report.truncation_reasons)}")
+
+    lines.append("")
+    lines.append("Directory Tree")
+    lines.append("--------------")
+    _render_tree_node(report.tree, prefix="", is_last=True, is_root=True, out=lines)
+
+    lines.append("")
+    lines.append("Top Directories")
+    lines.append("---------------")
+    if not report.top_directories:
+        lines.append("None.")
+    else:
+        for d in report.top_directories:
+            lines.append(f"{format_bytes(d.size_bytes):>12}  ({d.file_count} files)  {d.path}")
+
+    lines.append("")
+    lines.append("Top Files")
+    lines.append("---------")
+    if not report.top_files:
+        lines.append("None.")
+    else:
+        for f in report.top_files:
+            lines.append(f"{format_bytes(f.size_bytes):>12}  {f.path}")
+
+    if report.duplicate_scan_enabled:
+        lines.append("")
+        lines.append(
+            f"Duplicate File Groups ({len(report.duplicate_groups)} groups, "
+            f"reclaimable: {format_bytes(report.total_duplicate_reclaimable_bytes)})"
+        )
+        lines.append("-" * 72)
+        if not report.duplicate_groups:
+            lines.append("No duplicate files meeting the minimum size threshold were found.")
+        else:
+            for grp in report.duplicate_groups:
+                lines.append(
+                    f"- SHA-256 {grp.sha256[:16]}...  each={format_bytes(grp.file_size_bytes)}  "
+                    f"reclaimable={format_bytes(grp.reclaimable_bytes)}  ({len(grp.paths)} copies)"
+                )
+                for p in grp.paths:
+                    lines.append(f"    {p}")
+
+    return "\n".join(lines)
+
+
+def _render_tree_node(
+    node: StorageTreeNodeData,
+    *,
+    prefix: str,
+    is_last: bool,
+    is_root: bool,
+    out: list[str],
+) -> None:
+    if is_root:
+        out.append(f"{node.name} [{format_bytes(node.size_bytes)}, {node.file_count} files]")
+        child_prefix = ""
+    else:
+        branch = "`-- " if is_last else "|-- "
+        out.append(
+            f"{prefix}{branch}{node.name} "
+            f"[{format_bytes(node.size_bytes)}, {node.file_count} files]"
+        )
+        child_prefix = prefix + ("    " if is_last else "|   ")
+
+    for idx, child in enumerate(node.children):
+        _render_tree_node(
+            child,
+            prefix=child_prefix,
+            is_last=(idx == len(node.children) - 1),
+            is_root=False,
+            out=out,
+        )
+
+
+def format_network_interfaces(report: NetworkInterfacesData) -> str:
+    """Render read-only network interfaces, counters, DNS/gateway, and warm session rates."""
+    dns_str = ", ".join(report.dns_servers) if report.dns_servers else "N/A"
+    warm_str = "warm delta" if report.warm_throughput_sampled else "cold snapshot (N/A)"
+    lines = [
+        f"Network Interfaces ({len(report.interfaces)} detected)",
+        "=" * 78,
+        f"Default Gateway : {report.default_gateway or 'N/A'}",
+        f"DNS Servers     : {dns_str}",
+        f"Throughput Mode : {warm_str}",
+        "",
+    ]
+    if not report.interfaces:
+        lines.append("No network interfaces detected.")
+    else:
+        for iface in report.interfaces:
+            state_badge = "UP" if iface.is_up else "DOWN"
+            spd = f", {iface.link_speed_mbps} Mbps" if iface.link_speed_mbps is not None else ""
+            mac = iface.mac_address or "N/A"
+            addrs = iface.ipv4_addresses + iface.ipv6_addresses
+            addr_str = ", ".join(addrs) if addrs else "none"
+            rx_rate = (
+                f"{format_bytes(int(iface.rx_bytes_per_sec))}/s"
+                if iface.rx_bytes_per_sec is not None
+                else "N/A"
+            )
+            tx_rate = (
+                f"{format_bytes(int(iface.tx_bytes_per_sec))}/s"
+                if iface.tx_bytes_per_sec is not None
+                else "N/A"
+            )
+            lines.extend(
+                [
+                    f"[{state_badge:<4}] {iface.name} ({iface.interface_type}{spd})  MAC: {mac}",
+                    f"  Addresses : {addr_str}",
+                    (
+                        f"  Traffic   : RX {format_bytes(iface.rx_bytes_total)} ({rx_rate})  |  "
+                        f"TX {format_bytes(iface.tx_bytes_total)} ({tx_rate})"
+                    ),
+                ]
+            )
+
+    _append_availability_notes(lines, report.availability_notes)
+    return "\n".join(lines)
+
+
+def format_network_connections(report: NetworkConnectionsData) -> str:
+    """Render unprivileged active TCP/UDP sockets, listeners, and owning PIDs."""
+    count_desc = (
+        f"{report.returned_connection_count} of {report.matched_connection_count} matched / "
+        f"{report.total_connection_count} total"
+        if report.matched_connection_count != report.total_connection_count
+        else f"{report.returned_connection_count} of {report.total_connection_count} total"
+    )
+    lines = [
+        f"Network Connections (showing {count_desc})",
+        "=" * 92,
+        f"{'PROTO':<6}  {'LOCAL':<26}  {'REMOTE':<26}  {'STATE':<13}  {'PID':>7}  {'PROCESS'}",
+        f"{'-' * 6}  {'-' * 26}  {'-' * 26}  {'-' * 13}  {'-' * 7}  {'-' * 16}",
+    ]
+    if not report.connections:
+        lines.append("No active network connections matched the filter criteria.")
+    else:
+        for conn in report.connections:
+            proto_label = f"{conn.protocol}{conn.ip_version}"
+            local_ep = _format_socket_endpoint(conn.local_addr, conn.local_port, conn.ip_version)
+            if conn.remote_addr is not None and conn.remote_port is not None:
+                remote_ep = _format_socket_endpoint(
+                    conn.remote_addr, conn.remote_port, conn.ip_version
+                )
+            else:
+                remote_ep = "*:*"
+            pid_str = str(conn.pid) if conn.pid is not None else "-"
+            proc_str = conn.process_name or ("-" if conn.pid is None else "N/A")
+            lines.append(
+                f"{proto_label:<6}  {local_ep:<26}  {remote_ep:<26}  "
+                f"{conn.state:<13}  {pid_str:>7}  {proc_str}"
+            )
+
+    _append_availability_notes(lines, report.availability_notes)
+    return "\n".join(lines)
+
+
+def _format_socket_endpoint(addr: str, port: int, ip_version: int) -> str:
+    if ip_version == 6:
+        return f"[{addr}]:{port}"
+    return f"{addr}:{port}"

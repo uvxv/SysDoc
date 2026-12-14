@@ -132,3 +132,30 @@ jobs:
                   env,
               )
               assert (proj_sandbox / "ci-cpp-demo" / "CMakeLists.txt").is_file()
+
+              # Phase 5A Read-Only Hardware Telemetry, Storage Tree & Network Visibility smoke checks
+              tree_sandbox = root / "tree_sandbox"
+              (tree_sandbox / "sub").mkdir(parents=True)
+              dup_bytes = b"sysdoc-ci-dup-" * 256
+              (tree_sandbox / "copy_a.bin").write_bytes(dup_bytes)
+              (tree_sandbox / "sub" / "copy_b.bin").write_bytes(dup_bytes)
+
+              run(["sysdoc", "hardware", "inventory"], env)
+              run(["sysdoc", "hardware", "sensors", "--json"], env)
+              run(["sysdoc", "hardware", "power", "--json"], env)
+              run(
+                  [
+                      "sysdoc",
+                      "storage",
+                      "tree",
+                      str(tree_sandbox),
+                      "--max-depth",
+                      "3",
+                      "--duplicates",
+                      "--min-duplicate-bytes",
+                      "1024",
+                  ],
+                  env,
+              )
+              run(["sysdoc", "network", "interfaces"], env)
+              run(["sysdoc", "network", "connections", "--listening", "--limit", "10"], env)

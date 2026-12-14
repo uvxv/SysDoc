@@ -49,6 +49,9 @@ class FeatureFlags:
     audit_chain: bool = False
     startup_inspection: bool = False
     startup_management: bool = False
+    hardware_telemetry: bool = False
+    storage_tree: bool = False
+    network_visibility: bool = False
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> FeatureFlags:
@@ -62,6 +65,9 @@ class FeatureFlags:
             audit_chain=bool(raw.get("audit_chain", False)),
             startup_inspection=bool(raw.get("startup_inspection", False)),
             startup_management=bool(raw.get("startup_management", False)),
+            hardware_telemetry=bool(raw.get("hardware_telemetry", False)),
+            storage_tree=bool(raw.get("storage_tree", False)),
+            network_visibility=bool(raw.get("network_visibility", False)),
         )
 
 
@@ -906,6 +912,493 @@ class StartupBackupsData:
             total_backups=int(raw["total_backups"]),
             returned_backups=int(raw["returned_backups"]),
             backups=[StartupBackupItemData.from_dict(b) for b in raw.get("backups", [])],
+        )
+
+
+# --- Phase 5A Hardware Telemetry, Disk Tree & Network Visibility Models ---
+
+
+@dataclass(frozen=True)
+class HardwareCpuInventoryData:
+    brand: str | None
+    vendor_id: str | None
+    arch: str
+    physical_core_count: int | None
+    logical_core_count: int
+    base_frequency_mhz: int | None
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> HardwareCpuInventoryData:
+        phys = raw.get("physical_core_count")
+        freq = raw.get("base_frequency_mhz")
+        return cls(
+            brand=raw.get("brand"),
+            vendor_id=raw.get("vendor_id"),
+            arch=str(raw["arch"]),
+            physical_core_count=int(phys) if phys is not None else None,
+            logical_core_count=int(raw["logical_core_count"]),
+            base_frequency_mhz=int(freq) if freq is not None else None,
+        )
+
+
+@dataclass(frozen=True)
+class HardwareMemoryInventoryData:
+    total_bytes: int
+    total_swap_bytes: int
+    populated_slots: int | None = None
+    total_slots: int | None = None
+    memory_type: str | None = None
+    speed_mts: int | None = None
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> HardwareMemoryInventoryData:
+        pop = raw.get("populated_slots")
+        tot = raw.get("total_slots")
+        spd = raw.get("speed_mts")
+        return cls(
+            total_bytes=int(raw["total_bytes"]),
+            total_swap_bytes=int(raw.get("total_swap_bytes", 0)),
+            populated_slots=int(pop) if pop is not None else None,
+            total_slots=int(tot) if tot is not None else None,
+            memory_type=raw.get("memory_type"),
+            speed_mts=int(spd) if spd is not None else None,
+        )
+
+
+@dataclass(frozen=True)
+class HardwareBoardInventoryData:
+    system_vendor: str | None = None
+    product_name: str | None = None
+    product_version: str | None = None
+    board_vendor: str | None = None
+    board_name: str | None = None
+    board_version: str | None = None
+    bios_version: str | None = None
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> HardwareBoardInventoryData:
+        return cls(
+            system_vendor=raw.get("system_vendor"),
+            product_name=raw.get("product_name"),
+            product_version=raw.get("product_version"),
+            board_vendor=raw.get("board_vendor"),
+            board_name=raw.get("board_name"),
+            board_version=raw.get("board_version"),
+            bios_version=raw.get("bios_version"),
+        )
+
+
+@dataclass(frozen=True)
+class HardwareGpuEntryData:
+    name: str
+    vendor: str | None
+    pci_address: str | None
+    vram_bytes: int | None
+    driver_version: str | None
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> HardwareGpuEntryData:
+        vram = raw.get("vram_bytes")
+        return cls(
+            name=str(raw["name"]),
+            vendor=raw.get("vendor"),
+            pci_address=raw.get("pci_address"),
+            vram_bytes=int(vram) if vram is not None else None,
+            driver_version=raw.get("driver_version"),
+        )
+
+
+@dataclass(frozen=True)
+class HardwareStorageDeviceEntryData:
+    name: str
+    mount_point: str
+    model: str | None
+    kind: str
+    file_system: str | None
+    capacity_bytes: int
+    available_bytes: int
+    is_removable: bool
+    is_read_only: bool
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> HardwareStorageDeviceEntryData:
+        return cls(
+            name=str(raw["name"]),
+            mount_point=str(raw["mount_point"]),
+            model=raw.get("model"),
+            kind=str(raw["kind"]),
+            file_system=raw.get("file_system"),
+            capacity_bytes=int(raw["capacity_bytes"]),
+            available_bytes=int(raw.get("available_bytes", 0)),
+            is_removable=bool(raw.get("is_removable", False)),
+            is_read_only=bool(raw.get("is_read_only", False)),
+        )
+
+
+@dataclass(frozen=True)
+class HardwareInventoryData:
+    cpu: HardwareCpuInventoryData
+    memory: HardwareMemoryInventoryData
+    board: HardwareBoardInventoryData
+    gpus: list[HardwareGpuEntryData]
+    storage_devices: list[HardwareStorageDeviceEntryData]
+    availability_notes: list[AvailabilityNote]
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> HardwareInventoryData:
+        board_raw = raw.get("board")
+        return cls(
+            cpu=HardwareCpuInventoryData.from_dict(raw["cpu"]),
+            memory=HardwareMemoryInventoryData.from_dict(raw["memory"]),
+            board=(
+                HardwareBoardInventoryData.from_dict(board_raw)
+                if isinstance(board_raw, dict)
+                else HardwareBoardInventoryData()
+            ),
+            gpus=[HardwareGpuEntryData.from_dict(g) for g in raw.get("gpus", [])],
+            storage_devices=[
+                HardwareStorageDeviceEntryData.from_dict(d) for d in raw.get("storage_devices", [])
+            ],
+            availability_notes=[
+                AvailabilityNote.from_dict(n) for n in raw.get("availability_notes", [])
+            ],
+        )
+
+
+@dataclass(frozen=True)
+class SensorReadingData:
+    label: str
+    category: str
+    temperature_celsius: float | None
+    max_celsius: float | None
+    critical_celsius: float | None
+    rpm: int | None
+    source: str
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> SensorReadingData:
+        temp = raw.get("temperature_celsius")
+        max_c = raw.get("max_celsius")
+        crit_c = raw.get("critical_celsius")
+        rpm_val = raw.get("rpm")
+        return cls(
+            label=str(raw["label"]),
+            category=str(raw["category"]),
+            temperature_celsius=float(temp) if temp is not None else None,
+            max_celsius=float(max_c) if max_c is not None else None,
+            critical_celsius=float(crit_c) if crit_c is not None else None,
+            rpm=int(rpm_val) if rpm_val is not None else None,
+            source=str(raw.get("source", "unknown")),
+        )
+
+
+@dataclass(frozen=True)
+class HardwareSensorsData:
+    readings: list[SensorReadingData]
+    availability_notes: list[AvailabilityNote]
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> HardwareSensorsData:
+        return cls(
+            readings=[SensorReadingData.from_dict(r) for r in raw.get("readings", [])],
+            availability_notes=[
+                AvailabilityNote.from_dict(n) for n in raw.get("availability_notes", [])
+            ],
+        )
+
+
+@dataclass(frozen=True)
+class BatteryHealthEntryData:
+    name: str
+    vendor: str | None
+    model: str | None
+    state: str
+    charge_percent: float | None
+    design_capacity_mwh: int | None
+    full_charge_capacity_mwh: int | None
+    current_energy_mwh: int | None
+    wear_percent: float | None
+    cycle_count: int | None
+    time_to_empty_seconds: int | None
+    time_to_full_seconds: int | None
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> BatteryHealthEntryData:
+        chg = raw.get("charge_percent")
+        des = raw.get("design_capacity_mwh")
+        full = raw.get("full_charge_capacity_mwh")
+        cur = raw.get("current_energy_mwh")
+        wear = raw.get("wear_percent")
+        cyc = raw.get("cycle_count")
+        tte = raw.get("time_to_empty_seconds")
+        ttf = raw.get("time_to_full_seconds")
+        return cls(
+            name=str(raw["name"]),
+            vendor=raw.get("vendor"),
+            model=raw.get("model"),
+            state=str(raw["state"]),
+            charge_percent=float(chg) if chg is not None else None,
+            design_capacity_mwh=int(des) if des is not None else None,
+            full_charge_capacity_mwh=int(full) if full is not None else None,
+            current_energy_mwh=int(cur) if cur is not None else None,
+            wear_percent=float(wear) if wear is not None else None,
+            cycle_count=int(cyc) if cyc is not None else None,
+            time_to_empty_seconds=int(tte) if tte is not None else None,
+            time_to_full_seconds=int(ttf) if ttf is not None else None,
+        )
+
+
+@dataclass(frozen=True)
+class WakeEventEntryData:
+    timestamp: str | None
+    wake_type: str | None
+    reason: str
+    source: str
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> WakeEventEntryData:
+        return cls(
+            timestamp=raw.get("timestamp"),
+            wake_type=raw.get("wake_type"),
+            reason=str(raw["reason"]),
+            source=str(raw.get("source", "unknown")),
+        )
+
+
+@dataclass(frozen=True)
+class HardwarePowerStateData:
+    power_source: str
+    active_power_plan: str | None
+    batteries: list[BatteryHealthEntryData]
+    recent_wake_events: list[WakeEventEntryData]
+    availability_notes: list[AvailabilityNote]
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> HardwarePowerStateData:
+        return cls(
+            power_source=str(raw["power_source"]),
+            active_power_plan=raw.get("active_power_plan"),
+            batteries=[BatteryHealthEntryData.from_dict(b) for b in raw.get("batteries", [])],
+            recent_wake_events=[
+                WakeEventEntryData.from_dict(w) for w in raw.get("recent_wake_events", [])
+            ],
+            availability_notes=[
+                AvailabilityNote.from_dict(n) for n in raw.get("availability_notes", [])
+            ],
+        )
+
+
+@dataclass(frozen=True)
+class StorageTreeNodeData:
+    name: str
+    path: str
+    depth: int
+    size_bytes: int
+    file_count: int
+    dir_count: int
+    children: list[StorageTreeNodeData]
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> StorageTreeNodeData:
+        return cls(
+            name=str(raw["name"]),
+            path=str(raw["path"]),
+            depth=int(raw["depth"]),
+            size_bytes=int(raw["size_bytes"]),
+            file_count=int(raw.get("file_count", 0)),
+            dir_count=int(raw.get("dir_count", 0)),
+            children=[StorageTreeNodeData.from_dict(c) for c in raw.get("children", [])],
+        )
+
+
+@dataclass(frozen=True)
+class DuplicateFileGroupData:
+    sha256: str
+    file_size_bytes: int
+    reclaimable_bytes: int
+    paths: list[str]
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> DuplicateFileGroupData:
+        return cls(
+            sha256=str(raw["sha256"]),
+            file_size_bytes=int(raw["file_size_bytes"]),
+            reclaimable_bytes=int(raw["reclaimable_bytes"]),
+            paths=[str(p) for p in raw.get("paths", [])],
+        )
+
+
+@dataclass(frozen=True)
+class StorageTreeData:
+    root_path: str
+    max_depth: int
+    walked_entries: int
+    total_bytes: int
+    total_files: int
+    total_directories: int
+    skipped_symlinks: int
+    skipped_permission_denied: int
+    other_error_count: int
+    truncated: bool
+    max_entries_reached: bool
+    truncation_reasons: list[str]
+    tree: StorageTreeNodeData
+    top_directories: list[DirectoryUsageData]
+    top_files: list[FileUsageData]
+    duplicate_scan_enabled: bool
+    total_duplicate_reclaimable_bytes: int
+    duplicate_hash_errors: int
+    duplicate_groups: list[DuplicateFileGroupData]
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> StorageTreeData:
+        return cls(
+            root_path=str(raw["root_path"]),
+            max_depth=int(raw["max_depth"]),
+            walked_entries=int(raw.get("walked_entries", 0)),
+            total_bytes=int(raw["total_bytes"]),
+            total_files=int(raw["total_files"]),
+            total_directories=int(raw["total_directories"]),
+            skipped_symlinks=int(raw["skipped_symlinks"]),
+            skipped_permission_denied=int(raw["skipped_permission_denied"]),
+            other_error_count=int(raw.get("other_error_count", 0)),
+            truncated=bool(raw["truncated"]),
+            max_entries_reached=bool(raw.get("max_entries_reached", False)),
+            truncation_reasons=[str(r) for r in raw.get("truncation_reasons", [])],
+            tree=StorageTreeNodeData.from_dict(raw["tree"]),
+            top_directories=[
+                DirectoryUsageData.from_dict(d) for d in raw.get("top_directories", [])
+            ],
+            top_files=[FileUsageData.from_dict(f) for f in raw.get("top_files", [])],
+            duplicate_scan_enabled=bool(raw.get("duplicate_scan_enabled", False)),
+            total_duplicate_reclaimable_bytes=int(raw.get("total_duplicate_reclaimable_bytes", 0)),
+            duplicate_hash_errors=int(raw.get("duplicate_hash_errors", 0)),
+            duplicate_groups=[
+                DuplicateFileGroupData.from_dict(g) for g in raw.get("duplicate_groups", [])
+            ],
+        )
+
+
+@dataclass(frozen=True)
+class NetworkInterfaceEntryData:
+    name: str
+    is_up: bool
+    operational_state: str
+    interface_type: str
+    mac_address: str | None
+    mtu: int | None
+    ipv4_addresses: list[str]
+    ipv6_addresses: list[str]
+    rx_bytes_total: int
+    tx_bytes_total: int
+    rx_packets_total: int
+    tx_packets_total: int
+    rx_bytes_per_sec: float | None
+    tx_bytes_per_sec: float | None
+    link_speed_mbps: int | None
+    wifi_ssid: str | None
+    wifi_link_speed_mbps: int | None
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> NetworkInterfaceEntryData:
+        mtu = raw.get("mtu")
+        rx_bps = raw.get("rx_bytes_per_sec")
+        tx_bps = raw.get("tx_bytes_per_sec")
+        spd = raw.get("link_speed_mbps")
+        wspd = raw.get("wifi_link_speed_mbps")
+        return cls(
+            name=str(raw["name"]),
+            is_up=bool(raw["is_up"]),
+            operational_state=str(raw.get("operational_state", "unknown")),
+            interface_type=str(raw["interface_type"]),
+            mac_address=raw.get("mac_address"),
+            mtu=int(mtu) if mtu is not None else None,
+            ipv4_addresses=[str(a) for a in raw.get("ipv4_addresses", [])],
+            ipv6_addresses=[str(a) for a in raw.get("ipv6_addresses", [])],
+            rx_bytes_total=int(raw["rx_bytes_total"]),
+            tx_bytes_total=int(raw["tx_bytes_total"]),
+            rx_packets_total=int(raw.get("rx_packets_total", 0)),
+            tx_packets_total=int(raw.get("tx_packets_total", 0)),
+            rx_bytes_per_sec=float(rx_bps) if rx_bps is not None else None,
+            tx_bytes_per_sec=float(tx_bps) if tx_bps is not None else None,
+            link_speed_mbps=int(spd) if spd is not None else None,
+            wifi_ssid=raw.get("wifi_ssid"),
+            wifi_link_speed_mbps=int(wspd) if wspd is not None else None,
+        )
+
+
+@dataclass(frozen=True)
+class NetworkInterfacesData:
+    interfaces: list[NetworkInterfaceEntryData]
+    dns_servers: list[str]
+    default_gateway: str | None
+    warm_throughput_sampled: bool
+    availability_notes: list[AvailabilityNote]
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> NetworkInterfacesData:
+        return cls(
+            interfaces=[NetworkInterfaceEntryData.from_dict(i) for i in raw.get("interfaces", [])],
+            dns_servers=[str(s) for s in raw.get("dns_servers", [])],
+            default_gateway=raw.get("default_gateway"),
+            warm_throughput_sampled=bool(raw.get("warm_throughput_sampled", False)),
+            availability_notes=[
+                AvailabilityNote.from_dict(n) for n in raw.get("availability_notes", [])
+            ],
+        )
+
+
+@dataclass(frozen=True)
+class NetworkConnectionEntryData:
+    protocol: str
+    ip_version: int
+    local_addr: str
+    local_port: int
+    remote_addr: str | None
+    remote_port: int | None
+    state: str
+    pid: int | None
+    process_name: str | None
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> NetworkConnectionEntryData:
+        rport = raw.get("remote_port")
+        pid = raw.get("pid")
+        return cls(
+            protocol=str(raw["protocol"]),
+            ip_version=int(raw["ip_version"]),
+            local_addr=str(raw["local_addr"]),
+            local_port=int(raw["local_port"]),
+            remote_addr=raw.get("remote_addr"),
+            remote_port=int(rport) if rport is not None else None,
+            state=str(raw["state"]),
+            pid=int(pid) if pid is not None else None,
+            process_name=raw.get("process_name"),
+        )
+
+
+@dataclass(frozen=True)
+class NetworkConnectionsData:
+    total_connection_count: int
+    matched_connection_count: int
+    returned_connection_count: int
+    connections: list[NetworkConnectionEntryData]
+    availability_notes: list[AvailabilityNote]
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> NetworkConnectionsData:
+        returned = int(raw["returned_connection_count"])
+        matched = int(raw.get("matched_connection_count", returned))
+        return cls(
+            total_connection_count=int(raw["total_connection_count"]),
+            matched_connection_count=matched,
+            returned_connection_count=returned,
+            connections=[
+                NetworkConnectionEntryData.from_dict(c) for c in raw.get("connections", [])
+            ],
+            availability_notes=[
+                AvailabilityNote.from_dict(n) for n in raw.get("availability_notes", [])
+            ],
         )
 
 

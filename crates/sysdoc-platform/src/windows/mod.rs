@@ -1,5 +1,7 @@
 //! Windows platform adapter (no elevated privileges required).
 
+mod hardware;
+mod network;
 mod startup;
 
 use std::fs::{self, Metadata, OpenOptions};
@@ -8,9 +10,12 @@ use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use sysdoc_core::{
-    AvailabilityNote, CapabilitiesReport, CoreError, EnvironmentHints, PlatformDescriptor,
-    ProcessQuery, ProcessSnapshotReport, StartupKind, StartupListQuery, StartupListReport,
-    SystemInfoQuery, SystemInfoReport, SystemInspectionProvider,
+    AvailabilityNote, CapabilitiesReport, CoreError, EnvironmentHints, HardwareInspectionProvider,
+    HardwareInventoryReport, HardwarePowerStateReport, HardwareSensorsReport,
+    NetworkConnectionsQuery, NetworkConnectionsReport, NetworkInspectionProvider,
+    NetworkInterfacesReport, PlatformDescriptor, ProcessQuery, ProcessSnapshotReport, StartupKind,
+    StartupListQuery, StartupListReport, SystemInfoQuery, SystemInfoReport,
+    SystemInspectionProvider,
 };
 use sysdoc_guard::{
     AllowlistedRoot, BackupReceipt, DenyZonePolicy, GuardEngine, GuardError, PlatformGuardContext,
@@ -226,5 +231,33 @@ impl PlatformStartupOps for WindowsPlatformProvider {
 
     fn host_startup_mutator(&self) -> Box<dyn SafeStartupMutator + '_> {
         Box::new(startup::WindowsStartupMutator::new(self))
+    }
+}
+
+impl HardwareInspectionProvider for WindowsPlatformProvider {
+    fn hardware_inventory(&self) -> Result<HardwareInventoryReport, CoreError> {
+        hardware::collect_windows_hardware_inventory()
+    }
+
+    fn hardware_sensors(&self) -> Result<HardwareSensorsReport, CoreError> {
+        hardware::collect_windows_hardware_sensors()
+    }
+
+    fn hardware_power_state(&self) -> Result<HardwarePowerStateReport, CoreError> {
+        hardware::collect_windows_power_state()
+    }
+}
+
+impl NetworkInspectionProvider for WindowsPlatformProvider {
+    fn network_interfaces(&self) -> Result<NetworkInterfacesReport, CoreError> {
+        let enrichment = network::collect_windows_network_enrichment();
+        self.session.collect_network_interfaces(enrichment)
+    }
+
+    fn network_connections(
+        &self,
+        query: &NetworkConnectionsQuery,
+    ) -> Result<NetworkConnectionsReport, CoreError> {
+        network::collect_windows_network_connections(query)
     }
 }

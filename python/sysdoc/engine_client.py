@@ -23,6 +23,11 @@ from sysdoc.protocol import (
     AuditVerifyData,
     CapabilitiesData,
     GuardStatusData,
+    HardwareInventoryData,
+    HardwarePowerStateData,
+    HardwareSensorsData,
+    NetworkConnectionsData,
+    NetworkInterfacesData,
     ResponseEnvelope,
     SessionShutdownData,
     StartupApplyData,
@@ -32,6 +37,7 @@ from sysdoc.protocol import (
     StorageAnalyzeData,
     StorageApplyData,
     StoragePreviewData,
+    StorageTreeData,
     SystemInfoData,
     SystemProcessesData,
 )
@@ -439,6 +445,84 @@ class _TypedCommandsMixin:
         resp = self.call("startup.backups", args)
         assert resp.data is not None
         return StartupBackupsData.from_dict(resp.data)
+
+    # --- Phase 5A Read-Only Hardware, Storage Tree & Network Commands ---
+
+    def get_hardware_inventory(self) -> HardwareInventoryData:
+        """Query unprivileged CPU, RAM, motherboard/BIOS, GPU, and storage device inventory."""
+        resp = self.call("hardware.inventory", {})
+        assert resp.data is not None
+        return HardwareInventoryData.from_dict(resp.data)
+
+    def get_hardware_sensors(self) -> HardwareSensorsData:
+        """Query unprivileged user-space temperature and fan sensor readings."""
+        resp = self.call("hardware.sensors", {})
+        assert resp.data is not None
+        return HardwareSensorsData.from_dict(resp.data)
+
+    def get_hardware_power_state(self) -> HardwarePowerStateData:
+        """Query AC/battery power source, active OS power plan, battery health, and wake events."""
+        resp = self.call("hardware.power_state", {})
+        assert resp.data is not None
+        return HardwarePowerStateData.from_dict(resp.data)
+
+    def get_storage_tree(
+        self,
+        *,
+        path: str | None = None,
+        max_depth: int = 4,
+        top_dirs: int = 20,
+        top_files: int = 20,
+        max_entries: int = 200_000,
+        find_duplicates: bool = False,
+        min_duplicate_bytes: int = 1_048_576,
+        max_duplicate_groups: int = 50,
+    ) -> StorageTreeData:
+        """Run a read-only bounded directory tree scan with opt-in 3-stage duplicate detection."""
+        args: dict[str, Any] = {
+            "max_depth": max_depth,
+            "top_dirs": top_dirs,
+            "top_files": top_files,
+            "max_entries": max_entries,
+            "find_duplicates": find_duplicates,
+            "min_duplicate_bytes": min_duplicate_bytes,
+            "max_duplicate_groups": max_duplicate_groups,
+        }
+        if path is not None:
+            args["path"] = path
+        resp = self.call("storage.tree", args)
+        assert resp.data is not None
+        return StorageTreeData.from_dict(resp.data)
+
+    def get_network_interfaces(self) -> NetworkInterfacesData:
+        """Query network interfaces, counters, DNS/gateway hints, and warm throughput deltas."""
+        resp = self.call("network.interfaces", {})
+        assert resp.data is not None
+        return NetworkInterfacesData.from_dict(resp.data)
+
+    def get_network_connections(
+        self,
+        *,
+        protocol: str | None = None,
+        listening_only: bool = False,
+        port: int | None = None,
+        pid: int | None = None,
+        limit: int = 100,
+    ) -> NetworkConnectionsData:
+        """Query unprivileged active TCP/UDP sockets, listeners, and accessible owning PIDs."""
+        args: dict[str, Any] = {
+            "listening_only": listening_only,
+            "limit": limit,
+        }
+        if protocol is not None:
+            args["protocol"] = protocol
+        if port is not None:
+            args["port"] = port
+        if pid is not None:
+            args["pid"] = pid
+        resp = self.call("network.connections", args)
+        assert resp.data is not None
+        return NetworkConnectionsData.from_dict(resp.data)
 
 
 class EngineClient(_TypedCommandsMixin):

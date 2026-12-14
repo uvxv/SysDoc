@@ -16,8 +16,8 @@ SysDoc splits its runtime into a **headless Rust system engine (`sysdoc-cli`)** 
    - Clients must tolerate unknown additive fields on responses.
    - Incoming request envelopes and command `arguments` reject unknown fields strictly (`deny_unknown_fields`).
 4. **Explicit units & honest `null`s:**
-   - Measurements declare explicit units in field names (`_bytes`, `_percent`, `_mhz`, `_ms`, `_seconds`).
-   - Unavailable metrics serialize explicitly as `null` with an entry in `availability[]` — never placeholder zeros.
+   - Measurements declare explicit units in field names (`_bytes`, `_bytes_per_sec`, `_percent`, `_mhz`, `_ms`, `_seconds`, `_celsius`, `_rpm`, `_mwh`, `_mbps`).
+   - Unavailable metrics serialize explicitly as `null` with an entry in `availability[]` / `availability_notes[]` — never placeholder zeros.
 
 ---
 
@@ -55,6 +55,12 @@ All invocation modes normalize into a canonical `RequestEnvelope` and execute th
    - `sysdoc-cli startup-preview --action <disable|enable|restore> [--entry-id <ID>] [--backup-id <ID>] [--ttl-seconds <S>] [--request-id <ID>]`
    - `sysdoc-cli startup-apply --approval-token <TOK> --manifest-sha256 <HASH> [--confirm] [--request-id <ID>]`
    - `sysdoc-cli startup-backups [--limit <N>] [--entry-id <ID>] [--request-id <ID>]`
+   - `sysdoc-cli storage-tree [--path <DIR>] [--max-depth <N>] [--top-dirs <N>] [--top-files <N>] [--max-entries <N>] [--find-duplicates] [--min-duplicate-bytes <BYTES>] [--max-duplicate-groups <N>] [--request-id <ID>]`
+   - `sysdoc-cli hardware-inventory [--request-id <ID>]`
+   - `sysdoc-cli hardware-sensors [--request-id <ID>]`
+   - `sysdoc-cli hardware-power-state [--request-id <ID>]`
+   - `sysdoc-cli network-interfaces [--request-id <ID>]`
+   - `sysdoc-cli network-connections [--protocol <tcp|udp|all>] [--listening-only] [--port <PORT>] [--pid <PID>] [--limit <N>] [--request-id <ID>]`
 5. **Debugging flags (manual one-shot inspection only):**
    - `--pretty`: Pretty-prints JSON output on `stdout` (Python clients must not use `--pretty`).
    - `--log-level <error|warn|info|debug|trace>` (or `SYSDOC_LOG`): Controls `stderr` logging verbosity.
@@ -74,7 +80,7 @@ All invocation modes normalize into a canonical `RequestEnvelope` and execute th
 ```
 - `protocol_version` (`u32`, required): Must be `1`.
 - `request_id` (`string`, required): Non-empty correlation ID, max 128 Unicode scalar characters.
-- `command` (`string`, required): One of `"capabilities"`, `"system.info"`, `"system.processes"`, `"session.shutdown"`, `"guard.status"`, `"audit.verify"`, `"audit.list"`, `"storage.analyze"`, `"storage.preview"`, `"storage.apply"`, `"startup.list"`, `"startup.preview"`, `"startup.apply"`, or `"startup.backups"`.
+- `command` (`string`, required): One of the 20 supported Protocol v1 commands (`"capabilities"`, `"system.info"`, `"system.processes"`, `"session.shutdown"`, `"guard.status"`, `"audit.verify"`, `"audit.list"`, `"storage.analyze"`, `"storage.preview"`, `"storage.apply"`, `"storage.tree"`, `"startup.list"`, `"startup.preview"`, `"startup.apply"`, `"startup.backups"`, `"hardware.inventory"`, `"hardware.sensors"`, `"hardware.power_state"`, `"network.interfaces"`, or `"network.connections"`).
 - `arguments` (`object`, optional, defaults to `{}`): Command-specific parameters.
 
 ### Success Response Envelope
@@ -130,16 +136,42 @@ Every Protocol v1 response uses `"status": "success" | "error"` as its canonical
     "arch": "x86_64",
     "family": "windows"
   },
-  "execution_modes": ["oneshot"],
+  "execution_modes": ["oneshot", "serve"],
   "supported_commands": [
     "capabilities",
     "system.info",
-    "system.processes"
+    "system.processes",
+    "session.shutdown",
+    "guard.status",
+    "audit.verify",
+    "audit.list",
+    "storage.analyze",
+    "storage.preview",
+    "storage.apply",
+    "storage.tree",
+    "startup.list",
+    "startup.preview",
+    "startup.apply",
+    "startup.backups",
+    "hardware.inventory",
+    "hardware.sensors",
+    "hardware.power_state",
+    "network.interfaces",
+    "network.connections"
   ],
   "feature_flags": {
     "system_info": true,
     "system_processes": true,
-    "serve_mode": false
+    "serve_mode": true,
+    "guard_foundation": true,
+    "storage_analyze": true,
+    "storage_clean": true,
+    "audit_chain": true,
+    "startup_inspection": true,
+    "startup_management": true,
+    "hardware_telemetry": true,
+    "storage_tree": true,
+    "network_visibility": true
   },
   "requires_elevation": false
 }
@@ -320,3 +352,47 @@ Defined identically in `crates/sysdoc-protocol/src/exit_codes.rs` and `python/sy
 ### E. `startup.backups`
 - **Arguments:** `{ "limit"?: 1..=200 (default 50), "entry_id"?: string }` (`deny_unknown_fields`)
 - **Returns:** `{ backups_dir, total_backups, returned_backups, backups }` (newest first), verifying both `snapshot_hmac_sha256` and `payload_sha256` on each snapshot (`checksum_valid: bool`, `corrupt_reason: string | null`).
+
+---
+
+## 8. Phase 5A Commands (Read-Only Hardware Telemetry, Disk Tree & Network Visibility)
+
+All Phase 5A commands are **100% read-only and unprivileged** (zero ring-0 drivers, zero OS mutations).
+
+### A. `hardware.inventory`
+- **Arguments:** `{}` (`deny_unknown_fields`)
+- **Returns:** `{ cpu, memory, board, gpus: HardwareGpuEntry[], storage_devices: HardwareStorageDeviceEntry[], availability_notes: AvailabilityNote[] }`.
+  - `cpu`: `{ brand, vendor_id, arch, physical_core_count, logical_core_count, base_frequency_mhz }`.
+  - `memory`: `{ total_bytes, total_swap_bytes, populated_slots, total_slots, memory_type, speed_mts }` (SMBIOS DIMM slot details serialize as `null` + `AvailabilityNote` when elevation is required).
+  - `board`: `{ system_vendor, product_name, product_version, board_vendor, board_name, board_version, bios_version }`.
+  - `gpus[]`: `{ name, vendor, pci_address, vram_bytes, driver_version }` (unified memory or headless VMs emit `null` / `[]` + `AvailabilityNote`).
+  - `storage_devices[]`: `{ name, mount_point, model, kind, file_system, capacity_bytes, available_bytes, is_removable, is_read_only }`.
+
+### B. `hardware.sensors`
+- **Arguments:** `{}` (`deny_unknown_fields`)
+- **Returns:** `{ readings: SensorReading[], availability_notes: AvailabilityNote[] }`.
+  - Each `SensorReading` contains `{ label, category ("temperature" | "fan"), temperature_celsius, max_celsius, critical_celsius, rpm, source }`.
+  - Never loads ring-0 kernel drivers; headless VMs or unprivileged Windows hosts without user-space WMI thermal zones return `readings: []` with an explicit `AvailabilityNote`.
+
+### C. `hardware.power_state`
+- **Arguments:** `{}` (`deny_unknown_fields`)
+- **Returns:** `{ power_source ("ac" | "battery" | "unknown"), active_power_plan, batteries: BatteryHealthEntry[], recent_wake_events: WakeEventEntry[], availability_notes: AvailabilityNote[] }`.
+  - Each `BatteryHealthEntry` exposes `{ name, vendor, model, state, charge_percent, design_capacity_mwh, full_charge_capacity_mwh, current_energy_mwh, wear_percent, cycle_count, time_to_empty_seconds, time_to_full_seconds }`.
+  - Desktops and headless CI VMs return `batteries: []` accompanied by an explicit `AvailabilityNote`.
+
+### D. `storage.tree`
+- **Arguments:** `{ "path"?: string, "max_depth"?: 1..=16 (default 4), "top_dirs"?: 1..=200 (default 20), "top_files"?: 1..=200 (default 20), "max_entries"?: 100..=500000 (default 200000), "find_duplicates"?: bool (default false), "min_duplicate_bytes"?: >= 1 (default 1048576), "max_duplicate_groups"?: 1..=200 (default 50) }` (`deny_unknown_fields`)
+- **Behavior:** Strictly read-only bounded walk (`follow_links(false)`). Rejects symlink or NTFS junction root targets (`INVALID_ARGUMENTS`, exit `6`) while allowing OS ancestor symlinks (e.g., macOS `/var -> /private/var`), skips internal symlinks/reparse points (`skipped_symlinks`), tolerates `PermissionDenied` (`skipped_permission_denied`), and sets `truncated: true` with `"max_depth_reached"` or `"max_entries_reached"` (`max_entries_reached: true`) when bounded.
+- **Opt-In 3-Stage Duplicate Pipeline (`find_duplicates: true`):** Groups regular files `>= min_duplicate_bytes` by exact byte size -> computes partial `4 KiB` head + `4 KiB` tail SHA-256 -> computes full streaming `64 KiB` SHA-256 (bounded by a `2 GiB` total I/O budget) -> returns `duplicate_groups[]` (`{ sha256, file_size_bytes, reclaimable_bytes, paths }`) and `total_duplicate_reclaimable_bytes`.
+
+### E. `network.interfaces`
+- **Arguments:** `{}` (`deny_unknown_fields`)
+- **Returns:** `{ interfaces: NetworkInterfaceEntry[], dns_servers: string[], default_gateway: string | null, warm_throughput_sampled: bool, availability_notes: AvailabilityNote[] }`.
+  - Cold `oneshot` calls (and the first baseline poll in `sysdoc-cli serve`) return `warm_throughput_sampled: false`, `rx_bytes_per_sec: null`, `tx_bytes_per_sec: null`, and `AvailabilityNote` `"throughput_requires_warm_session"`.
+  - Subsequent warm polls in `sysdoc-cli serve` compute live `rx_bytes_per_sec` / `tx_bytes_per_sec` deltas from `WarmTelemetrySession`.
+
+### F. `network.connections`
+- **Arguments:** `{ "protocol"?: "tcp" | "udp" | "all", "listening_only"?: bool (default false), "port"?: 1..=65535, "pid"?: u32, "limit"?: 1..=2000 (default 100) }` (`deny_unknown_fields`)
+- **Semantics:** Unprivileged active TCP/UDP sockets and listeners (`{ protocol, ip_version, local_addr, local_port, remote_addr, remote_port, state, pid, process_name }`).
+  - Cross-OS `listening_only: true` matches TCP sockets with `state == "listen"` and unbound UDP sockets with `remote_port == null`.
+  - Restricted foreign/kernel sockets emit `pid: null, process_name: null` with an `AvailabilityNote` rather than requiring elevation.

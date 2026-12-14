@@ -22,7 +22,12 @@ from sysdoc.formatters import (
     format_capabilities,
     format_env_check,
     format_guard_status,
+    format_hardware_inventory,
+    format_hardware_power_state,
+    format_hardware_sensors,
     format_monitor_tick,
+    format_network_connections,
+    format_network_interfaces,
     format_profile_detail,
     format_profiles_list,
     format_project_create,
@@ -33,6 +38,7 @@ from sysdoc.formatters import (
     format_storage_analyze,
     format_storage_apply,
     format_storage_preview,
+    format_storage_tree,
     format_system_info,
     format_system_processes,
 )
@@ -244,6 +250,25 @@ def build_parser() -> argparse.ArgumentParser:
     analyze_parser.add_argument("--max-entries", type=int, default=200_000)
     analyze_parser.add_argument("--json", action="store_true", dest="as_json")
 
+    tree_parser = storage_sub.add_parser(
+        "tree",
+        help="Explore hierarchical directory space usage and opt-in SHA-256 duplicate files.",
+    )
+    tree_parser.add_argument("path", nargs="?", default=None, help="Target directory to explore.")
+    tree_parser.add_argument("--max-depth", type=int, default=4)
+    tree_parser.add_argument("--top-dirs", type=int, default=20)
+    tree_parser.add_argument("--top-files", type=int, default=20)
+    tree_parser.add_argument("--max-entries", type=int, default=200_000)
+    tree_parser.add_argument(
+        "--duplicates",
+        action="store_true",
+        dest="find_duplicates",
+        help="Enable read-only 3-stage SHA-256 duplicate file detection.",
+    )
+    tree_parser.add_argument("--min-duplicate-bytes", type=int, default=1_048_576)
+    tree_parser.add_argument("--max-duplicate-groups", type=int, default=50)
+    tree_parser.add_argument("--json", action="store_true", dest="as_json")
+
     clean_parser = storage_sub.add_parser(
         "clean", help="Preview or apply allowlisted temp/cache cleanup."
     )
@@ -434,6 +459,66 @@ def build_parser() -> argparse.ArgumentParser:
         help="Emit structured JSON profile definition.",
     )
 
+    # hardware {inventory, sensors, power} (Phase 5A)
+    hw_parser = subparsers.add_parser(
+        "hardware",
+        help="Read-only unprivileged hardware inventory, user-space sensors, and power state.",
+    )
+    hw_sub = hw_parser.add_subparsers(dest="hardware_command", required=True)
+    hw_inv = hw_sub.add_parser(
+        "inventory",
+        help="Display CPU, RAM, motherboard/BIOS, GPU, and storage device inventory.",
+    )
+    hw_inv.add_argument("--json", action="store_true", dest="as_json")
+    hw_sens = hw_sub.add_parser(
+        "sensors",
+        help="Display unprivileged user-space temperature and fan sensor readings.",
+    )
+    hw_sens.add_argument("--json", action="store_true", dest="as_json")
+    hw_pwr = hw_sub.add_parser(
+        "power",
+        help="Display power source, active OS power plan, battery health, and wake history.",
+    )
+    hw_pwr.add_argument("--json", action="store_true", dest="as_json")
+
+    # network {interfaces, connections} (Phase 5A)
+    net_parser = subparsers.add_parser(
+        "network",
+        help="Read-only network interface inventory and active TCP/UDP socket visibility.",
+    )
+    net_sub = net_parser.add_subparsers(dest="network_command", required=True)
+    net_if = net_sub.add_parser(
+        "interfaces",
+        help="Display network interfaces, addresses, counters, and DNS/gateway hints.",
+    )
+    net_if.add_argument("--json", action="store_true", dest="as_json")
+
+    net_conn = net_sub.add_parser(
+        "connections",
+        help="Display active TCP/UDP sockets, listeners, and accessible owning PIDs.",
+    )
+    net_conn.add_argument(
+        "--protocol",
+        choices=("tcp", "udp"),
+        default=None,
+        help="Filter by transport protocol (tcp or udp).",
+    )
+    net_conn.add_argument(
+        "--listening",
+        action="store_true",
+        dest="listening_only",
+        help="Only show TCP LISTEN sockets and unbound UDP sockets.",
+    )
+    net_conn.add_argument("--port", type=int, default=None, help="Filter by local or remote port.")
+    net_conn.add_argument("--pid", type=int, default=None, help="Filter by owning process PID.")
+    net_conn.add_argument(
+        "--limit",
+        type=int,
+        default=100,
+        help="Maximum connections to return (1..2000, default: 100).",
+    )
+    net_conn.add_argument("--json", action="store_true", dest="as_json")
+
     return parser
 
 
@@ -509,6 +594,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         if args.top_command == "startup":
             return _handle_startup(client, args)
+
+        if args.top_command == "hardware":
+            return _handle_hardware(client, args)
+
+        if args.top_command == "network":
+            return _handle_network(client, args)
 
         parser.error("Unknown command")
         return 2
@@ -659,6 +750,34 @@ def _handle_storage(client: EngineClient, args: argparse.Namespace) -> int:
                 max_entries=args.max_entries,
             )
             print(format_storage_analyze(data))
+        return 0
+
+    if args.storage_command == "tree":
+        tree_args: dict[str, object] = {
+            "max_depth": args.max_depth,
+            "top_dirs": args.top_dirs,
+            "top_files": args.top_files,
+            "max_entries": args.max_entries,
+            "find_duplicates": args.find_duplicates,
+            "min_duplicate_bytes": args.min_duplicate_bytes,
+            "max_duplicate_groups": args.max_duplicate_groups,
+        }
+        if args.path is not None:
+            tree_args["path"] = args.path
+        if args.as_json:
+            _print_json_envelope(client.call("storage.tree", tree_args))
+        else:
+            tree_data = client.get_storage_tree(
+                path=args.path,
+                max_depth=args.max_depth,
+                top_dirs=args.top_dirs,
+                top_files=args.top_files,
+                max_entries=args.max_entries,
+                find_duplicates=args.find_duplicates,
+                min_duplicate_bytes=args.min_duplicate_bytes,
+                max_duplicate_groups=args.max_duplicate_groups,
+            )
+            print(format_storage_tree(tree_data))
         return 0
 
     if args.storage_command == "clean":
@@ -965,6 +1084,69 @@ def _handle_env(args: argparse.Namespace) -> int:
         else:
             print(format_env_check(report))
         return 0
+    return 2
+
+
+def _handle_hardware(client: EngineClient, args: argparse.Namespace) -> int:
+    cmd = args.hardware_command
+    if cmd == "inventory":
+        if args.as_json:
+            _print_json_envelope(client.call("hardware.inventory", {}))
+        else:
+            print(format_hardware_inventory(client.get_hardware_inventory()))
+        return 0
+
+    if cmd == "sensors":
+        if args.as_json:
+            _print_json_envelope(client.call("hardware.sensors", {}))
+        else:
+            print(format_hardware_sensors(client.get_hardware_sensors()))
+        return 0
+
+    if cmd == "power":
+        if args.as_json:
+            _print_json_envelope(client.call("hardware.power_state", {}))
+        else:
+            print(format_hardware_power_state(client.get_hardware_power_state()))
+        return 0
+
+    return 2
+
+
+def _handle_network(client: EngineClient, args: argparse.Namespace) -> int:
+    cmd = args.network_command
+    if cmd == "interfaces":
+        if args.as_json:
+            _print_json_envelope(client.call("network.interfaces", {}))
+        else:
+            print(format_network_interfaces(client.get_network_interfaces()))
+        return 0
+
+    if cmd == "connections":
+        conn_args: dict[str, object] = {
+            "listening_only": args.listening_only,
+            "limit": args.limit,
+        }
+        if args.protocol is not None:
+            conn_args["protocol"] = args.protocol
+        if args.port is not None:
+            conn_args["port"] = args.port
+        if args.pid is not None:
+            conn_args["pid"] = args.pid
+
+        if args.as_json:
+            _print_json_envelope(client.call("network.connections", conn_args))
+        else:
+            data = client.get_network_connections(
+                protocol=args.protocol,
+                listening_only=args.listening_only,
+                port=args.port,
+                pid=args.pid,
+                limit=args.limit,
+            )
+            print(format_network_connections(data))
+        return 0
+
     return 2
 
 

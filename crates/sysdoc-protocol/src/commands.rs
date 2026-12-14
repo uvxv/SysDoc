@@ -2,15 +2,18 @@
 
 use serde::{Deserialize, Serialize};
 use sysdoc_core::{
-    ProcessQuery, ProcessSortField, StartupAction, StartupBackupsQuery, StartupListQuery,
-    StartupPreviewQuery, StorageAnalyzeQuery, StoragePreviewQuery, SystemInfoQuery,
-    DEFAULT_ANALYZE_MAX_DEPTH, DEFAULT_ANALYZE_MAX_ENTRIES, DEFAULT_ANALYZE_TOP_N,
-    DEFAULT_AUDIT_LIST_LIMIT, DEFAULT_PREVIEW_MAX_CANDIDATES, DEFAULT_PREVIEW_MIN_AGE_SECONDS,
-    DEFAULT_PROCESS_LIMIT, DEFAULT_STARTUP_BACKUPS_LIMIT,
+    NetworkConnectionsQuery, ProcessQuery, ProcessSortField, StartupAction, StartupBackupsQuery,
+    StartupListQuery, StartupPreviewQuery, StorageAnalyzeQuery, StoragePreviewQuery,
+    StorageTreeQuery, SystemInfoQuery, DEFAULT_ANALYZE_MAX_DEPTH, DEFAULT_ANALYZE_MAX_ENTRIES,
+    DEFAULT_ANALYZE_TOP_N, DEFAULT_AUDIT_LIST_LIMIT, DEFAULT_CONNECTIONS_LIMIT,
+    DEFAULT_MAX_DUPLICATE_GROUPS, DEFAULT_MIN_DUPLICATE_BYTES, DEFAULT_PREVIEW_MAX_CANDIDATES,
+    DEFAULT_PREVIEW_MIN_AGE_SECONDS, DEFAULT_PROCESS_LIMIT, DEFAULT_STARTUP_BACKUPS_LIMIT,
+    DEFAULT_TREE_MAX_DEPTH, DEFAULT_TREE_MAX_ENTRIES, DEFAULT_TREE_TOP_DIRS,
+    DEFAULT_TREE_TOP_FILES,
 };
 use sysdoc_guard::{ManifestTarget, DEFAULT_TOKEN_TTL_SECONDS};
 
-/// Canonical list of all Protocol v1 commands supported in Phase 1–3.
+/// Canonical list of all Protocol v1 commands supported in Phase 1–5A (20 commands).
 pub const ALL_SUPPORTED_COMMANDS: &[&str] = &[
     "capabilities",
     "system.info",
@@ -22,10 +25,16 @@ pub const ALL_SUPPORTED_COMMANDS: &[&str] = &[
     "storage.analyze",
     "storage.preview",
     "storage.apply",
+    "storage.tree",
     "startup.list",
     "startup.preview",
     "startup.apply",
     "startup.backups",
+    "hardware.inventory",
+    "hardware.sensors",
+    "hardware.power_state",
+    "network.interfaces",
+    "network.connections",
 ];
 
 /// Arguments for the `capabilities` command (`{}`).
@@ -293,6 +302,106 @@ impl From<StartupBackupsArgs> for StartupBackupsQuery {
     }
 }
 
+/// Arguments for `storage.tree` (Phase 5A).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StorageTreeArgs {
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default = "default_tree_max_depth")]
+    pub max_depth: u32,
+    #[serde(default = "default_tree_top_dirs")]
+    pub top_dirs: u32,
+    #[serde(default = "default_tree_top_files")]
+    pub top_files: u32,
+    #[serde(default = "default_tree_max_entries")]
+    pub max_entries: u32,
+    #[serde(default)]
+    pub find_duplicates: bool,
+    #[serde(default = "default_min_duplicate_bytes")]
+    pub min_duplicate_bytes: u64,
+    #[serde(default = "default_max_duplicate_groups")]
+    pub max_duplicate_groups: u32,
+}
+
+impl Default for StorageTreeArgs {
+    fn default() -> Self {
+        Self {
+            path: None,
+            max_depth: DEFAULT_TREE_MAX_DEPTH,
+            top_dirs: DEFAULT_TREE_TOP_DIRS,
+            top_files: DEFAULT_TREE_TOP_FILES,
+            max_entries: DEFAULT_TREE_MAX_ENTRIES,
+            find_duplicates: false,
+            min_duplicate_bytes: DEFAULT_MIN_DUPLICATE_BYTES,
+            max_duplicate_groups: DEFAULT_MAX_DUPLICATE_GROUPS,
+        }
+    }
+}
+
+impl From<StorageTreeArgs> for StorageTreeQuery {
+    fn from(args: StorageTreeArgs) -> Self {
+        Self {
+            path: args.path,
+            max_depth: args.max_depth,
+            top_dirs: args.top_dirs,
+            top_files: args.top_files,
+            max_entries: args.max_entries,
+            find_duplicates: args.find_duplicates,
+            min_duplicate_bytes: args.min_duplicate_bytes,
+            max_duplicate_groups: args.max_duplicate_groups,
+        }
+    }
+}
+
+/// Arguments for `hardware.inventory` (`{}`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HardwareInventoryArgs {}
+
+/// Arguments for `hardware.sensors` (`{}`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HardwareSensorsArgs {}
+
+/// Arguments for `hardware.power_state` (`{}`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HardwarePowerStateArgs {}
+
+/// Arguments for `network.interfaces` (`{}`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkInterfacesArgs {}
+
+/// Arguments for `network.connections`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkConnectionsArgs {
+    #[serde(default)]
+    pub protocol: Option<String>,
+    #[serde(default)]
+    pub listening_only: bool,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub pid: Option<u32>,
+    #[serde(default = "default_connections_limit")]
+    pub limit: u32,
+}
+
+impl Default for NetworkConnectionsArgs {
+    fn default() -> Self {
+        Self {
+            protocol: None,
+            listening_only: false,
+            port: None,
+            pid: None,
+            limit: DEFAULT_CONNECTIONS_LIMIT,
+        }
+    }
+}
+
 /// Validated Protocol v1 command ready for execution.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ValidatedCommand {
@@ -306,10 +415,16 @@ pub enum ValidatedCommand {
     StorageAnalyze(StorageAnalyzeQuery),
     StoragePreview(StoragePreviewQuery),
     StorageApply(StorageApplyArgs),
+    StorageTree(StorageTreeQuery),
     StartupList(StartupListQuery),
     StartupPreview(StartupPreviewQuery),
     StartupApply(StartupApplyArgs),
     StartupBackups(StartupBackupsQuery),
+    HardwareInventory(HardwareInventoryArgs),
+    HardwareSensors(HardwareSensorsArgs),
+    HardwarePowerState(HardwarePowerStateArgs),
+    NetworkInterfaces(NetworkInterfacesArgs),
+    NetworkConnections(NetworkConnectionsQuery),
 }
 
 /// Validated request carrying correlation metadata and typed command query.
@@ -357,4 +472,32 @@ const fn default_ttl_seconds() -> u64 {
 
 const fn default_startup_backups_limit() -> u32 {
     DEFAULT_STARTUP_BACKUPS_LIMIT
+}
+
+const fn default_tree_max_depth() -> u32 {
+    DEFAULT_TREE_MAX_DEPTH
+}
+
+const fn default_tree_top_dirs() -> u32 {
+    DEFAULT_TREE_TOP_DIRS
+}
+
+const fn default_tree_top_files() -> u32 {
+    DEFAULT_TREE_TOP_FILES
+}
+
+const fn default_tree_max_entries() -> u32 {
+    DEFAULT_TREE_MAX_ENTRIES
+}
+
+const fn default_min_duplicate_bytes() -> u64 {
+    DEFAULT_MIN_DUPLICATE_BYTES
+}
+
+const fn default_max_duplicate_groups() -> u32 {
+    DEFAULT_MAX_DUPLICATE_GROUPS
+}
+
+const fn default_connections_limit() -> u32 {
+    DEFAULT_CONNECTIONS_LIMIT
 }

@@ -87,6 +87,9 @@ pub fn handle_validated_request(
                     caps.feature_flags.audit_chain = true;
                     caps.feature_flags.startup_inspection = true;
                     caps.feature_flags.startup_management = true;
+                    caps.feature_flags.hardware_telemetry = true;
+                    caps.feature_flags.storage_tree = true;
+                    caps.feature_flags.network_visibility = true;
                     caps
                 })
                 .and_then(|data| serde_json::to_value(data).map_err(serialization_err));
@@ -187,6 +190,42 @@ pub fn handle_validated_request(
                     wrap_guard_error(request_id, started, err)
                 }
             }
+        }
+        ValidatedCommand::StorageTree(query) => {
+            let result = runtime
+                .storage_tree(&query)
+                .and_then(|data| serde_json::to_value(data).map_err(serialization_err));
+            wrap_core_result(request_id, started, result)
+        }
+        ValidatedCommand::HardwareInventory(_) => {
+            let result = runtime
+                .hardware_inventory()
+                .and_then(|data| serde_json::to_value(data).map_err(serialization_err));
+            wrap_core_result(request_id, started, result)
+        }
+        ValidatedCommand::HardwareSensors(_) => {
+            let result = runtime
+                .hardware_sensors()
+                .and_then(|data| serde_json::to_value(data).map_err(serialization_err));
+            wrap_core_result(request_id, started, result)
+        }
+        ValidatedCommand::HardwarePowerState(_) => {
+            let result = runtime
+                .hardware_power_state()
+                .and_then(|data| serde_json::to_value(data).map_err(serialization_err));
+            wrap_core_result(request_id, started, result)
+        }
+        ValidatedCommand::NetworkInterfaces(_) => {
+            let result = runtime
+                .network_interfaces()
+                .and_then(|data| serde_json::to_value(data).map_err(serialization_err));
+            wrap_core_result(request_id, started, result)
+        }
+        ValidatedCommand::NetworkConnections(query) => {
+            let result = runtime
+                .network_connections(&query)
+                .and_then(|data| serde_json::to_value(data).map_err(serialization_err));
+            wrap_core_result(request_id, started, result)
         }
     }
 }
