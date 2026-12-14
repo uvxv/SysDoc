@@ -3,9 +3,10 @@
 use crate::error::CoreError;
 use crate::models::{
     CapabilitiesReport, HardwareInventoryReport, HardwarePowerStateReport, HardwareSensorsReport,
-    NetworkConnectionsQuery, NetworkConnectionsReport, NetworkInterfacesReport, ProcessQuery,
-    ProcessSnapshotReport, StartupListQuery, StartupListReport, StorageAnalyzeQuery,
-    StorageAnalyzeReport, StorageTreeQuery, StorageTreeReport, SystemInfoQuery, SystemInfoReport,
+    LogsRecentQuery, LogsRecentReport, NetworkConnectionsQuery, NetworkConnectionsReport,
+    NetworkInterfacesReport, ProcessQuery, ProcessSnapshotReport, StartupListQuery,
+    StartupListReport, StorageAnalyzeQuery, StorageAnalyzeReport, StorageTreeQuery,
+    StorageTreeReport, SystemInfoQuery, SystemInfoReport,
 };
 
 /// Contract implemented by OS-specific inspection backends in `sysdoc-platform`.
@@ -71,4 +72,10 @@ pub trait NetworkInspectionProvider: Send + Sync {
         &self,
         query: &NetworkConnectionsQuery,
     ) -> Result<NetworkConnectionsReport, CoreError>;
+}
+
+/// Read-only unprivileged OS error, boot warning, and crash dump metadata timeline trait.
+pub trait LogsInspectionProvider: Send + Sync {
+    /// Collects bounded recent OS error/boot events and crash dump metadata without elevation.
+    fn logs_recent(&self, query: &LogsRecentQuery) -> Result<LogsRecentReport, CoreError>;
 }

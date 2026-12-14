@@ -2,8 +2,8 @@
 
 use crate::error::CoreError;
 use crate::models::{
-    NetworkConnectionsQuery, ProcessQuery, StartupAction, StartupBackupsQuery, StartupPreviewQuery,
-    StorageAnalyzeQuery, StoragePreviewQuery, StorageTreeQuery,
+    LogsRecentQuery, NetworkConnectionsQuery, ProcessQuery, StartupAction, StartupBackupsQuery,
+    StartupPreviewQuery, StorageAnalyzeQuery, StoragePreviewQuery, StorageTreeQuery,
 };
 
 /// Default number of process records returned when `limit` is omitted.
@@ -92,6 +92,14 @@ pub const MAX_MAX_DUPLICATE_GROUPS: u32 = 200;
 pub const DEFAULT_CONNECTIONS_LIMIT: u32 = 100;
 pub const MIN_CONNECTIONS_LIMIT: u32 = 1;
 pub const MAX_CONNECTIONS_LIMIT: u32 = 2000;
+
+/// Defaults and bounds for `logs.recent`.
+pub const DEFAULT_LOGS_RECENT_LIMIT: u32 = 50;
+pub const MIN_LOGS_RECENT_LIMIT: u32 = 1;
+pub const MAX_LOGS_RECENT_LIMIT: u32 = 500;
+pub const DEFAULT_LOGS_SINCE_HOURS: u32 = 24;
+pub const MIN_LOGS_SINCE_HOURS: u32 = 1;
+pub const MAX_LOGS_SINCE_HOURS: u32 = 720;
 
 /// Validates a `ProcessQuery` against Phase 1 + Phase 3A safety and resource bounds.
 pub fn validate_process_query(query: &ProcessQuery) -> Result<(), CoreError> {
@@ -323,6 +331,23 @@ pub fn validate_network_connections_query(
     Ok(())
 }
 
+/// Validates bounds for `logs.recent`.
+pub fn validate_logs_recent_query(query: &LogsRecentQuery) -> Result<(), CoreError> {
+    if !(MIN_LOGS_RECENT_LIMIT..=MAX_LOGS_RECENT_LIMIT).contains(&query.limit) {
+        return Err(CoreError::InvalidQuery(format!(
+            "limit must be between {MIN_LOGS_RECENT_LIMIT} and {MAX_LOGS_RECENT_LIMIT}, got {}",
+            query.limit
+        )));
+    }
+    if !(MIN_LOGS_SINCE_HOURS..=MAX_LOGS_SINCE_HOURS).contains(&query.since_hours) {
+        return Err(CoreError::InvalidQuery(format!(
+            "since_hours must be between {MIN_LOGS_SINCE_HOURS} and {MAX_LOGS_SINCE_HOURS}, got {}",
+            query.since_hours
+        )));
+    }
+    Ok(())
+}
+
 fn validate_required_identifier(raw: Option<&str>, field_name: &str) -> Result<(), CoreError> {
     let Some(val) = raw else {
         return Err(CoreError::InvalidQuery(format!(
@@ -450,5 +475,27 @@ mod tests {
             })
             .is_err()
         );
+
+        assert!(validate_logs_recent_query(&LogsRecentQuery::default()).is_ok());
+        assert!(validate_logs_recent_query(&LogsRecentQuery {
+            limit: 0,
+            ..LogsRecentQuery::default()
+        })
+        .is_err());
+        assert!(validate_logs_recent_query(&LogsRecentQuery {
+            limit: MAX_LOGS_RECENT_LIMIT + 1,
+            ..LogsRecentQuery::default()
+        })
+        .is_err());
+        assert!(validate_logs_recent_query(&LogsRecentQuery {
+            since_hours: 0,
+            ..LogsRecentQuery::default()
+        })
+        .is_err());
+        assert!(validate_logs_recent_query(&LogsRecentQuery {
+            since_hours: MAX_LOGS_SINCE_HOURS + 1,
+            ..LogsRecentQuery::default()
+        })
+        .is_err());
     }
 }

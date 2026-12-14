@@ -43,6 +43,8 @@ pub struct FeatureFlags {
     pub storage_tree: bool,
     #[serde(default)]
     pub network_visibility: bool,
+    #[serde(default)]
+    pub logs_inspection: bool,
 }
 
 /// Response payload for the `capabilities` command.
@@ -1217,4 +1219,227 @@ mod tests {
         assert_eq!(by_port[0].state, "listen");
         assert_eq!(by_port[1].state, "established");
     }
+
+    #[test]
+    fn filters_and_sorts_log_events_by_cutoff_severity_and_crash_dump_toggle() {
+        let entries = vec![
+            LogEventEntry {
+                timestamp_epoch_ms: 2000,
+                timestamp_iso: "1970-01-01T00:00:02.000Z".to_string(),
+                severity: "warning".to_string(),
+                source: "Kernel-Power".to_string(),
+                event_id: Some("41".to_string()),
+                category: LogEventCategory::BootWarning,
+                summary: "Boot warning".to_string(),
+                details: None,
+                artifact_path: None,
+            },
+            LogEventEntry {
+                timestamp_epoch_ms: 3000,
+                timestamp_iso: "1970-01-01T00:00:03.000Z".to_string(),
+                severity: "critical".to_string(),
+                source: "crash_dump".to_string(),
+                event_id: None,
+                category: LogEventCategory::CrashDump,
+                summary: "Crash dump app.dmp".to_string(),
+                details: None,
+                artifact_path: Some("/tmp/app.dmp".to_string()),
+            },
+            LogEventEntry {
+                timestamp_epoch_ms: 2500,
+                timestamp_iso: "1970-01-01T00:00:02.500Z".to_string(),
+                severity: "error".to_string(),
+                source: "Application Error".to_string(),
+                event_id: Some("1000".to_string()),
+                category: LogEventCategory::OsError,
+                summary: "App fault".to_string(),
+                details: None,
+                artifact_path: None,
+            },
+            LogEventEntry {
+                timestamp_epoch_ms: 500,
+                timestamp_iso: "1970-01-01T00:00:00.500Z".to_string(),
+                severity: "critical".to_string(),
+                source: "Old".to_string(),
+                event_id: None,
+                category: LogEventCategory::OsError,
+                summary: "Expired event".to_string(),
+                details: None,
+                artifact_path: None,
+            },
+        ];
+
+        let default_q = LogsRecentQuery::default();
+        let (err_events, err_matched) =
+            filter_sort_and_count_log_events(entries.clone(), &default_q, 1000);
+        assert_eq!(err_matched, 2);
+        assert_eq!(err_events[0].timestamp_epoch_ms, 3000);
+        assert_eq!(err_events[1].timestamp_epoch_ms, 2500);
+
+        let no_dumps_q = LogsRecentQuery {
+            include_crash_dumps: false,
+            severity: LogSeverityFilter::Warning,
+            ..LogsRecentQuery::default()
+        };
+        let (warn_events, warn_matched) =
+            filter_sort_and_count_log_events(entries, &no_dumps_q, 1000);
+        assert_eq!(warn_matched, 2);
+        assert_eq!(warn_events[0].timestamp_epoch_ms, 2500);
+        assert_eq!(warn_events[1].timestamp_epoch_ms, 2000);
+    }
+}
+
+// --- Read-Only Crash & Boot Timeline Models (`logs.recent`) ---
+
+/// Minimum severity threshold accepted by `logs.recent`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogSeverityFilter {
+    Critical,
+    #[default]
+    Error,
+    Warning,
+    All,
+}
+
+impl LogSeverityFilter {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Critical => "critical",
+            Self::Error => "error",
+            Self::Warning => "warning",
+            Self::All => "all",
+        }
+    }
+
+    pub fn from_filter_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "critical" => Some(Self::Critical),
+            "error" => Some(Self::Error),
+            "warning" => Some(Self::Warning),
+            "all" => Some(Self::All),
+            _ => None,
+        }
+    }
+
+    pub fn matches_event_severity(self, event_severity: &str) -> bool {
+        let normalized = event_severity.trim().to_ascii_lowercase();
+        match self {
+            Self::Critical => normalized == "critical",
+            Self::Error => matches!(normalized.as_str(), "critical" | "error"),
+            Self::Warning => matches!(normalized.as_str(), "critical" | "error" | "warning"),
+            Self::All => true,
+        }
+    }
+}
+
+/// High-level diagnostic category for a `logs.recent` event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogEventCategory {
+    OsError,
+    BootWarning,
+    CrashDump,
+}
+
+impl LogEventCategory {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OsError => "os_error",
+            Self::BootWarning => "boot_warning",
+            Self::CrashDump => "crash_dump",
+        }
+    }
+}
+
+/// Query options for `logs.recent`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogsRecentQuery {
+    pub limit: u32,
+    pub since_hours: u32,
+    pub severity: LogSeverityFilter,
+    pub include_crash_dumps: bool,
+}
+
+impl Default for LogsRecentQuery {
+    fn default() -> Self {
+        use crate::policy::{DEFAULT_LOGS_RECENT_LIMIT, DEFAULT_LOGS_SINCE_HOURS};
+        Self {
+            limit: DEFAULT_LOGS_RECENT_LIMIT,
+            since_hours: DEFAULT_LOGS_SINCE_HOURS,
+            severity: LogSeverityFilter::Error,
+            include_crash_dumps: true,
+        }
+    }
+}
+
+/// Normalized read-only OS error, boot anomaly, or crash dump metadata entry (`logs.recent`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogEventEntry {
+    pub timestamp_epoch_ms: u64,
+    pub timestamp_iso: String,
+    pub severity: String,
+    pub source: String,
+    pub event_id: Option<String>,
+    pub category: LogEventCategory,
+    pub summary: String,
+    pub details: Option<String>,
+    pub artifact_path: Option<String>,
+}
+
+/// Response payload for `logs.recent`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogsRecentReport {
+    pub sandbox_active: bool,
+    pub since_hours: u32,
+    pub cutoff_epoch_ms: u64,
+    pub severity_filter: LogSeverityFilter,
+    pub include_crash_dumps: bool,
+    pub total_matched_count: u32,
+    pub returned_count: u32,
+    pub events: Vec<LogEventEntry>,
+    pub availability_notes: Vec<AvailabilityNote>,
+}
+
+/// Filters, deduplicates, sorts newest-first, and bounds `LogEventEntry` items deterministically.
+pub fn filter_sort_and_count_log_events(
+    entries: Vec<LogEventEntry>,
+    query: &LogsRecentQuery,
+    cutoff_epoch_ms: u64,
+) -> (Vec<LogEventEntry>, u32) {
+    let mut filtered: Vec<LogEventEntry> = entries
+        .into_iter()
+        .filter(|e| {
+            if e.timestamp_epoch_ms < cutoff_epoch_ms {
+                return false;
+            }
+            if !query.include_crash_dumps && e.category == LogEventCategory::CrashDump {
+                return false;
+            }
+            query.severity.matches_event_severity(&e.severity)
+        })
+        .collect();
+
+    filtered.sort_by(|a, b| {
+        b.timestamp_epoch_ms
+            .cmp(&a.timestamp_epoch_ms)
+            .then_with(|| a.category.as_str().cmp(b.category.as_str()))
+            .then_with(|| a.source.cmp(&b.source))
+            .then_with(|| a.event_id.cmp(&b.event_id))
+            .then_with(|| a.summary.cmp(&b.summary))
+            .then_with(|| a.artifact_path.cmp(&b.artifact_path))
+    });
+
+    filtered.dedup_by(|a, b| {
+        a.timestamp_epoch_ms == b.timestamp_epoch_ms
+            && a.category == b.category
+            && a.source == b.source
+            && a.event_id == b.event_id
+            && a.summary == b.summary
+            && a.artifact_path == b.artifact_path
+    });
+
+    let matched_count = filtered.len() as u32;
+    filtered.truncate(query.limit as usize);
+    (filtered, matched_count)
 }
