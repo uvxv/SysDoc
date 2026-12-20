@@ -671,7 +671,7 @@ pub(crate) fn prepare_windows_toggle_backup(
     token: &VerifiedExecutionToken,
 ) -> Result<BackupReceipt, GuardError> {
     let manifest = token.startup_manifest()?;
-    let policy = engine.deny_zone_policy();
+    let policy = engine.deny_zone_policy_strict()?;
 
     match manifest.kind {
         StartupKind::WindowsRegistryRun => {
@@ -784,7 +784,7 @@ impl SafeStartupMutator for WindowsStartupMutator<'_> {
         backup_receipt: BackupReceipt,
     ) -> Result<StartupMutationExecution, GuardError> {
         let manifest = token.startup_manifest()?;
-        let policy = DenyZonePolicy::from_context(self.provider);
+        let policy = DenyZonePolicy::from_context_strict(self.provider)?;
 
         let (previous_state, resulting_state) = match manifest.kind {
             StartupKind::WindowsRegistryRun => {
@@ -954,7 +954,7 @@ impl SafeStartupMutator for WindowsStartupMutator<'_> {
             ));
         }
 
-        let policy = DenyZonePolicy::from_context(self.provider);
+        let policy = DenyZonePolicy::from_context_strict(self.provider)?;
         validate_windows_restore_target(self.provider, &policy, snap.kind, &snap.location)?;
 
         match snap.kind {

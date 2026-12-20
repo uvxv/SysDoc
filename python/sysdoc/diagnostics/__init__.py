@@ -10,14 +10,24 @@ from sysdoc.diagnostics.analyzers import (
     analyze_trace,
     analyze_trace_file,
 )
+from sysdoc.diagnostics.compare import (
+    DEFAULT_MAX_STARTING_CPU_DELTA_PERCENT,
+    DEFAULT_MAX_STARTING_TEMP_DELTA_CELSIUS,
+    compare_trace_files,
+    compare_traces,
+)
 from sysdoc.diagnostics.models import (
     AnalyzerSectionReport,
+    ComparisonVerdict,
     DiagnosticFinding,
     DiagnosticsAnalysisReport,
     DiagnosticsError,
     DiagnosticsValidationError,
+    EnvironmentValidityCheck,
     EvidenceCitation,
     LoadedTrace,
+    MetricComparisonDelta,
+    TraceComparisonReport,
     TraceFooter,
     TraceHeader,
     TraceRecordReceipt,
@@ -27,13 +37,19 @@ from sysdoc.diagnostics.models import (
 from sysdoc.diagnostics.recorder import load_trace_file, record_workload_trace
 
 __all__ = [
+    "DEFAULT_MAX_STARTING_CPU_DELTA_PERCENT",
+    "DEFAULT_MAX_STARTING_TEMP_DELTA_CELSIUS",
     "AnalyzerSectionReport",
+    "ComparisonVerdict",
     "DiagnosticFinding",
     "DiagnosticsAnalysisReport",
     "DiagnosticsError",
     "DiagnosticsValidationError",
+    "EnvironmentValidityCheck",
     "EvidenceCitation",
     "LoadedTrace",
+    "MetricComparisonDelta",
+    "TraceComparisonReport",
     "TraceFooter",
     "TraceHeader",
     "TraceRecordReceipt",
@@ -45,6 +61,8 @@ __all__ = [
     "analyze_thermal_throttling",
     "analyze_trace",
     "analyze_trace_file",
+    "compare_trace_files",
+    "compare_traces",
     "load_trace_file",
     "record_workload_trace",
 ]

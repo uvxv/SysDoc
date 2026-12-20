@@ -9,11 +9,13 @@ use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
+use sysdoc_core::BloatProfile;
 
 use crate::audit::{AuditLogger, AuditOutcomeStatus, NewAuditRecord};
 use crate::deny_zone::{
-    resolve_active_clean_roots, DenyZonePolicy, PlatformGuardContext, ENV_CUSTOM_CLEAN_ROOTS,
-    ENV_CUSTOM_STARTUP_DIR,
+    paths_equal, resolve_active_clean_roots, resolve_dev_cache_roots, DenyZonePolicy,
+    PlatformGuardContext, UserDenyZonesReport, ENV_CUSTOM_CLEAN_ROOTS, ENV_CUSTOM_STARTUP_DIR,
+    ENV_CUSTOM_TUNING_DIR,
 };
 use crate::error::GuardError;
 use crate::hex_util::{decode_hex, encode_hex};
@@ -21,6 +23,7 @@ use crate::keystore::{KeyStoreStatus, SigningKeyProvider};
 use crate::lock_mode::{inspect_lock_mode, resolve_lock_mode_strict, LockMode, LockModeResolution};
 use crate::manifest::{CleanupManifest, ManifestTarget};
 use crate::startup::{StartupBackupManager, StartupMutationManifest};
+use crate::tuning::{TuningBackupManager, TuningMutationManifest};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -64,9 +67,10 @@ pub struct MintedPreviewToken {
 enum VerifiedTokenPayload {
     StorageCleanup(CleanupManifest),
     StartupMutation(StartupMutationManifest),
+    TuningMutation(TuningMutationManifest),
 }
 
-/// Sealed, unforgeable, move-only capability token required by `SafeStorageMutator` and `SafeStartupMutator`.
+/// Sealed, unforgeable, move-only capability token required by `SafeStorageMutator`, `SafeStartupMutator`, and `SafeTuningMutator`.
 ///
 /// Only `GuardEngine` verification methods can construct this type.
 #[derive(Debug)]
@@ -116,6 +120,24 @@ impl VerifiedExecutionToken {
         }
     }
 
+    fn new_tuning(
+        token_id: String,
+        operation: String,
+        lock_mode: LockMode,
+        manifest: TuningMutationManifest,
+        manifest_sha256: String,
+        sandbox_active: bool,
+    ) -> Self {
+        Self {
+            token_id,
+            operation,
+            lock_mode,
+            payload: VerifiedTokenPayload::TuningMutation(manifest),
+            manifest_sha256,
+            custom_clean_roots_active: sandbox_active,
+        }
+    }
+
     pub fn token_id(&self) -> &str {
         &self.token_id
     }
@@ -131,8 +153,8 @@ impl VerifiedExecutionToken {
     pub fn manifest(&self) -> &CleanupManifest {
         match &self.payload {
             VerifiedTokenPayload::StorageCleanup(m) => m,
-            VerifiedTokenPayload::StartupMutation(_) => {
-                panic!("VerifiedExecutionToken::manifest() called on a startup mutation token")
+            VerifiedTokenPayload::StartupMutation(_) | VerifiedTokenPayload::TuningMutation(_) => {
+                panic!("VerifiedExecutionToken::manifest() called on a non-storage mutation token")
             }
         }
     }
@@ -140,8 +162,17 @@ impl VerifiedExecutionToken {
     pub fn startup_manifest(&self) -> Result<&StartupMutationManifest, GuardError> {
         match &self.payload {
             VerifiedTokenPayload::StartupMutation(m) => Ok(m),
-            VerifiedTokenPayload::StorageCleanup(_) => Err(GuardError::TokenMalformed(
-                "expected startup mutation token payload, got storage cleanup payload".to_string(),
+            _ => Err(GuardError::TokenMalformed(
+                "expected startup mutation token payload".to_string(),
+            )),
+        }
+    }
+
+    pub fn tuning_manifest(&self) -> Result<&TuningMutationManifest, GuardError> {
+        match &self.payload {
+            VerifiedTokenPayload::TuningMutation(m) => Ok(m),
+            _ => Err(GuardError::TokenMalformed(
+                "expected tuning mutation token payload".to_string(),
             )),
         }
     }
@@ -201,9 +232,24 @@ impl<'a> GuardEngine<'a> {
         DenyZonePolicy::from_context(self.ctx)
     }
 
+    /// Builds the active `DenyZonePolicy` strictly, failing closed (`POLICY_DENIED`, exit `8`) on invalid `deny_zones.toml` or `SYSDOC_USER_DENY_ZONES`.
+    pub fn deny_zone_policy_strict(&self) -> Result<DenyZonePolicy, GuardError> {
+        DenyZonePolicy::from_context_strict(self.ctx)
+    }
+
+    /// Inspects both the effective `DenyZonePolicy` and diagnostic `UserDenyZonesReport` for read-only `guard.status`.
+    pub fn inspect_deny_zone_policy(&self) -> (DenyZonePolicy, UserDenyZonesReport) {
+        DenyZonePolicy::inspect_with_status(self.ctx)
+    }
+
     /// Returns the HMAC-authenticated startup backup manager bound to this guard directory & keystore.
     pub fn backup_manager(&self) -> StartupBackupManager<'a> {
         StartupBackupManager::new(&self.guard_dir, self.keystore)
+    }
+
+    /// Returns the HMAC-authenticated reversible tuning backup manager bound to this guard directory & keystore.
+    pub fn tuning_backup_manager(&self) -> TuningBackupManager<'a> {
+        TuningBackupManager::new(&self.guard_dir, self.keystore)
     }
 
     /// Mints a signed HMAC-SHA256 Preview approval token and persists its canonical manifest.
@@ -214,6 +260,28 @@ impl<'a> GuardEngine<'a> {
         ttl_seconds: u64,
         custom_clean_roots_active: bool,
     ) -> Result<MintedPreviewToken, GuardError> {
+        self.mint_scoped_preview_token(
+            operation,
+            None,
+            None,
+            targets,
+            ttl_seconds,
+            custom_clean_roots_active,
+        )
+    }
+
+    /// Mints a signed HMAC-SHA256 Preview approval token with optional developer bloat profile & workspace root binding.
+    pub fn mint_scoped_preview_token(
+        &self,
+        operation: &str,
+        profile: Option<String>,
+        workspace_root: Option<String>,
+        targets: Vec<ManifestTarget>,
+        ttl_seconds: u64,
+        custom_clean_roots_active: bool,
+    ) -> Result<MintedPreviewToken, GuardError> {
+        let _policy = self.deny_zone_policy_strict()?;
+
         if !(MIN_TOKEN_TTL_SECONDS..=MAX_TOKEN_TTL_SECONDS).contains(&ttl_seconds) {
             return Err(GuardError::TokenMalformed(format!(
                 "ttl_seconds must be between {MIN_TOKEN_TTL_SECONDS} and {MAX_TOKEN_TTL_SECONDS}, got {ttl_seconds}"
@@ -221,7 +289,7 @@ impl<'a> GuardEngine<'a> {
         }
 
         let lock_res = inspect_lock_mode(&self.guard_dir);
-        let manifest = CleanupManifest::build(operation, targets)?;
+        let manifest = CleanupManifest::build_scoped(operation, profile, workspace_root, targets)?;
         let manifest_sha256 = manifest.sha256_hex()?;
 
         let (key, _status) = self.keystore.load_or_create_signing_key()?;
@@ -305,6 +373,9 @@ impl<'a> GuardEngine<'a> {
                 "apply requests must include confirm=true".to_string(),
             ));
         }
+
+        // 0. Strict fail-closed user deny-zone configuration check.
+        let policy = self.deny_zone_policy_strict()?;
 
         // 1. Strict fail-closed lock mode check.
         let lock_res = resolve_lock_mode_strict(&self.guard_dir)?;
@@ -421,7 +492,18 @@ impl<'a> GuardEngine<'a> {
         }
 
         let manifest = match explicit_targets {
-            Some(targets) => CleanupManifest::build(expected_operation, targets)?,
+            Some(targets) => {
+                let (persisted_profile, persisted_ws) = self
+                    .load_pending_manifest(&claims.token_id)
+                    .map(|m| (m.profile, m.workspace_root))
+                    .unwrap_or((None, None));
+                CleanupManifest::build_scoped(
+                    expected_operation,
+                    persisted_profile,
+                    persisted_ws,
+                    targets,
+                )?
+            }
             None => self.load_pending_manifest(&claims.token_id)?,
         };
 
@@ -433,30 +515,110 @@ impl<'a> GuardEngine<'a> {
             )));
         }
 
-        // 8. Validate active clean roots and every target against DenyZonePolicy.
-        let policy = self.deny_zone_policy();
-        let (active_roots, custom_clean_roots_active) =
-            resolve_active_clean_roots(self.ctx, &policy)?;
-
-        for target in &manifest.targets {
-            let root_path = Path::new(&target.allowlist_root);
-            let target_path = Path::new(&target.path);
-
-            let matching_root = active_roots
-                .iter()
-                .find(|r| r.path == root_path && r.category == target.category);
-            let canonical_root = match matching_root {
-                Some(r) => &r.path,
-                None => {
-                    return Err(GuardError::DenyZoneViolation(format!(
-                        "target '{}' allowlist root '{}' is not active",
-                        target.path, target.allowlist_root
-                    )));
+        // 8. Validate active clean roots / workspace root and every target against DenyZonePolicy.
+        let case_insensitive = self.ctx.case_insensitive_paths();
+        let custom_clean_roots_active = match &manifest.profile {
+            None => {
+                if manifest.workspace_root.is_some() {
+                    return Err(GuardError::ManifestMismatch(
+                        "workspace_root is not permitted in a non-profile storage cleanup manifest"
+                            .to_string(),
+                    ));
                 }
-            };
+                let (active_roots, custom_active) = resolve_active_clean_roots(self.ctx, &policy)?;
+                for target in &manifest.targets {
+                    let root_path = Path::new(&target.allowlist_root);
+                    let target_path = Path::new(&target.path);
 
-            policy.validate_target_within_root(target_path, canonical_root)?;
-        }
+                    let matching_root = active_roots.iter().find(|r| {
+                        paths_equal(&r.path, root_path, case_insensitive)
+                            && r.category == target.category
+                    });
+                    let canonical_root = match matching_root {
+                        Some(r) => &r.path,
+                        None => {
+                            return Err(GuardError::DenyZoneViolation(format!(
+                                "target '{}' allowlist root '{}' is not active",
+                                target.path, target.allowlist_root
+                            )));
+                        }
+                    };
+                    policy.validate_target_within_root(target_path, canonical_root)?;
+                }
+                custom_active
+            }
+            Some(raw_profile) => {
+                let Some(prof) = BloatProfile::parse(raw_profile) else {
+                    return Err(GuardError::PolicyDenied(format!(
+                        "manifest specifies unsupported developer bloat profile '{raw_profile}'"
+                    )));
+                };
+                if prof.requires_workspace_root() {
+                    let Some(ws_raw) = manifest.workspace_root.as_deref() else {
+                        return Err(GuardError::PolicyDenied(format!(
+                            "workspace_root is required for developer bloat profile '{}'",
+                            prof.as_str()
+                        )));
+                    };
+                    let canonical_ws =
+                        policy.validate_allowlist_root(Path::new(ws_raw), self.ctx)?;
+                    for target in &manifest.targets {
+                        if !prof.allows_category(&target.category) {
+                            return Err(GuardError::PolicyDenied(format!(
+                                "target '{}' category '{}' is not allowed by profile '{}'",
+                                target.path,
+                                target.category,
+                                prof.as_str()
+                            )));
+                        }
+                        let root_path = Path::new(&target.allowlist_root);
+                        if !paths_equal(root_path, &canonical_ws, case_insensitive) {
+                            return Err(GuardError::DenyZoneViolation(format!(
+                                "target '{}' allowlist_root '{}' does not match signed workspace_root '{}'",
+                                target.path,
+                                target.allowlist_root,
+                                canonical_ws.display()
+                            )));
+                        }
+                        policy
+                            .validate_target_within_root(Path::new(&target.path), &canonical_ws)?;
+                    }
+                    std::env::var_os(ENV_CUSTOM_CLEAN_ROOTS).is_some_and(|v| !v.is_empty())
+                } else {
+                    if manifest.workspace_root.is_some() {
+                        return Err(GuardError::PolicyDenied(
+                            "workspace_root must not be set for profile 'dev-caches'".to_string(),
+                        ));
+                    }
+                    let (cache_roots, custom_active) = resolve_dev_cache_roots(self.ctx, &policy)?;
+                    for target in &manifest.targets {
+                        if !prof.allows_category(&target.category) {
+                            return Err(GuardError::PolicyDenied(format!(
+                                "target '{}' category '{}' is not allowed by profile 'dev-caches'",
+                                target.path, target.category
+                            )));
+                        }
+                        let root_path = Path::new(&target.allowlist_root);
+                        let matching_root = cache_roots.iter().find(|r| {
+                            paths_equal(&r.path, root_path, case_insensitive)
+                                && r.category == target.category
+                        });
+                        let canonical_root = match matching_root {
+                            Some(r) => &r.path,
+                            None => {
+                                return Err(GuardError::DenyZoneViolation(format!(
+                                    "target '{}' dev-cache allowlist root '{}' is not active",
+                                    target.path, target.allowlist_root
+                                )));
+                            }
+                        };
+                        policy
+                            .validate_target_within_root(Path::new(&target.path), canonical_root)?;
+                    }
+                    custom_active
+                }
+            }
+        };
 
         // 9. Kernel-atomic single-use replay protection BEFORE returning VerifiedExecutionToken.
         let consumed_dir = self.guard_dir.join("consumed");
@@ -507,6 +669,8 @@ impl<'a> GuardEngine<'a> {
         ttl_seconds: u64,
         sandbox_active: bool,
     ) -> Result<MintedPreviewToken, GuardError> {
+        let _policy = self.deny_zone_policy_strict()?;
+
         if !(MIN_TOKEN_TTL_SECONDS..=MAX_TOKEN_TTL_SECONDS).contains(&ttl_seconds) {
             return Err(GuardError::TokenMalformed(format!(
                 "ttl_seconds must be between {MIN_TOKEN_TTL_SECONDS} and {MAX_TOKEN_TTL_SECONDS}, got {ttl_seconds}"
@@ -596,6 +760,9 @@ impl<'a> GuardEngine<'a> {
                 "startup apply requests must include confirm=true".to_string(),
             ));
         }
+
+        // 0. Strict fail-closed user deny-zone configuration check.
+        let _policy = self.deny_zone_policy_strict()?;
 
         // 1. Strict fail-closed lock mode check: MUST be ElevatedMaintenance.
         let lock_res = resolve_lock_mode_strict(&self.guard_dir)?;
@@ -771,6 +938,279 @@ impl<'a> GuardEngine<'a> {
         ))
     }
 
+    /// Mints a signed `sd2.` HMAC-SHA256 Preview token for a reversible tuning mutation.
+    pub fn mint_tuning_preview_token(
+        &self,
+        manifest: TuningMutationManifest,
+        ttl_seconds: u64,
+        sandbox_active: bool,
+    ) -> Result<MintedPreviewToken, GuardError> {
+        let _policy = self.deny_zone_policy_strict()?;
+
+        if !(MIN_TOKEN_TTL_SECONDS..=MAX_TOKEN_TTL_SECONDS).contains(&ttl_seconds) {
+            return Err(GuardError::TokenMalformed(format!(
+                "ttl_seconds must be between {MIN_TOKEN_TTL_SECONDS} and {MAX_TOKEN_TTL_SECONDS}, got {ttl_seconds}"
+            )));
+        }
+
+        manifest.validate_invariants()?;
+        let manifest_sha256 = manifest.sha256_hex()?;
+        let lock_res = inspect_lock_mode(&self.guard_dir);
+
+        let (key, _status) = self.keystore.load_or_create_signing_key()?;
+        let mut id_bytes = [0u8; TOKEN_ID_BYTES];
+        getrandom::fill(&mut id_bytes).map_err(|err| {
+            GuardError::KeyStoreFailure(format!("failed to generate token_id: {err}"))
+        })?;
+        let token_id = encode_hex(&id_bytes);
+
+        let now_ms = current_epoch_ms();
+        let expires_ms = now_ms.saturating_add(ttl_seconds.saturating_mul(1000));
+
+        let claims = TokenClaims {
+            v: TOKEN_CLAIMS_VERSION,
+            token_id: token_id.clone(),
+            op: manifest.operation.clone(),
+            lock_mode: lock_res.effective_mode,
+            manifest_sha256: manifest_sha256.clone(),
+            issued_at_epoch_ms: now_ms,
+            expires_at_epoch_ms: expires_ms,
+        };
+
+        let claims_json = serde_json::to_vec(&claims).map_err(|err| {
+            GuardError::TokenMalformed(format!("failed to serialize token claims: {err}"))
+        })?;
+        let payload_hex = encode_hex(&claims_json);
+        let signing_input = format!("{TOKEN_PREFIX}.{payload_hex}");
+
+        let mut mac = HmacSha256::new_from_slice(key.as_bytes()).map_err(|err| {
+            GuardError::KeyStoreFailure(format!("failed to initialize HMAC: {err}"))
+        })?;
+        mac.update(signing_input.as_bytes());
+        let tag_hex = encode_hex(&mac.finalize().into_bytes());
+        let approval_token = format!("{signing_input}.{tag_hex}");
+
+        self.persist_pending_tuning_manifest(&token_id, &manifest)?;
+
+        Ok(MintedPreviewToken {
+            approval_token,
+            token_id,
+            manifest_sha256,
+            issued_at_epoch_ms: now_ms,
+            expires_at_epoch_ms: expires_ms,
+            lock_mode: lock_res.effective_mode,
+            custom_clean_roots_active: sandbox_active,
+        })
+    }
+
+    /// Validates `deny_zones.toml`, `LockMode::ElevatedMaintenance`, pre-mutation `audit.jsonl` integrity (exit `10`),
+    /// `sd2.` HMAC-SHA256 signature, TTL, and `TuningMutationManifest` SHA-256, consuming the token atomically
+    /// before returning a sealed `VerifiedExecutionToken`.
+    pub fn verify_and_mint_tuning_execution_token(
+        &self,
+        approval_token: &str,
+        expected_manifest_sha256: &str,
+        confirm: bool,
+        sandbox_active: bool,
+    ) -> Result<VerifiedExecutionToken, GuardError> {
+        self.verify_and_mint_tuning_execution_token_at(
+            approval_token,
+            expected_manifest_sha256,
+            confirm,
+            sandbox_active,
+            current_epoch_ms(),
+        )
+    }
+
+    /// Deterministic clock-injected variant of `verify_and_mint_tuning_execution_token`.
+    pub fn verify_and_mint_tuning_execution_token_at(
+        &self,
+        approval_token: &str,
+        expected_manifest_sha256: &str,
+        confirm: bool,
+        sandbox_active: bool,
+        now_epoch_ms: u64,
+    ) -> Result<VerifiedExecutionToken, GuardError> {
+        if !confirm {
+            return Err(GuardError::ConfirmationRequired(
+                "tuning apply requests must include confirm=true".to_string(),
+            ));
+        }
+
+        // 0. Strict fail-closed user deny-zone configuration check.
+        let _policy = self.deny_zone_policy_strict()?;
+
+        // 1. Strict fail-closed lock mode check: MUST be ElevatedMaintenance.
+        let lock_res = resolve_lock_mode_strict(&self.guard_dir)?;
+        if !lock_res.effective_mode.allows_tuning_apply() {
+            return Err(GuardError::LockModeBlocked(format!(
+                "lock mode '{}' blocks tuning mutations; ElevatedMaintenance is required",
+                lock_res.effective_mode.as_str()
+            )));
+        }
+
+        // 2. Pre-mutation audit log integrity gate (exit code 10 before any backup or mutation).
+        let audit_check = self.audit.verify_chain()?;
+        if !audit_check.valid {
+            return Err(GuardError::AuditChainCorrupted(
+                audit_check
+                    .failure_reason
+                    .unwrap_or_else(|| "audit log integrity check failed".to_string()),
+            ));
+        }
+
+        // 3. Parse token structure and verify constant-time HMAC-SHA256 signature.
+        let parts: Vec<&str> = approval_token.trim().split('.').collect();
+        if parts.len() != 3 || parts[0] != TOKEN_PREFIX {
+            return Err(GuardError::TokenMalformed(
+                "token must follow format 'sd2.<payload_hex>.<signature_hex>'".to_string(),
+            ));
+        }
+        let payload_hex = parts[1];
+        let sig_hex = parts[2];
+
+        let provided_sig = decode_hex(sig_hex).map_err(|_| {
+            GuardError::TokenMalformed("token signature is not valid hex".to_string())
+        })?;
+        if provided_sig.len() != 32 {
+            return Err(GuardError::TokenSignatureInvalid(
+                "token signature must be 32 bytes (HMAC-SHA256)".to_string(),
+            ));
+        }
+
+        let (key, _status) = self.keystore.load_or_create_signing_key()?;
+        let signing_input = format!("{TOKEN_PREFIX}.{payload_hex}");
+        let mut mac = HmacSha256::new_from_slice(key.as_bytes()).map_err(|err| {
+            GuardError::KeyStoreFailure(format!("failed to initialize HMAC: {err}"))
+        })?;
+        mac.update(signing_input.as_bytes());
+        let expected_sig = mac.finalize().into_bytes();
+
+        if !bool::from(expected_sig.as_slice().ct_eq(&provided_sig)) {
+            return Err(GuardError::TokenSignatureInvalid(
+                "HMAC-SHA256 signature verification failed".to_string(),
+            ));
+        }
+
+        // 4. Decode and validate claims.
+        let payload_bytes = decode_hex(payload_hex).map_err(|_| {
+            GuardError::TokenMalformed("token payload is not valid hex".to_string())
+        })?;
+        let claims: TokenClaims = serde_json::from_slice(&payload_bytes).map_err(|err| {
+            GuardError::TokenMalformed(format!("malformed token claims JSON: {err}"))
+        })?;
+
+        if claims.v != TOKEN_CLAIMS_VERSION {
+            return Err(GuardError::TokenMalformed(format!(
+                "unsupported token claims version {}",
+                claims.v
+            )));
+        }
+        if !is_valid_token_id(&claims.token_id) {
+            return Err(GuardError::TokenMalformed(
+                "token_id is not a valid 32-char lowercase hex identifier".to_string(),
+            ));
+        }
+        if !matches!(claims.op.as_str(), "tuning.apply" | "tuning.restore") {
+            return Err(GuardError::TokenMalformed(format!(
+                "token operation '{}' is not a valid tuning mutation command",
+                claims.op
+            )));
+        }
+
+        // 5. Expiry check.
+        if claims.expires_at_epoch_ms
+            > claims
+                .issued_at_epoch_ms
+                .saturating_add(MAX_TOKEN_TTL_SECONDS * 1000)
+        {
+            return Err(GuardError::TokenMalformed(
+                "token expires_at exceeds maximum allowed TTL".to_string(),
+            ));
+        }
+        if now_epoch_ms > claims.expires_at_epoch_ms {
+            return Err(GuardError::TokenExpired(format!(
+                "token '{}' expired at {} ms (now {} ms)",
+                claims.token_id, claims.expires_at_epoch_ms, now_epoch_ms
+            )));
+        }
+
+        // 6. Replay check prior to loading manifest.
+        let consumed_path = self.consumed_marker_path(&claims.token_id);
+        if consumed_path.exists() {
+            return Err(GuardError::TokenReplayed(format!(
+                "token '{}' has already been consumed",
+                claims.token_id
+            )));
+        }
+
+        // 7. Verify manifest_sha256 binding and tuning invariants.
+        if !expected_manifest_sha256
+            .trim()
+            .eq_ignore_ascii_case(&claims.manifest_sha256)
+        {
+            return Err(GuardError::ManifestMismatch(
+                "provided manifest_sha256 does not match signed approval token".to_string(),
+            ));
+        }
+
+        let manifest = self.load_pending_tuning_manifest(&claims.token_id)?;
+        let recomputed_sha = manifest.sha256_hex()?;
+        if recomputed_sha != claims.manifest_sha256 {
+            return Err(GuardError::ManifestMismatch(format!(
+                "computed tuning manifest digest '{recomputed_sha}' does not match signed digest '{}'",
+                claims.manifest_sha256
+            )));
+        }
+        if manifest.operation != claims.op {
+            return Err(GuardError::ManifestMismatch(format!(
+                "tuning manifest operation '{}' does not match token claims '{}'",
+                manifest.operation, claims.op
+            )));
+        }
+
+        // 8. Kernel-atomic single-use replay marker creation.
+        let consumed_dir = self.guard_dir.join("consumed");
+        fs::create_dir_all(&consumed_dir).map_err(|err| {
+            GuardError::KeyStoreFailure(format!(
+                "failed to create consumed token ledger '{}': {err}",
+                consumed_dir.display()
+            ))
+        })?;
+
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&consumed_path)
+        {
+            Ok(mut marker) => {
+                let _ = writeln!(marker, "{now_epoch_ms}");
+                let _ = marker.sync_data();
+            }
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                return Err(GuardError::TokenReplayed(format!(
+                    "token '{}' has already been consumed",
+                    claims.token_id
+                )));
+            }
+            Err(err) => {
+                return Err(GuardError::KeyStoreFailure(format!(
+                    "failed to persist consumed token marker '{}': {err}",
+                    consumed_path.display()
+                )));
+            }
+        }
+
+        Ok(VerifiedExecutionToken::new_tuning(
+            claims.token_id,
+            claims.op,
+            lock_res.effective_mode,
+            manifest,
+            claims.manifest_sha256,
+            sandbox_active,
+        ))
+    }
+
     /// Best-effort audit recording for denied mutation attempts (never overwrites a corrupted chain).
     pub fn record_denied_attempt(
         &self,
@@ -781,7 +1221,8 @@ impl<'a> GuardEngine<'a> {
     ) {
         let lock_res = inspect_lock_mode(&self.guard_dir);
         let custom_active = std::env::var_os(ENV_CUSTOM_CLEAN_ROOTS).is_some_and(|v| !v.is_empty())
-            || std::env::var_os(ENV_CUSTOM_STARTUP_DIR).is_some_and(|v| !v.is_empty());
+            || std::env::var_os(ENV_CUSTOM_STARTUP_DIR).is_some_and(|v| !v.is_empty())
+            || std::env::var_os(ENV_CUSTOM_TUNING_DIR).is_some_and(|v| !v.is_empty());
 
         let record = NewAuditRecord {
             timestamp_epoch_ms: current_epoch_ms(),
@@ -811,6 +1252,10 @@ impl<'a> GuardEngine<'a> {
 
     fn startup_manifests_dir(&self) -> PathBuf {
         self.guard_dir.join("startup_manifests")
+    }
+
+    fn tuning_manifests_dir(&self) -> PathBuf {
+        self.guard_dir.join("tuning_manifests")
     }
 
     fn consumed_marker_path(&self, token_id: &str) -> PathBuf {
@@ -902,6 +1347,50 @@ impl<'a> GuardEngine<'a> {
         serde_json::from_slice(&bytes).map_err(|err| {
             GuardError::ManifestMismatch(format!(
                 "pending startup manifest for token '{token_id}' is corrupted: {err}"
+            ))
+        })
+    }
+
+    fn persist_pending_tuning_manifest(
+        &self,
+        token_id: &str,
+        manifest: &TuningMutationManifest,
+    ) -> Result<(), GuardError> {
+        let dir = self.tuning_manifests_dir();
+        fs::create_dir_all(&dir).map_err(|err| {
+            GuardError::KeyStoreFailure(format!(
+                "failed to create tuning manifests directory '{}': {err}",
+                dir.display()
+            ))
+        })?;
+        prune_stale_manifests(&dir);
+
+        let path = dir.join(format!("{token_id}.json"));
+        let bytes = serde_json::to_vec(manifest).map_err(|err| {
+            GuardError::ManifestMismatch(format!("failed to serialize tuning manifest: {err}"))
+        })?;
+        fs::write(&path, bytes).map_err(|err| {
+            GuardError::KeyStoreFailure(format!(
+                "failed to persist pending tuning manifest '{}': {err}",
+                path.display()
+            ))
+        })?;
+        Ok(())
+    }
+
+    fn load_pending_tuning_manifest(
+        &self,
+        token_id: &str,
+    ) -> Result<TuningMutationManifest, GuardError> {
+        let path = self.tuning_manifests_dir().join(format!("{token_id}.json"));
+        let bytes = fs::read(&path).map_err(|err| {
+            GuardError::ManifestMismatch(format!(
+                "pending tuning manifest for token '{token_id}' is missing or unreadable: {err}"
+            ))
+        })?;
+        serde_json::from_slice(&bytes).map_err(|err| {
+            GuardError::ManifestMismatch(format!(
+                "pending tuning manifest for token '{token_id}' is corrupted: {err}"
             ))
         })
     }

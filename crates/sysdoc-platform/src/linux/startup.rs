@@ -327,7 +327,7 @@ pub(crate) fn prepare_linux_toggle_backup(
     token: &VerifiedExecutionToken,
 ) -> Result<BackupReceipt, GuardError> {
     let manifest = token.startup_manifest()?;
-    let policy = engine.deny_zone_policy();
+    let policy = engine.deny_zone_policy_strict()?;
     let target_path =
         validate_linux_restore_target(provider, &policy, manifest.kind, &manifest.location)?;
 
@@ -382,7 +382,7 @@ impl SafeStartupMutator for LinuxStartupMutator<'_> {
         backup_receipt: BackupReceipt,
     ) -> Result<StartupMutationExecution, GuardError> {
         let manifest = token.startup_manifest()?;
-        let policy = DenyZonePolicy::from_context(self.provider);
+        let policy = DenyZonePolicy::from_context_strict(self.provider)?;
         let target_path = validate_linux_restore_target(
             self.provider,
             &policy,
@@ -478,7 +478,7 @@ impl SafeStartupMutator for LinuxStartupMutator<'_> {
             ));
         }
 
-        let policy = DenyZonePolicy::from_context(self.provider);
+        let policy = DenyZonePolicy::from_context_strict(self.provider)?;
         let target_path =
             validate_linux_restore_target(self.provider, &policy, snap.kind, &snap.location)?;
         let user_dir = user_xdg_autostart_dir(self.provider).ok_or_else(|| {

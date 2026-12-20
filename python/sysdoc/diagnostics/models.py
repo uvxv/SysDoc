@@ -7,6 +7,27 @@ from typing import Any, Literal
 
 FindingSeverity = Literal["info", "warning", "critical"]
 AnalyzerStatus = Literal["normal", "warning", "critical", "insufficient_data"]
+ComparisonVerdict = Literal[
+    "improved",
+    "regressed",
+    "no_measurable_difference",
+    "inconclusive_environment_mismatch",
+]
+ValidityCheckStatus = Literal[
+    "pass",
+    "fail",
+    "insufficient_sensor_data",
+    "unavailable",
+    "not_applicable",
+]
+MetricPolarity = Literal["higher_is_better", "lower_is_better", "informational"]
+MetricDeltaOutcome = Literal[
+    "improved",
+    "regressed",
+    "unchanged",
+    "informational",
+    "insufficient_data",
+]
 
 
 class DiagnosticsError(Exception):
@@ -324,4 +345,111 @@ class DiagnosticsAnalysisReport:
             ),
             "overall_status": self.overall_status,
             "analyzers": {k: v.to_dict() for k, v in self.analyzers.items()},
+        }
+
+
+@dataclass(frozen=True)
+class EnvironmentValidityCheck:
+    """Result of one automated environmental validity gate for A/B trace comparison."""
+
+    check_id: str
+    status: ValidityCheckStatus
+    summary: str
+    baseline_value: Any
+    candidate_value: Any
+    threshold: str | None = None
+    note: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "check_id": self.check_id,
+            "status": self.status,
+            "summary": self.summary,
+            "baseline_value": self.baseline_value,
+            "candidate_value": self.candidate_value,
+            "threshold": self.threshold,
+            "note": self.note,
+        }
+
+
+@dataclass(frozen=True)
+class MetricComparisonDelta:
+    """Measured Before (`A`) vs. After (`B`) distribution delta with timestamp citations."""
+
+    metric_id: str
+    label: str
+    unit: str
+    polarity: MetricPolarity
+    baseline_value: float | int | None
+    candidate_value: float | int | None
+    delta_abs: float | int | None
+    delta_percent: float | None
+    outcome: MetricDeltaOutcome
+    baseline_timestamp_iso: str | None = None
+    candidate_timestamp_iso: str | None = None
+    note: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "metric_id": self.metric_id,
+            "label": self.label,
+            "unit": self.unit,
+            "polarity": self.polarity,
+            "baseline_value": self.baseline_value,
+            "candidate_value": self.candidate_value,
+            "delta_abs": self.delta_abs,
+            "delta_percent": self.delta_percent,
+            "outcome": self.outcome,
+            "baseline_timestamp_iso": self.baseline_timestamp_iso,
+            "candidate_timestamp_iso": self.candidate_timestamp_iso,
+            "note": self.note,
+        }
+
+
+@dataclass(frozen=True)
+class TraceComparisonReport:
+    """Evidence-cited A/B comparison report produced by `sysdoc diag compare`."""
+
+    schema_version: int
+    verdict: ComparisonVerdict
+    verdict_reason: str
+    environment_valid: bool
+    baseline_trace_id: str
+    baseline_path: str
+    baseline_started_at_iso: str
+    baseline_sample_count: int
+    candidate_trace_id: str
+    candidate_path: str
+    candidate_started_at_iso: str
+    candidate_sample_count: int
+    validity_checks: list[EnvironmentValidityCheck]
+    metrics: list[MetricComparisonDelta]
+    external_metric: MetricComparisonDelta | None
+    availability_notes: list[str]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "status": "success",
+            "verdict": self.verdict,
+            "verdict_reason": self.verdict_reason,
+            "environment_valid": self.environment_valid,
+            "baseline": {
+                "trace_id": self.baseline_trace_id,
+                "path": self.baseline_path,
+                "started_at_iso": self.baseline_started_at_iso,
+                "sample_count": self.baseline_sample_count,
+            },
+            "candidate": {
+                "trace_id": self.candidate_trace_id,
+                "path": self.candidate_path,
+                "started_at_iso": self.candidate_started_at_iso,
+                "sample_count": self.candidate_sample_count,
+            },
+            "validity_checks": [c.to_dict() for c in self.validity_checks],
+            "metrics": [m.to_dict() for m in self.metrics],
+            "external_metric": (
+                self.external_metric.to_dict() if self.external_metric is not None else None
+            ),
+            "availability_notes": list(self.availability_notes),
         }

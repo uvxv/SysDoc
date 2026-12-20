@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import sys
 import time
 from collections.abc import Sequence
@@ -21,9 +22,12 @@ from sysdoc.bundle import (
     verify_support_bundle,
 )
 from sysdoc.diagnostics import (
+    DEFAULT_MAX_STARTING_CPU_DELTA_PERCENT,
+    DEFAULT_MAX_STARTING_TEMP_DELTA_CELSIUS,
     DiagnosticsError,
     DiagnosticsValidationError,
     analyze_trace_file,
+    compare_trace_files,
     record_workload_trace,
 )
 from sysdoc.engine_client import (
@@ -37,13 +41,16 @@ from sysdoc.formatters import (
     format_audit_verify,
     format_baseline_capture_receipt,
     format_baseline_diff,
+    format_bloat_profiles,
     format_bundle_export_receipt,
     format_bundle_verify_report,
     format_bytes,
     format_capabilities,
     format_diag_analysis,
+    format_diag_compare,
     format_diag_record_receipt,
     format_env_check,
+    format_guard_deny_zones,
     format_guard_status,
     format_hardware_inventory,
     format_hardware_power_state,
@@ -60,14 +67,28 @@ from sysdoc.formatters import (
     format_startup_backups,
     format_startup_list,
     format_startup_preview,
+    format_startup_set_apply,
+    format_startup_set_preview,
+    format_startup_set_restore,
     format_storage_analyze,
     format_storage_apply,
     format_storage_preview,
     format_storage_tree,
     format_system_info,
     format_system_processes,
+    format_tuning_apply,
+    format_tuning_backups,
+    format_tuning_list,
+    format_tuning_preview,
 )
 from sysdoc.fs_output import ArtifactOutputError
+from sysdoc.guard_config import (
+    GuardConfigError,
+    GuardConfigValidationError,
+    add_user_deny_zone,
+    list_user_deny_zones,
+    remove_user_deny_zone,
+)
 from sysdoc.projects import (
     SUPPORTED_STACKS,
     ProjectError,
@@ -84,6 +105,66 @@ from sysdoc.reports import (
     render_health_report_markdown,
     write_health_report_file,
 )
+from sysdoc.tuning import (
+    TuningSetError,
+    TuningSetValidationError,
+    apply_startup_set,
+    load_and_verify_startup_set_receipt,
+    preview_startup_set,
+    restore_startup_set,
+)
+
+BLOAT_PROFILE_NAMES = ("dev-node", "dev-rust", "dev-python", "dev-caches", "dev-all")
+
+BUILTIN_BLOAT_PROFILES: tuple[dict[str, object], ...] = (
+    {
+        "name": "dev-node",
+        "requires_workspace_root": True,
+        "description": (
+            "Reproducible Node.js dependency directories (`node_modules`; skips nested "
+            "`node_modules` inside matched roots to avoid double-counting)."
+        ),
+        "verification_rule": "Directory named `node_modules` outside `.git` and deny zones.",
+    },
+    {
+        "name": "dev-rust",
+        "requires_workspace_root": True,
+        "description": "Reproducible Rust Cargo build output directories (`target/`).",
+        "verification_rule": "Strictly requires a sibling regular-file `Cargo.toml` in parent dir.",
+    },
+    {
+        "name": "dev-python",
+        "requires_workspace_root": True,
+        "description": (
+            "Reproducible Python virtual environments (`.venv`, `venv`) and tool/bytecode "
+            "caches (`__pycache__`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`)."
+        ),
+        "verification_rule": (
+            "Virtualenvs strictly require an inner regular-file `pyvenv.cfg`; caches match exact "
+            "directory names outside `.git` and deny zones."
+        ),
+    },
+    {
+        "name": "dev-caches",
+        "requires_workspace_root": False,
+        "description": (
+            "Allowlisted user-scoped package manager and tool caches (npm, pip, Cargo "
+            "registry/git, Ruff, pytest, mypy)."
+        ),
+        "verification_rule": (
+            "Scans allowlisted OS user cache directories (or `SYSDOC_CUSTOM_CLEAN_ROOTS`) only; "
+            "`root_path` is forbidden."
+        ),
+    },
+    {
+        "name": "dev-all",
+        "requires_workspace_root": True,
+        "description": "Workspace-scoped union of `dev-node`, `dev-rust`, and `dev-python`.",
+        "verification_rule": "Enforces all marker checks of `dev-node`, `dev-rust`, `dev-python`.",
+    },
+)
+
+POWER_ACTIVE_PLAN_LEVER_ID = "power.active_plan"
 
 SORT_ALIASES = {
     "memory": "memory_desc",
@@ -248,13 +329,33 @@ def build_parser() -> argparse.ArgumentParser:
         help="Emit one compact NDJSON snapshot line per tick.",
     )
 
-    # guard {status}
-    guard_parser = subparsers.add_parser("guard", help="Inspect security guard status.")
+    # guard {status, deny-zones}
+    guard_parser = subparsers.add_parser(
+        "guard", help="Inspect security guard status and manage monotonic user deny zones."
+    )
     guard_sub = guard_parser.add_subparsers(dest="guard_command", required=True)
     guard_status_parser = guard_sub.add_parser(
         "status", help="Display lock mode, keystore, deny-zones, and audit status."
     )
     guard_status_parser.add_argument("--json", action="store_true", dest="as_json")
+
+    guard_dz_parser = guard_sub.add_parser(
+        "deny-zones",
+        help="Manage monotonic user-defined deny zones (`<guard_data_dir>/deny_zones.toml`).",
+    )
+    guard_dz_sub = guard_dz_parser.add_subparsers(dest="deny_zones_command", required=True)
+    dz_list = guard_dz_sub.add_parser("list", help="List active user-defined deny zones.")
+    dz_list.add_argument("--json", action="store_true", dest="as_json")
+    dz_add = guard_dz_sub.add_parser(
+        "add", help="Add an absolute protected path to `deny_zones.toml`."
+    )
+    dz_add.add_argument("path", help="Absolute directory or file path to protect.")
+    dz_add.add_argument("--json", action="store_true", dest="as_json")
+    dz_rem = guard_dz_sub.add_parser(
+        "remove", help="Remove a user-added entry from `deny_zones.toml`."
+    )
+    dz_rem.add_argument("path", help="Absolute path previously added to `deny_zones.toml`.")
+    dz_rem.add_argument("--json", action="store_true", dest="as_json")
 
     # audit {verify, list}
     audit_parser = subparsers.add_parser("audit", help="Inspect and verify the hash-chained audit.")
@@ -327,6 +428,77 @@ def build_parser() -> argparse.ArgumentParser:
         help="Confirm applying an explicit --approval-token in non-interactive mode.",
     )
     clean_parser.add_argument("--json", action="store_true", dest="as_json")
+
+    bloat_parser = storage_sub.add_parser(
+        "bloat",
+        help="Inspect and clean marker-verified reproducible developer bloat artifacts.",
+    )
+    bloat_sub = bloat_parser.add_subparsers(dest="bloat_command", required=True)
+    bloat_prof = bloat_sub.add_parser(
+        "profiles", help="List built-in developer bloat cleanup profiles and verification rules."
+    )
+    bloat_prof.add_argument("--json", action="store_true", dest="as_json")
+
+    bloat_an = bloat_sub.add_parser(
+        "analyze",
+        aliases=["analyse"],
+        help="Analyze reproducible developer bloat artifacts read-only under a profile.",
+    )
+    bloat_an.add_argument(
+        "path",
+        nargs="?",
+        default=None,
+        help="Workspace root directory (omit for `dev-caches`).",
+    )
+    bloat_an.add_argument(
+        "--profile",
+        required=True,
+        choices=BLOAT_PROFILE_NAMES,
+        help="Developer bloat profile to scan.",
+    )
+    bloat_an.add_argument("--max-depth", type=int, default=6)
+    bloat_an.add_argument("--top", type=int, default=20)
+    bloat_an.add_argument("--max-entries", type=int, default=200_000)
+    bloat_an.add_argument("--json", action="store_true", dest="as_json")
+
+    bloat_cl = bloat_sub.add_parser(
+        "clean",
+        help="Preview or apply guarded developer bloat cleanup under a profile.",
+    )
+    bloat_cl.add_argument(
+        "path",
+        nargs="?",
+        default=None,
+        help="Workspace root directory (omit for `dev-caches`).",
+    )
+    bloat_cl.add_argument(
+        "--profile",
+        required=True,
+        choices=BLOAT_PROFILE_NAMES,
+        help="Developer bloat profile to preview/clean.",
+    )
+    bloat_mode = bloat_cl.add_mutually_exclusive_group(required=False)
+    bloat_mode.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview candidates and mint an `sd2.` token (default when `--apply` is omitted).",
+    )
+    bloat_mode.add_argument(
+        "--apply",
+        action="store_true",
+        help="Apply cleanup after explicit confirmation or signed `--approval-token`.",
+    )
+    bloat_cl.add_argument("--min-age-seconds", type=int, default=0)
+    bloat_cl.add_argument("--max-candidates", type=int, default=20_000)
+    bloat_cl.add_argument("--ttl-seconds", type=int, default=300)
+    bloat_cl.add_argument("--approval-token", default=None)
+    bloat_cl.add_argument("--manifest-sha256", default=None)
+    bloat_cl.add_argument(
+        "--yes",
+        action="store_true",
+        help="Confirm applying an explicit --approval-token in non-interactive mode.",
+    )
+    bloat_cl.add_argument("--json", action="store_true", dest="as_json")
 
     # startup {list, disable, enable, backups, restore}
     startup_parser = subparsers.add_parser(
@@ -639,6 +811,60 @@ def build_parser() -> argparse.ArgumentParser:
     diag_an.add_argument("trace_path", help="Path to a recorded `.jsonl` trace file.")
     diag_an.add_argument("--json", action="store_true", dest="as_json")
 
+    diag_cmp = diag_sub.add_parser(
+        "compare",
+        help="Run controlled A/B workload comparison between baseline and candidate traces.",
+    )
+    diag_cmp.add_argument("baseline_path", help="Baseline (`A`) `.jsonl` trace file path.")
+    diag_cmp.add_argument("candidate_path", help="Candidate (`B`) `.jsonl` trace file path.")
+    diag_cmp.add_argument(
+        "--metric-name",
+        default=None,
+        help="Optional external benchmark metric label (e.g. 'FPS' or 'Build Time (s)').",
+    )
+    diag_cmp.add_argument(
+        "--baseline-metric",
+        type=float,
+        default=None,
+        help="Optional external benchmark metric measured during baseline (`A`).",
+    )
+    diag_cmp.add_argument(
+        "--candidate-metric",
+        type=float,
+        default=None,
+        help="Optional external benchmark metric measured during candidate (`B`).",
+    )
+    pol_grp = diag_cmp.add_mutually_exclusive_group(required=False)
+    pol_grp.add_argument(
+        "--higher-is-better",
+        dest="higher_is_better",
+        action="store_const",
+        const=True,
+        default=None,
+        help="Declare higher external metric values as better (e.g. FPS, throughput).",
+    )
+    pol_grp.add_argument(
+        "--lower-is-better",
+        dest="higher_is_better",
+        action="store_const",
+        const=False,
+        default=None,
+        help="Declare lower external metric values as better (e.g. build seconds, frame time).",
+    )
+    diag_cmp.add_argument(
+        "--max-cpu-delta",
+        type=float,
+        default=DEFAULT_MAX_STARTING_CPU_DELTA_PERCENT,
+        help="Maximum starting background CPU delta in percentage points (default: 15.0).",
+    )
+    diag_cmp.add_argument(
+        "--max-temp-delta",
+        type=float,
+        default=DEFAULT_MAX_STARTING_TEMP_DELTA_CELSIUS,
+        help="Maximum starting temperature delta in Celsius when sensors exist (default: 8.0).",
+    )
+    diag_cmp.add_argument("--json", action="store_true", dest="as_json")
+
     # baseline {capture, diff}
     base_parser = subparsers.add_parser(
         "baseline",
@@ -763,7 +989,137 @@ def build_parser() -> argparse.ArgumentParser:
     bun_ver.add_argument("bundle_path", help="Path to a `.zip` or `.tar.gz` support bundle.")
     bun_ver.add_argument("--json", action="store_true", dest="as_json")
 
+    # tuning {list, power, backups, restore, startup-set}
+    tun_parser = subparsers.add_parser(
+        "tuning",
+        help="Inspect and apply guarded, backup-first reversible tuning levers and startup sets.",
+    )
+    tun_sub = tun_parser.add_subparsers(dest="tuning_command", required=True)
+
+    tun_list = tun_sub.add_parser(
+        "list", help="List reversible unprivileged OS/sandbox tuning levers and active options."
+    )
+    tun_list.add_argument("--json", action="store_true", dest="as_json")
+
+    tun_pwr = tun_sub.add_parser(
+        "power", help="Preview or switch the active unprivileged OS power plan/profile."
+    )
+    tun_pwr_sub = tun_pwr.add_subparsers(dest="tuning_power_command", required=True)
+    tun_pwr_set = tun_pwr_sub.add_parser(
+        "set", help="Preview (default) or apply (`--apply`) an allowlisted OS power plan."
+    )
+    tun_pwr_set.add_argument(
+        "plan_id", help="Target power plan/profile value_id from `tuning list`."
+    )
+    _add_tuning_mutation_flags(tun_pwr_set)
+
+    tun_bak = tun_sub.add_parser(
+        "backups", help="List authenticated tuning backup snapshots with HMAC/SHA-256 verification."
+    )
+    tun_bak.add_argument("--limit", type=int, default=50)
+    tun_bak.add_argument("--lever-id", default=None)
+    tun_bak.add_argument("--json", action="store_true", dest="as_json")
+
+    tun_res = tun_sub.add_parser(
+        "restore", help="Preview (default) or restore (`--apply`) a tuning lever from a backup_id."
+    )
+    tun_res.add_argument("backup_id", help="Target backup_id from `tuning backups`.")
+    _add_tuning_mutation_flags(tun_res)
+
+    tun_ss = tun_sub.add_parser(
+        "startup-set",
+        help="Preview, apply, or roll back a reversible set of user-scoped startup entries.",
+    )
+    tun_ss_sub = tun_ss.add_subparsers(dest="startup_set_command", required=True)
+
+    ss_prev = tun_ss_sub.add_parser(
+        "preview", help="Preview a batch of user-scoped startup toggles read-only."
+    )
+    ss_prev.add_argument(
+        "--entry",
+        action="append",
+        dest="entry_ids",
+        default=None,
+        required=True,
+        help="Target user startup entry_id (may be repeated).",
+    )
+    ss_prev.add_argument(
+        "--action",
+        choices=("disable", "enable"),
+        default="disable",
+        help="Target startup action (default: disable).",
+    )
+    ss_prev.add_argument("--ttl-seconds", type=int, default=300)
+    ss_prev.add_argument("--json", action="store_true", dest="as_json")
+
+    ss_app = tun_ss_sub.add_parser(
+        "apply",
+        help="Apply a reversible user startup set and write a SHA-256-sealed rollback receipt.",
+    )
+    ss_app.add_argument(
+        "--entry",
+        action="append",
+        dest="entry_ids",
+        default=None,
+        required=True,
+        help="Target user startup entry_id (may be repeated).",
+    )
+    ss_app.add_argument(
+        "--output",
+        required=True,
+        help="Destination `.json` rollback receipt file path.",
+    )
+    ss_app.add_argument(
+        "--action",
+        choices=("disable", "enable"),
+        default="disable",
+        help="Target startup action (default: disable).",
+    )
+    ss_app.add_argument("--ttl-seconds", type=int, default=300)
+    ss_app.add_argument(
+        "--yes",
+        action="store_true",
+        help="Confirm applying the startup set in non-interactive mode.",
+    )
+    ss_app.add_argument("--json", action="store_true", dest="as_json")
+
+    ss_res = tun_ss_sub.add_parser(
+        "restore",
+        help="Verify a startup-set rollback receipt and restore every backed-up entry in reverse.",
+    )
+    ss_res.add_argument("receipt_path", help="Path to a startup-set rollback receipt `.json` file.")
+    ss_res.add_argument("--ttl-seconds", type=int, default=300)
+    ss_res.add_argument(
+        "--yes",
+        action="store_true",
+        help="Confirm restoring the startup set in non-interactive mode.",
+    )
+    ss_res.add_argument("--json", action="store_true", dest="as_json")
+
     return parser
+
+
+def _add_tuning_mutation_flags(sub_parser: argparse.ArgumentParser) -> None:
+    grp = sub_parser.add_mutually_exclusive_group(required=False)
+    grp.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview change and mint an `sd2.` token (default when `--apply` is omitted).",
+    )
+    grp.add_argument(
+        "--apply",
+        action="store_true",
+        help="Apply reversible tuning mutation (requires elevated_maintenance lock mode).",
+    )
+    sub_parser.add_argument("--ttl-seconds", type=int, default=300)
+    sub_parser.add_argument("--approval-token", default=None)
+    sub_parser.add_argument("--manifest-sha256", default=None)
+    sub_parser.add_argument(
+        "--yes",
+        action="store_true",
+        help="Confirm applying an explicit --approval-token in non-interactive mode.",
+    )
+    sub_parser.add_argument("--json", action="store_true", dest="as_json")
 
 
 def _add_startup_mutation_flags(sub_parser: argparse.ArgumentParser) -> None:
@@ -836,12 +1192,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.top_command == "system" and args.system_command == "processes":
             return _handle_system_processes(client, args)
 
-        if args.top_command == "guard" and args.guard_command == "status":
-            if args.as_json:
-                _print_json_envelope(client.call("guard.status", {}))
-            else:
-                print(format_guard_status(client.get_guard_status()))
-            return 0
+        if args.top_command == "guard":
+            return _handle_guard(client, args)
 
         if args.top_command == "audit":
             return _handle_audit(client, args)
@@ -861,6 +1213,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.top_command == "logs":
             return _handle_logs(client, args)
 
+        if args.top_command == "tuning":
+            return _handle_tuning(client, args)
+
         parser.error("Unknown command")
         return 2
     except (
@@ -868,6 +1223,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         ArtifactOutputError,
         DiagnosticsValidationError,
         BaselineIntegrityError,
+        GuardConfigValidationError,
+        TuningSetValidationError,
     ) as exc:
         if getattr(args, "as_json", False):
             _print_json_envelope(exc.to_error_envelope())
@@ -880,11 +1237,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         BaselineError,
         ReportError,
         BundleError,
+        GuardConfigError,
+        TuningSetError,
     ) as exc:
         if getattr(args, "as_json", False):
             _print_json_envelope(exc.to_error_envelope())
         else:
             print(f"sysdoc error: {exc.message}", file=sys.stderr)
+        explicit_rc = getattr(exc, "exit_code", None)
+        if isinstance(explicit_rc, int) and explicit_rc != 0:
+            return explicit_rc
         return 2 if exc.code.startswith("INVALID_") else 1
     except SysDocEngineError as exc:
         print(f"sysdoc error: {exc}", file=sys.stderr)
@@ -1075,10 +1437,99 @@ def _handle_storage(client: EngineClient, args: argparse.Namespace) -> int:
         if args.apply:
             return _handle_storage_apply(client, args)
 
+    if args.storage_command == "bloat":
+        return _handle_storage_bloat(client, args)
+
     return 2
 
 
-def _handle_storage_apply(client: EngineClient, args: argparse.Namespace) -> int:
+def _resolve_bloat_workspace_path(profile: str, raw_path: str | None) -> str | None:
+    if profile == "dev-caches":
+        # Preserve raw_path when explicitly provided so the engine rejects it per Adjustment #1.
+        return raw_path
+    target = raw_path if raw_path is not None else "."
+    return os.path.abspath(os.path.expanduser(target))
+
+
+def _handle_storage_bloat(client: EngineClient, args: argparse.Namespace) -> int:
+    sub = args.bloat_command
+    if sub == "profiles":
+        if args.as_json:
+            _print_json_envelope(
+                {
+                    "schema_version": 1,
+                    "status": "success",
+                    "profiles": list(BUILTIN_BLOAT_PROFILES),
+                }
+            )
+        else:
+            print(format_bloat_profiles(BUILTIN_BLOAT_PROFILES))
+        return 0
+
+    if sub in ("analyze", "analyse"):
+        resolved_path = _resolve_bloat_workspace_path(args.profile, args.path)
+        req_args: dict[str, object] = {
+            "max_depth": args.max_depth,
+            "top_n": args.top,
+            "max_entries": args.max_entries,
+            "profile": args.profile,
+        }
+        if resolved_path is not None:
+            req_args["path"] = resolved_path
+        if args.as_json:
+            _print_json_envelope(client.call("storage.analyze", req_args))
+        else:
+            data = client.analyze_storage(
+                path=resolved_path,
+                max_depth=args.max_depth,
+                top_n=args.top,
+                max_entries=args.max_entries,
+                profile=args.profile,
+            )
+            print(format_storage_analyze(data))
+        return 0
+
+    if sub == "clean":
+        resolved_root = _resolve_bloat_workspace_path(args.profile, args.path)
+        if args.apply:
+            return _handle_storage_apply(
+                client,
+                args,
+                profile=args.profile,
+                root_path=resolved_root,
+            )
+        # Default to safe read-only preview when `--apply` is omitted or `--dry-run` is passed.
+        preview_args: dict[str, object] = {
+            "min_age_seconds": args.min_age_seconds,
+            "max_candidates": args.max_candidates,
+            "ttl_seconds": args.ttl_seconds,
+            "profile": args.profile,
+        }
+        if resolved_root is not None:
+            preview_args["root_path"] = resolved_root
+        if args.as_json:
+            _print_json_envelope(client.call("storage.preview", preview_args))
+        else:
+            preview = client.preview_storage_clean(
+                min_age_seconds=args.min_age_seconds,
+                max_candidates=args.max_candidates,
+                ttl_seconds=args.ttl_seconds,
+                profile=args.profile,
+                root_path=resolved_root,
+            )
+            print(format_storage_preview(preview))
+        return 0
+
+    return 2
+
+
+def _handle_storage_apply(
+    client: EngineClient,
+    args: argparse.Namespace,
+    *,
+    profile: str | None = None,
+    root_path: str | None = None,
+) -> int:
     if args.approval_token is not None:
         if not args.manifest_sha256:
             print(
@@ -1129,10 +1580,12 @@ def _handle_storage_apply(client: EngineClient, args: argparse.Namespace) -> int
         return 2
 
     preview = client.preview_storage_clean(
-        categories=args.categories,
+        categories=getattr(args, "categories", None),
         min_age_seconds=args.min_age_seconds,
         max_candidates=args.max_candidates,
         ttl_seconds=args.ttl_seconds,
+        profile=profile,
+        root_path=root_path,
     )
 
     if preview.total_candidates == 0:
@@ -1491,6 +1944,23 @@ def _handle_diag(args: argparse.Namespace, raw_argv: Sequence[str]) -> int:
             print(format_diag_analysis(report))
         return 0
 
+    if args.diag_command == "compare":
+        cmp_report = compare_trace_files(
+            args.baseline_path,
+            args.candidate_path,
+            metric_name=args.metric_name,
+            baseline_metric=args.baseline_metric,
+            candidate_metric=args.candidate_metric,
+            higher_is_better=args.higher_is_better,
+            max_cpu_delta=args.max_cpu_delta,
+            max_temp_delta=args.max_temp_delta,
+        )
+        if args.as_json:
+            _print_json_envelope(cmp_report.to_dict())
+        else:
+            print(format_diag_compare(cmp_report))
+        return 0
+
     return 2
 
 
@@ -1636,6 +2106,297 @@ def _handle_project(args: argparse.Namespace) -> int:
         raise
     except OSError as exc:
         raise ProjectError("FILESYSTEM_ERROR", str(exc)) from exc
+
+    return 2
+
+
+def _handle_guard(client: EngineClient, args: argparse.Namespace) -> int:
+    if args.guard_command == "status":
+        if args.as_json:
+            _print_json_envelope(client.call("guard.status", {}))
+        else:
+            print(format_guard_status(client.get_guard_status()))
+        return 0
+
+    if args.guard_command == "deny-zones":
+        dz_cmd = args.deny_zones_command
+        if dz_cmd == "list":
+            rep = list_user_deny_zones(client)
+        elif dz_cmd == "add":
+            rep = add_user_deny_zone(client, args.path)
+        elif dz_cmd == "remove":
+            rep = remove_user_deny_zone(client, args.path)
+        else:
+            return 2
+
+        if args.as_json:
+            _print_json_envelope(rep)
+        else:
+            print(format_guard_deny_zones(rep))
+        return 0
+
+    return 2
+
+
+def _handle_tuning(client: EngineClient, args: argparse.Namespace) -> int:
+    cmd = args.tuning_command
+    if cmd == "list":
+        if args.as_json:
+            _print_json_envelope(client.call("tuning.list", {}))
+        else:
+            print(format_tuning_list(client.list_tuning()))
+        return 0
+
+    if cmd == "backups":
+        b_args: dict[str, object] = {"limit": args.limit}
+        if args.lever_id is not None:
+            b_args["lever_id"] = args.lever_id
+        if args.as_json:
+            _print_json_envelope(client.call("tuning.backups", b_args))
+        else:
+            print(
+                format_tuning_backups(
+                    client.list_tuning_backups(limit=args.limit, lever_id=args.lever_id)
+                )
+            )
+        return 0
+
+    if cmd == "power" and args.tuning_power_command == "set":
+        if args.apply:
+            return _handle_tuning_mutation_apply(
+                client,
+                args,
+                action="apply",
+                lever_id=POWER_ACTIVE_PLAN_LEVER_ID,
+                target_value_id=args.plan_id,
+                backup_id=None,
+            )
+        p_args: dict[str, object] = {
+            "action": "apply",
+            "lever_id": POWER_ACTIVE_PLAN_LEVER_ID,
+            "target_value_id": args.plan_id,
+            "ttl_seconds": args.ttl_seconds,
+        }
+        if args.as_json:
+            _print_json_envelope(client.call("tuning.preview", p_args))
+        else:
+            preview = client.preview_tuning(
+                action="apply",
+                lever_id=POWER_ACTIVE_PLAN_LEVER_ID,
+                target_value_id=args.plan_id,
+                ttl_seconds=args.ttl_seconds,
+            )
+            print(format_tuning_preview(preview))
+        return 0
+
+    if cmd == "restore":
+        if args.apply:
+            return _handle_tuning_mutation_apply(
+                client,
+                args,
+                action="restore",
+                lever_id=None,
+                target_value_id=None,
+                backup_id=args.backup_id,
+            )
+        r_args: dict[str, object] = {
+            "action": "restore",
+            "backup_id": args.backup_id,
+            "ttl_seconds": args.ttl_seconds,
+        }
+        if args.as_json:
+            _print_json_envelope(client.call("tuning.preview", r_args))
+        else:
+            preview = client.preview_tuning(
+                action="restore",
+                backup_id=args.backup_id,
+                ttl_seconds=args.ttl_seconds,
+            )
+            print(format_tuning_preview(preview))
+        return 0
+
+    if cmd == "startup-set":
+        return _handle_startup_set(client, args)
+
+    return 2
+
+
+def _handle_tuning_mutation_apply(
+    client: EngineClient,
+    args: argparse.Namespace,
+    *,
+    action: str,
+    lever_id: str | None,
+    target_value_id: str | None,
+    backup_id: str | None,
+) -> int:
+    if args.approval_token is not None:
+        if not args.manifest_sha256:
+            print(
+                "sysdoc error: --manifest-sha256 is required when --approval-token is passed.",
+                file=sys.stderr,
+            )
+            return 2
+        if not args.yes:
+            if not sys.stdin.isatty():
+                print(
+                    "sysdoc error: non-interactive --apply requires --yes alongside "
+                    "--approval-token and --manifest-sha256.",
+                    file=sys.stderr,
+                )
+                return 2
+            reply = _prompt_confirmation(
+                f"Type 'yes' to apply tuning {action} manifest {args.manifest_sha256}: "
+            )
+            if reply != "yes":
+                print("Tuning mutation aborted; no changes were applied.")
+                return 1
+
+        if args.as_json:
+            envelope = client.call(
+                "tuning.apply",
+                {
+                    "approval_token": args.approval_token,
+                    "manifest_sha256": args.manifest_sha256,
+                    "confirm": True,
+                },
+            )
+            _print_json_envelope(envelope)
+        else:
+            applied = client.apply_tuning(
+                approval_token=args.approval_token,
+                manifest_sha256=args.manifest_sha256,
+                confirm=True,
+            )
+            print(format_tuning_apply(applied))
+        return 0
+
+    if not sys.stdin.isatty():
+        print(
+            "sysdoc error: --apply in non-interactive mode requires --approval-token, "
+            "--manifest-sha256, and --yes (run --dry-run first to inspect changes).",
+            file=sys.stderr,
+        )
+        return 2
+
+    preview = client.preview_tuning(
+        action=action,
+        lever_id=lever_id,
+        target_value_id=target_value_id,
+        backup_id=backup_id,
+        ttl_seconds=args.ttl_seconds,
+    )
+    if not preview.lock_mode_allows_apply:
+        print(
+            f"sysdoc error: lock mode '{preview.lock_mode}' blocks tuning mutations "
+            "(elevated_maintenance required).",
+            file=sys.stderr,
+        )
+        return int(ExitCode.POLICY_DENIED)
+
+    print(format_tuning_preview(preview))
+    print()
+    reply = _prompt_confirmation(
+        f"Type 'yes' to {action} tuning lever '{preview.lever_id}' -> "
+        f"'{preview.proposed_value_id}': "
+    )
+    if reply != "yes":
+        print("Tuning mutation aborted; no changes were applied.")
+        return 1
+
+    if args.as_json:
+        envelope = client.call(
+            "tuning.apply",
+            {
+                "approval_token": preview.approval_token,
+                "manifest_sha256": preview.manifest_sha256,
+                "confirm": True,
+            },
+        )
+        _print_json_envelope(envelope)
+    else:
+        applied = client.apply_tuning(
+            approval_token=preview.approval_token,
+            manifest_sha256=preview.manifest_sha256,
+            confirm=True,
+        )
+        print(format_tuning_apply(applied))
+    return 0
+
+
+def _handle_startup_set(client: EngineClient, args: argparse.Namespace) -> int:
+    sub = args.startup_set_command
+    if sub == "preview":
+        rep = preview_startup_set(
+            client,
+            entry_ids=args.entry_ids,
+            action=args.action,
+            ttl_seconds=args.ttl_seconds,
+        )
+        if args.as_json:
+            _print_json_envelope(rep.to_dict())
+        else:
+            print(format_startup_set_preview(rep))
+        return 0
+
+    if sub == "apply":
+        if not args.yes:
+            if not sys.stdin.isatty():
+                print(
+                    "sysdoc error: non-interactive `tuning startup-set apply` requires --yes.",
+                    file=sys.stderr,
+                )
+                return 2
+            reply = _prompt_confirmation(
+                f"Type 'yes' to {args.action} {len(args.entry_ids)} user startup entry/entries "
+                f"(rollback receipt -> {args.output}): "
+            )
+            if reply != "yes":
+                print("Startup-set apply aborted; no changes were applied.")
+                return 1
+
+        result = apply_startup_set(
+            client,
+            entry_ids=args.entry_ids,
+            output_manifest_path=args.output,
+            action=args.action,
+            ttl_seconds=args.ttl_seconds,
+        )
+        if args.as_json:
+            _print_json_envelope(result.to_dict())
+        else:
+            print(format_startup_set_apply(result))
+            if result.status == "partial_failure":
+                print(
+                    f"sysdoc error: startup-set apply failed on '{result.failed_entry_id}'; "
+                    f"partial rollback receipt saved to '{result.output_path}'.",
+                    file=sys.stderr,
+                )
+        return result.exit_code
+
+    if sub == "restore":
+        verified_path, parsed = load_and_verify_startup_set_receipt(args.receipt_path)
+        count = len(parsed.get("applied_entries", []))
+        if not args.yes:
+            if not sys.stdin.isatty():
+                print(
+                    "sysdoc error: non-interactive `tuning startup-set restore` requires --yes.",
+                    file=sys.stderr,
+                )
+                return 2
+            reply = _prompt_confirmation(
+                f"Type 'yes' to restore {count} user startup entry/entries from '{verified_path}': "
+            )
+            if reply != "yes":
+                print("Startup-set restore aborted; no changes were applied.")
+                return 1
+
+        res = restore_startup_set(client, verified_path, ttl_seconds=args.ttl_seconds)
+        if args.as_json:
+            _print_json_envelope(res.to_dict())
+        else:
+            print(format_startup_set_restore(res))
+        return 0
 
     return 2
 

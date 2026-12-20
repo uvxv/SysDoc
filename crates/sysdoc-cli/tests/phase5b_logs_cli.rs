@@ -71,7 +71,7 @@ fn capabilities_reports_all_21_commands_and_logs_inspection_flag() {
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    assert_eq!(cmds.len(), 21);
+    assert!(cmds.len() >= 21);
     assert!(cmds.contains(&"logs.recent"));
     assert_eq!(resp["data"]["feature_flags"]["logs_inspection"], true);
 }

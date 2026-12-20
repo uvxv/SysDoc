@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 PROTOCOL_VERSION = 1
@@ -53,6 +53,9 @@ class FeatureFlags:
     storage_tree: bool = False
     network_visibility: bool = False
     logs_inspection: bool = False
+    user_deny_zones: bool = False
+    dev_bloat_cleanup: bool = False
+    tuning_management: bool = False
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> FeatureFlags:
@@ -70,6 +73,9 @@ class FeatureFlags:
             storage_tree=bool(raw.get("storage_tree", False)),
             network_visibility=bool(raw.get("network_visibility", False)),
             logs_inspection=bool(raw.get("logs_inspection", False)),
+            user_deny_zones=bool(raw.get("user_deny_zones", False)),
+            dev_bloat_cleanup=bool(raw.get("dev_bloat_cleanup", False)),
+            tuning_management=bool(raw.get("tuning_management", False)),
         )
 
 
@@ -395,9 +401,14 @@ class GuardStatusData:
     audit_log: AuditLogSummaryData
     deny_zones: DenyZonesSummaryData
     allowlisted_clean_roots: list[CleanRootEntryData]
+    user_deny_zones: list[str] = field(default_factory=list)
+    user_deny_zones_file: str = ""
+    user_deny_zones_status: str = "none"
+    user_deny_zones_error: str | None = None
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> GuardStatusData:
+        err_raw = raw.get("user_deny_zones_error")
         return cls(
             lock_mode=str(raw["lock_mode"]),
             lock_mode_source=str(raw["lock_mode_source"]),
@@ -414,6 +425,10 @@ class GuardStatusData:
                 CleanRootEntryData.from_dict(item)
                 for item in raw.get("allowlisted_clean_roots", [])
             ],
+            user_deny_zones=[str(p) for p in raw.get("user_deny_zones", [])],
+            user_deny_zones_file=str(raw.get("user_deny_zones_file", "")),
+            user_deny_zones_status=str(raw.get("user_deny_zones_status", "none")),
+            user_deny_zones_error=str(err_raw) if err_raw is not None else None,
         )
 
 
@@ -535,6 +550,28 @@ class FileUsageData:
 
 
 @dataclass(frozen=True)
+class BloatArtifactData:
+    path: str
+    category: str
+    artifact_kind: str
+    verification_marker: str | None
+    size_bytes: int
+    file_count: int
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> BloatArtifactData:
+        marker = raw.get("verification_marker")
+        return cls(
+            path=str(raw["path"]),
+            category=str(raw["category"]),
+            artifact_kind=str(raw["artifact_kind"]),
+            verification_marker=str(marker) if marker is not None else None,
+            size_bytes=int(raw["size_bytes"]),
+            file_count=int(raw["file_count"]),
+        )
+
+
+@dataclass(frozen=True)
 class StorageAnalyzeData:
     root_path: str
     total_bytes: int
@@ -547,9 +584,12 @@ class StorageAnalyzeData:
     truncation_reasons: list[str]
     largest_directories: list[DirectoryUsageData]
     largest_files: list[FileUsageData]
+    profile: str | None = None
+    matched_artifacts: list[BloatArtifactData] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> StorageAnalyzeData:
+        prof = raw.get("profile")
         return cls(
             root_path=str(raw["root_path"]),
             total_bytes=int(raw["total_bytes"]),
@@ -564,6 +604,10 @@ class StorageAnalyzeData:
                 DirectoryUsageData.from_dict(d) for d in raw.get("largest_directories", [])
             ],
             largest_files=[FileUsageData.from_dict(f) for f in raw.get("largest_files", [])],
+            profile=str(prof) if prof is not None else None,
+            matched_artifacts=[
+                BloatArtifactData.from_dict(a) for a in raw.get("matched_artifacts", [])
+            ],
         )
 
 
@@ -640,9 +684,14 @@ class StoragePreviewData:
     manifest_sha256: str
     issued_at_epoch_ms: int
     expires_at_epoch_ms: int
+    profile: str | None = None
+    workspace_root: str | None = None
+    matched_artifacts: list[BloatArtifactData] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> StoragePreviewData:
+        prof = raw.get("profile")
+        ws_root = raw.get("workspace_root")
         return cls(
             lock_mode=str(raw["lock_mode"]),
             lock_mode_allows_apply=bool(raw["lock_mode_allows_apply"]),
@@ -658,6 +707,11 @@ class StoragePreviewData:
             manifest_sha256=str(raw["manifest_sha256"]),
             issued_at_epoch_ms=int(raw["issued_at_epoch_ms"]),
             expires_at_epoch_ms=int(raw["expires_at_epoch_ms"]),
+            profile=str(prof) if prof is not None else None,
+            workspace_root=str(ws_root) if ws_root is not None else None,
+            matched_artifacts=[
+                BloatArtifactData.from_dict(a) for a in raw.get("matched_artifacts", [])
+            ],
         )
 
 
@@ -1463,6 +1517,230 @@ class LogsRecentData:
             availability_notes=[
                 AvailabilityNote.from_dict(n) for n in raw.get("availability_notes", [])
             ],
+        )
+
+
+# --- Guarded Reversible Tuning Models (`tuning.*`) ---
+
+
+@dataclass(frozen=True)
+class TuningOptionData:
+    value_id: str
+    label: str
+    is_active: bool
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> TuningOptionData:
+        return cls(
+            value_id=str(raw["value_id"]),
+            label=str(raw["label"]),
+            is_active=bool(raw["is_active"]),
+        )
+
+
+@dataclass(frozen=True)
+class TuningLeverData:
+    lever_id: str
+    kind: str
+    backend: str
+    title: str
+    current_value_id: str | None
+    current_label: str | None
+    options: list[TuningOptionData]
+    modifiable: bool
+    unmodifiable_reason: str | None
+    requires_lock_mode: str
+    state_sha256: str
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> TuningLeverData:
+        cur_val = raw.get("current_value_id")
+        cur_lbl = raw.get("current_label")
+        unmod = raw.get("unmodifiable_reason")
+        return cls(
+            lever_id=str(raw["lever_id"]),
+            kind=str(raw["kind"]),
+            backend=str(raw["backend"]),
+            title=str(raw["title"]),
+            current_value_id=str(cur_val) if cur_val is not None else None,
+            current_label=str(cur_lbl) if cur_lbl is not None else None,
+            options=[TuningOptionData.from_dict(o) for o in raw.get("options", [])],
+            modifiable=bool(raw["modifiable"]),
+            unmodifiable_reason=str(unmod) if unmod is not None else None,
+            requires_lock_mode=str(raw.get("requires_lock_mode", "elevated_maintenance")),
+            state_sha256=str(raw["state_sha256"]),
+        )
+
+
+@dataclass(frozen=True)
+class TuningListData:
+    sandbox_active: bool
+    lock_mode: str
+    lock_mode_allows_apply: bool
+    total_count: int
+    modifiable_count: int
+    levers: list[TuningLeverData]
+    availability_notes: list[AvailabilityNote]
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> TuningListData:
+        levers = [TuningLeverData.from_dict(x) for x in raw.get("levers", [])]
+        return cls(
+            sandbox_active=bool(raw.get("sandbox_active", False)),
+            lock_mode=str(raw["lock_mode"]),
+            lock_mode_allows_apply=bool(raw["lock_mode_allows_apply"]),
+            total_count=int(raw.get("total_count", len(levers))),
+            modifiable_count=int(raw.get("modifiable_count", 0)),
+            levers=levers,
+            availability_notes=[
+                AvailabilityNote.from_dict(n) for n in raw.get("availability_notes", [])
+            ],
+        )
+
+
+@dataclass(frozen=True)
+class TuningPreviewData:
+    action: str
+    lock_mode: str
+    lock_mode_allows_apply: bool
+    sandbox_active: bool
+    lever_id: str
+    kind: str
+    backend: str
+    current_value_id: str | None
+    current_label: str | None
+    proposed_value_id: str
+    proposed_label: str
+    backup_id: str | None
+    will_create_backup: bool
+    diff_summary: str
+    approval_token: str
+    token_id: str
+    manifest_sha256: str
+    issued_at_epoch_ms: int
+    expires_at_epoch_ms: int
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> TuningPreviewData:
+        cur_val = raw.get("current_value_id")
+        cur_lbl = raw.get("current_label")
+        bid = raw.get("backup_id")
+        return cls(
+            action=str(raw["action"]),
+            lock_mode=str(raw["lock_mode"]),
+            lock_mode_allows_apply=bool(raw["lock_mode_allows_apply"]),
+            sandbox_active=bool(raw["sandbox_active"]),
+            lever_id=str(raw["lever_id"]),
+            kind=str(raw["kind"]),
+            backend=str(raw["backend"]),
+            current_value_id=str(cur_val) if cur_val is not None else None,
+            current_label=str(cur_lbl) if cur_lbl is not None else None,
+            proposed_value_id=str(raw["proposed_value_id"]),
+            proposed_label=str(raw["proposed_label"]),
+            backup_id=str(bid) if bid is not None else None,
+            will_create_backup=bool(raw["will_create_backup"]),
+            diff_summary=str(raw["diff_summary"]),
+            approval_token=str(raw["approval_token"]),
+            token_id=str(raw["token_id"]),
+            manifest_sha256=str(raw["manifest_sha256"]),
+            issued_at_epoch_ms=int(raw["issued_at_epoch_ms"]),
+            expires_at_epoch_ms=int(raw["expires_at_epoch_ms"]),
+        )
+
+
+@dataclass(frozen=True)
+class TuningApplyData:
+    action: str
+    lock_mode: str
+    sandbox_active: bool
+    token_id: str
+    manifest_sha256: str
+    lever_id: str
+    kind: str
+    backend: str
+    previous_value_id: str | None
+    resulting_value_id: str
+    resulting_label: str
+    backup_id: str
+    backup_path: str
+    backup_verified: bool
+    post_check_verified: bool
+    status: str
+    audit_sequence: int
+    audit_entry_hash: str
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> TuningApplyData:
+        prev_val = raw.get("previous_value_id")
+        return cls(
+            action=str(raw["action"]),
+            lock_mode=str(raw["lock_mode"]),
+            sandbox_active=bool(raw["sandbox_active"]),
+            token_id=str(raw["token_id"]),
+            manifest_sha256=str(raw["manifest_sha256"]),
+            lever_id=str(raw["lever_id"]),
+            kind=str(raw["kind"]),
+            backend=str(raw["backend"]),
+            previous_value_id=str(prev_val) if prev_val is not None else None,
+            resulting_value_id=str(raw["resulting_value_id"]),
+            resulting_label=str(raw["resulting_label"]),
+            backup_id=str(raw["backup_id"]),
+            backup_path=str(raw["backup_path"]),
+            backup_verified=bool(raw["backup_verified"]),
+            post_check_verified=bool(raw["post_check_verified"]),
+            status=str(raw["status"]),
+            audit_sequence=int(raw["audit_sequence"]),
+            audit_entry_hash=str(raw["audit_entry_hash"]),
+        )
+
+
+@dataclass(frozen=True)
+class TuningBackupItemData:
+    backup_id: str
+    created_epoch_ms: int
+    lever_id: str
+    kind: str
+    backend: str
+    original_value_id: str
+    original_label: str
+    payload_sha256: str
+    snapshot_hmac_sha256: str
+    checksum_valid: bool
+    corrupt_reason: str | None
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> TuningBackupItemData:
+        corrupt = raw.get("corrupt_reason")
+        return cls(
+            backup_id=str(raw["backup_id"]),
+            created_epoch_ms=int(raw["created_epoch_ms"]),
+            lever_id=str(raw["lever_id"]),
+            kind=str(raw["kind"]),
+            backend=str(raw["backend"]),
+            original_value_id=str(raw["original_value_id"]),
+            original_label=str(raw["original_label"]),
+            payload_sha256=str(raw["payload_sha256"]),
+            snapshot_hmac_sha256=str(raw["snapshot_hmac_sha256"]),
+            checksum_valid=bool(raw["checksum_valid"]),
+            corrupt_reason=str(corrupt) if corrupt is not None else None,
+        )
+
+
+@dataclass(frozen=True)
+class TuningBackupsData:
+    backups_dir: str
+    total_backups: int
+    returned_backups: int
+    backups: list[TuningBackupItemData]
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> TuningBackupsData:
+        items = [TuningBackupItemData.from_dict(x) for x in raw.get("backups", [])]
+        return cls(
+            backups_dir=str(raw["backups_dir"]),
+            total_backups=int(raw.get("total_backups", len(items))),
+            returned_backups=int(raw.get("returned_backups", len(items))),
+            backups=items,
         )
 
 

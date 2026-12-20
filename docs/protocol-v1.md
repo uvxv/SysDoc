@@ -48,8 +48,8 @@ All invocation modes normalize into a canonical `RequestEnvelope` and execute th
    - `sysdoc-cli guard-status [--request-id <ID>]`
    - `sysdoc-cli audit-verify [--request-id <ID>]`
    - `sysdoc-cli audit-list [--limit <N>] [--request-id <ID>]`
-   - `sysdoc-cli storage-analyze [--path <DIR>] [--max-depth <N>] [--top-n <N>] [--max-entries <N>] [--request-id <ID>]`
-   - `sysdoc-cli storage-preview [--category <CAT>] [--min-age-seconds <S>] [--max-candidates <N>] [--ttl-seconds <S>] [--request-id <ID>]`
+   - `sysdoc-cli storage-analyze [--path <DIR>] [--profile <dev-node|dev-rust|dev-python|dev-caches|dev-all>] [--max-depth <N>] [--top-n <N>] [--max-entries <N>] [--request-id <ID>]`
+   - `sysdoc-cli storage-preview [--category <CAT>] [--profile <dev-node|dev-rust|dev-python|dev-caches|dev-all>] [--root-path <DIR>] [--min-age-seconds <S>] [--max-candidates <N>] [--ttl-seconds <S>] [--request-id <ID>]`
    - `sysdoc-cli storage-apply --approval-token <TOK> --manifest-sha256 <HASH> [--confirm] [--request-id <ID>]`
    - `sysdoc-cli startup-list [--scope <user|system|all>] [--state <enabled|disabled|unknown|all>] [--modifiable-only] [--request-id <ID>]`
    - `sysdoc-cli startup-preview --action <disable|enable|restore> [--entry-id <ID>] [--backup-id <ID>] [--ttl-seconds <S>] [--request-id <ID>]`
@@ -62,6 +62,10 @@ All invocation modes normalize into a canonical `RequestEnvelope` and execute th
    - `sysdoc-cli network-interfaces [--request-id <ID>]`
    - `sysdoc-cli network-connections [--protocol <tcp|udp|all>] [--listening-only] [--port <PORT>] [--pid <PID>] [--limit <N>] [--request-id <ID>]`
    - `sysdoc-cli logs-recent [--limit <N>] [--since-hours <H>] [--severity <critical|error|warning|all>] [--no-crash-dumps] [--request-id <ID>]`
+   - `sysdoc-cli tuning-list [--request-id <ID>]`
+   - `sysdoc-cli tuning-preview --action <apply|restore> [--lever-id <ID>] [--target-value-id <VAL>] [--backup-id <ID>] [--ttl-seconds <S>] [--request-id <ID>]`
+   - `sysdoc-cli tuning-apply --approval-token <TOK> --manifest-sha256 <HASH> [--confirm] [--request-id <ID>]`
+   - `sysdoc-cli tuning-backups [--limit <N>] [--lever-id <ID>] [--request-id <ID>]`
 5. **Debugging flags (manual one-shot inspection only):**
    - `--pretty`: Pretty-prints JSON output on `stdout` (Python clients must not use `--pretty`).
    - `--log-level <error|warn|info|debug|trace>` (or `SYSDOC_LOG`): Controls `stderr` logging verbosity.
@@ -81,7 +85,7 @@ All invocation modes normalize into a canonical `RequestEnvelope` and execute th
 ```
 - `protocol_version` (`u32`, required): Must be `1`.
 - `request_id` (`string`, required): Non-empty correlation ID, max 128 Unicode scalar characters.
-- `command` (`string`, required): One of the 21 supported Protocol v1 commands (`"capabilities"`, `"system.info"`, `"system.processes"`, `"session.shutdown"`, `"guard.status"`, `"audit.verify"`, `"audit.list"`, `"storage.analyze"`, `"storage.preview"`, `"storage.apply"`, `"storage.tree"`, `"startup.list"`, `"startup.preview"`, `"startup.apply"`, `"startup.backups"`, `"hardware.inventory"`, `"hardware.sensors"`, `"hardware.power_state"`, `"network.interfaces"`, `"network.connections"`, or `"logs.recent"`).
+- `command` (`string`, required): One of the 25 supported Protocol v1 commands (`"capabilities"`, `"system.info"`, `"system.processes"`, `"session.shutdown"`, `"guard.status"`, `"audit.verify"`, `"audit.list"`, `"storage.analyze"`, `"storage.preview"`, `"storage.apply"`, `"storage.tree"`, `"startup.list"`, `"startup.preview"`, `"startup.apply"`, `"startup.backups"`, `"hardware.inventory"`, `"hardware.sensors"`, `"hardware.power_state"`, `"network.interfaces"`, `"network.connections"`, `"logs.recent"`, `"tuning.list"`, `"tuning.preview"`, `"tuning.apply"`, or `"tuning.backups"`).
 - `arguments` (`object`, optional, defaults to `{}`): Command-specific parameters.
 
 ### Success Response Envelope
@@ -159,7 +163,11 @@ Every Protocol v1 response uses `"status": "success" | "error"` as its canonical
     "hardware.power_state",
     "network.interfaces",
     "network.connections",
-    "logs.recent"
+    "logs.recent",
+    "tuning.list",
+    "tuning.preview",
+    "tuning.apply",
+    "tuning.backups"
   ],
   "feature_flags": {
     "system_info": true,
@@ -174,7 +182,10 @@ Every Protocol v1 response uses `"status": "success" | "error"` as its canonical
     "hardware_telemetry": true,
     "storage_tree": true,
     "network_visibility": true,
-    "logs_inspection": true
+    "logs_inspection": true,
+    "user_deny_zones": true,
+    "dev_bloat_cleanup": true,
+    "tuning_management": true
   },
   "requires_elevation": false
 }
@@ -308,7 +319,8 @@ Defined identically in `crates/sysdoc-protocol/src/exit_codes.rs` and `python/sy
 
 ### A. `guard.status`
 - **Arguments:** `{}` (`deny_unknown_fields`)
-- **Returns:** `lock_mode` (`"locked" | "standard" | "elevated_maintenance"`), `lock_mode_source` (`"env" | "config_file" | "default" | "invalid_config_fail_closed"`), `config_valid`, `config_error`, `mutations_permitted`, `custom_clean_roots_active`, `custom_clean_roots_error`, `data_dir`, `keystore`, `audit_log`, `deny_zones`, and `allowlisted_clean_roots`.
+- **Returns:** `lock_mode` (`"locked" | "standard" | "elevated_maintenance"`), `lock_mode_source` (`"env" | "config_file" | "default" | "invalid_config_fail_closed"`), `config_valid`, `config_error`, `mutations_permitted`, `custom_clean_roots_active`, `custom_clean_roots_error`, `data_dir`, `keystore`, `audit_log`, `deny_zones`, `allowlisted_clean_roots`, and monotonic user deny-zone status fields (`user_deny_zones`, `user_deny_zones_file`, `user_deny_zones_status`: `"none" | "loaded" | "error"`, `user_deny_zones_error`).
+- **Monotonic User-Defined Deny Zones (`<guard_dir>/deny_zones.toml` & `SYSDOC_USER_DENY_ZONES`):** Appended strictly on top of the immutable embedded `DenyZonePolicy` floor (can never weaken or remove built-in rules). Rejects symlinks/NTFS reparse points, files `> 64 KiB`, unknown keys, relative paths, and `..` traversal; invalid configuration sets `user_deny_zones_status: "error"`, `mutations_permitted: false`, and fails closed with `POLICY_DENIED` (exit `8`) on every mutating command (`storage.{preview,apply}`, `startup.{preview,apply}`, `tuning.{preview,apply}`).
 
 ### B. `audit.verify`
 - **Arguments:** `{}` (`deny_unknown_fields`)
@@ -320,12 +332,12 @@ Defined identically in `crates/sysdoc-protocol/src/exit_codes.rs` and `python/sy
 - **Returns:** `{ audit_path, total_entries, returned_entries, entries }` (newest first). Each entry includes `schema_version: 1`, `sequence`, `entry_id`, `timestamp_epoch_ms`, `request_id`, `operation`, `lock_mode`, `custom_clean_roots_active`, `token_id`, `manifest_sha256`, `targets_attempted`, `targets_deleted`, `targets_skipped`, `bytes_reclaimed`, `status` (`"applied" | "partial" | "denied" | "failed"`), `prev_hash` (`"GENESIS"` for `0`), and `entry_hash` (SHA-256 hex of deterministic fixed-field preimage).
 
 ### D. `storage.analyze`
-- **Arguments:** `{ "path"?: string, "max_depth"?: 1..=32 (default 4), "top_n"?: 1..=200 (default 20), "max_entries"?: 100..=500000 (default 200000) }` (`deny_unknown_fields`)
-- **Behavior:** Read-only bounded traversal (`follow_links(false)`). Never mutates files. Returns `root_path`, `total_bytes`, `total_files`, `total_directories`, `total_symlinks_skipped`, `permission_denied_count`, `other_error_count`, `truncated`, `truncation_reasons`, `largest_directories`, and `largest_files`.
+- **Arguments:** `{ "path"?: string, "profile"?: "dev-node" | "dev-rust" | "dev-python" | "dev-caches" | "dev-all", "max_depth"?: 1..=32 (default 4), "top_n"?: 1..=200 (default 20), "max_entries"?: 100..=500000 (default 200000) }` (`deny_unknown_fields`)
+- **Behavior:** Read-only bounded traversal (`follow_links(false)`). Never mutates files. Returns `root_path`, `total_bytes`, `total_files`, `total_directories`, `total_symlinks_skipped`, `permission_denied_count`, `other_error_count`, `truncated`, `truncation_reasons`, `largest_directories`, `largest_files`, and (when `profile` is specified) `profile` + `matched_artifacts[]` (`{ path, category, artifact_kind, verification_marker, size_bytes, file_count }`). Passing `path` alongside `profile: "dev-caches"` is rejected with `INVALID_ARGUMENTS` (exit `6`).
 
 ### E. `storage.preview`
-- **Arguments:** `{ "categories"?: ["user_temp" | "user_cache"], "min_age_seconds"?: 0..=31536000 (default 3600), "max_candidates"?: 1..=10000 (default 5000), "ttl_seconds"?: 1..=900 (default 300) }` (`deny_unknown_fields`)
-- **Behavior:** Never mutates files. Discovers eligible regular files and empty subdirectories inside allowlisted roots (`SYSDOC_CUSTOM_CLEAN_ROOTS` replaces OS defaults when set). Persists canonical sorted manifest and returns signed token `sd2.<claims_hex>.<hmac_sha256_hex>` alongside `token_id`, `manifest_sha256`, `issued_at_epoch_ms`, `expires_at_epoch_ms`, `custom_clean_roots_active`, `candidates[]`, and `skipped` counters.
+- **Arguments:** `{ "categories"?: ["user_temp" | "user_cache"], "profile"?: "dev-node" | "dev-rust" | "dev-python" | "dev-caches" | "dev-all", "root_path"?: string, "min_age_seconds"?: 0..=31536000 (default 3600), "max_candidates"?: 1..=100000 (default 5000), "ttl_seconds"?: 1..=900 (default 300) }` (`deny_unknown_fields`)
+- **Behavior:** Never mutates files. Discovers eligible regular files and empty subdirectories inside allowlisted roots (`SYSDOC_CUSTOM_CLEAN_ROOTS` replaces OS defaults when set) or marker-verified developer bloat artifacts under `profile` (`dev-rust` requires a sibling regular-file `Cargo.toml`; `dev-python` requires an inner regular-file `pyvenv.cfg` for `.venv`/`venv`; `dev-caches` forbids `root_path` and scans allowlisted user dev-cache roots only; `.git` is never entered). Persists canonical sorted `CleanupManifest` (binding `profile` and `workspace_root`) and returns signed token `sd2.<claims_hex>.<hmac_sha256_hex>` alongside `token_id`, `manifest_sha256`, `issued_at_epoch_ms`, `expires_at_epoch_ms`, `custom_clean_roots_active`, `candidates[]`, `skipped` counters, and optional `profile` / `workspace_root` / `matched_artifacts[]`.
 
 ### F. `storage.apply`
 - **Arguments:** `{ "approval_token": string, "manifest_sha256": string, "confirm": bool, "targets"?: ManifestTarget[] }` (`deny_unknown_fields`)
@@ -406,3 +418,24 @@ All `sysdoc-platform` hardware telemetry, `storage.tree` explorer, and network v
   - Each `LogEventEntry` exposes `{ timestamp_epoch_ms, timestamp_iso, severity ("critical" | "error" | "warning" | "info"), source, event_id, category ("os_error" | "boot_warning" | "crash_dump"), summary, details, artifact_path }`.
   - `severity` threshold semantics: `"critical"` matches `"critical"` only; `"error"` matches `"critical"` + `"error"`; `"warning"` matches `"critical"` + `"error"` + `"warning"`; `"all"` matches all severities.
   - Strictly read-only and unprivileged: inspects Windows Event Log (`System` & `Application` via fixed `%SystemRoot%\System32\wevtutil.exe`) + `%LOCALAPPDATA%\CrashDumps` metadata, Linux `journalctl -o json --since @<epoch>` + accessible crash dump metadata, and macOS `DiagnosticReports` `.ips`/`.crash` headers (reading at most a `64 KiB` prefix for text/JSON reports and zero payload bytes for binary `.dmp`/`.core` crash dumps).
+
+---
+
+## 9. Guarded Reversible Tuning Commands (`sysdoc-guard` & `sysdoc-platform`)
+
+### A. `tuning.list`
+- **Arguments:** `{}` (`deny_unknown_fields`)
+- **Returns:** `{ sandbox_active, lock_mode, lock_mode_allows_apply, total_count, modifiable_count, levers: TuningLeverEntry[], availability_notes: AvailabilityNote[] }`.
+- Each `TuningLeverEntry` exposes `{ lever_id ("power.active_plan"), kind ("power_plan"), backend ("windows_powercfg" | "linux_powerprofilesctl" | "macos_pmset_readonly" | "sandbox"), title, current_value_id, current_label, options: [{ value_id, label, is_active }], modifiable, unmodifiable_reason, requires_lock_mode ("elevated_maintenance"), state_sha256 }`.
+
+### B. `tuning.preview`
+- **Arguments:** `{ "action": "apply" | "restore", "lever_id"?: string, "target_value_id"?: string, "backup_id"?: string, "ttl_seconds"?: 10..=3600 (default 300) }` (`deny_unknown_fields`)
+- **Behavior:** Read-only. Rejects `modifiable == false` levers, unknown/unsafe option IDs, invalid `deny_zones.toml`, or tampered/corrupted backups (`snapshot_hmac_sha256` + `payload_sha256` verified on `restore`) fail-closed with `POLICY_DENIED` (exit `8`). Mints single-use `sd2.` HMAC-SHA256 token bound to canonical `TuningMutationManifest` SHA-256.
+
+### C. `tuning.apply`
+- **Arguments:** `{ "approval_token": string, "manifest_sha256": string, "confirm"?: bool (default true) }` (`deny_unknown_fields`)
+- **Behavior:** Requires `LockMode::ElevatedMaintenance` (`Locked` and `Standard` fail closed with `LOCK_MODE_BLOCKED`, exit `8`), verifies `audit.jsonl` integrity chain before creating backups or mutating state (exit `10`), verifies constant-time `sd2.` HMAC-SHA256 + TTL + single-use replay marker (exit `9`), re-verifies TOCTOU `state_sha256`, writes and verifies an HMAC-SHA256 + SHA-256 prior-state backup snapshot under `<guard_dir>/backups/tuning/<backup_id>.json` (`TuningBackupReceipt`) before mutating (or consumes `VerifiedTuningBackupSnapshot` on `restore`), post-verifies the active OS/sandbox power scheme, and appends a hash-chained `audit.jsonl` record binding `target_id` and `backup_id`.
+
+### D. `tuning.backups`
+- **Arguments:** `{ "limit"?: 1..=200 (default 50), "lever_id"?: string }` (`deny_unknown_fields`)
+- **Returns:** `{ backups_dir, total_backups, returned_backups, backups }` (newest first), verifying both `snapshot_hmac_sha256` and `payload_sha256` on every snapshot (`checksum_valid: bool`, `corrupt_reason: string | null`).

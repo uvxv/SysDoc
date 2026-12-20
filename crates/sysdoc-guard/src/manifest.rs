@@ -37,12 +37,26 @@ pub struct ManifestTarget {
 pub struct CleanupManifest {
     pub schema_version: u32,
     pub operation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_root: Option<String>,
     pub targets: Vec<ManifestTarget>,
 }
 
 impl CleanupManifest {
     /// Builds a canonically sorted manifest and rejects duplicate target paths.
-    pub fn build(operation: &str, mut targets: Vec<ManifestTarget>) -> Result<Self, GuardError> {
+    pub fn build(operation: &str, targets: Vec<ManifestTarget>) -> Result<Self, GuardError> {
+        Self::build_scoped(operation, None, None, targets)
+    }
+
+    /// Builds a canonically sorted manifest with optional developer bloat profile & workspace root binding.
+    pub fn build_scoped(
+        operation: &str,
+        profile: Option<String>,
+        workspace_root: Option<String>,
+        mut targets: Vec<ManifestTarget>,
+    ) -> Result<Self, GuardError> {
         targets.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.kind.cmp(&b.kind)));
 
         let mut seen = BTreeSet::new();
@@ -58,13 +72,20 @@ impl CleanupManifest {
         Ok(Self {
             schema_version: MANIFEST_SCHEMA_VERSION,
             operation: operation.to_string(),
+            profile,
+            workspace_root,
             targets,
         })
     }
 
     /// Computes the canonical lowercase SHA-256 hex digest of this manifest.
     pub fn sha256_hex(&self) -> Result<String, GuardError> {
-        let canonical = Self::build(&self.operation, self.targets.clone())?;
+        let canonical = Self::build_scoped(
+            &self.operation,
+            self.profile.clone(),
+            self.workspace_root.clone(),
+            self.targets.clone(),
+        )?;
         let bytes = serde_json::to_vec(&canonical).map_err(|err| {
             GuardError::ManifestMismatch(format!("failed to serialize manifest: {err}"))
         })?;

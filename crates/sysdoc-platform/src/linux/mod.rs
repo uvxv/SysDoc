@@ -4,6 +4,7 @@ mod hardware;
 mod logs;
 mod network;
 mod startup;
+mod tuning;
 
 use std::fs::{self, DirBuilder, Metadata, OpenOptions};
 use std::io::{ErrorKind, Write};
@@ -17,15 +18,16 @@ use sysdoc_core::{
     NetworkConnectionsReport, NetworkInspectionProvider, NetworkInterfacesReport,
     PlatformDescriptor, ProcessQuery, ProcessSnapshotReport, StartupKind, StartupListQuery,
     StartupListReport, SystemInfoQuery, SystemInfoReport, SystemInspectionProvider,
+    TuningListReport,
 };
 use sysdoc_guard::{
     AllowlistedRoot, BackupReceipt, DenyZonePolicy, GuardEngine, GuardError, PlatformGuardContext,
-    SafeStartupMutator, VerifiedExecutionToken,
+    SafeStartupMutator, SafeTuningMutator, TuningBackupReceipt, VerifiedExecutionToken,
 };
 
 use crate::common::{build_capabilities, WarmTelemetrySession};
 use crate::keystore_fs::{env_guard_data_dir_override, PlatformFsOps};
-use crate::PlatformStartupOps;
+use crate::{PlatformStartupOps, PlatformTuningOps};
 
 const RESERVED_TMP_PREFIXES: &[&str] = &[
     ".X11-unix",
@@ -137,6 +139,32 @@ impl PlatformGuardContext for LinuxPlatformProvider {
                 category: "user_cache".to_string(),
                 path: base.join("sysdoc"),
             });
+        }
+        roots
+    }
+
+    fn default_dev_cache_allowlist_roots(&self) -> Vec<AllowlistedRoot> {
+        let mut roots = Vec::new();
+        let cache_base = std::env::var_os("XDG_CACHE_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| self.user_home_dir().map(|h| h.join(".cache")));
+        if let Some(base) = cache_base {
+            for sub in ["pip", "npm", "yarn", "uv", "ruff", "mypy", "pytest"] {
+                roots.push(AllowlistedRoot {
+                    category: "dev_cache".to_string(),
+                    path: base.join(sub),
+                });
+            }
+        }
+        if let Some(home) = self.user_home_dir() {
+            let code_base = home.join(".config").join("Code");
+            for sub in ["Cache", "CachedData"] {
+                roots.push(AllowlistedRoot {
+                    category: "dev_cache".to_string(),
+                    path: code_base.join(sub),
+                });
+            }
         }
         roots
     }
@@ -294,6 +322,31 @@ impl NetworkInspectionProvider for LinuxPlatformProvider {
 impl LogsInspectionProvider for LinuxPlatformProvider {
     fn logs_recent(&self, query: &LogsRecentQuery) -> Result<LogsRecentReport, CoreError> {
         logs::collect_linux_logs_recent(self, query)
+    }
+}
+
+impl PlatformTuningOps for LinuxPlatformProvider {
+    fn discover_host_tuning_levers(
+        &self,
+        lock_mode: &str,
+        lock_mode_allows_apply: bool,
+    ) -> Result<TuningListReport, CoreError> {
+        Ok(tuning::discover_linux_tuning_levers(
+            lock_mode,
+            lock_mode_allows_apply,
+        ))
+    }
+
+    fn prepare_host_tuning_backup(
+        &self,
+        engine: &GuardEngine<'_>,
+        token: &VerifiedExecutionToken,
+    ) -> Result<TuningBackupReceipt, GuardError> {
+        tuning::prepare_linux_tuning_backup(engine, token)
+    }
+
+    fn host_tuning_mutator(&self) -> Box<dyn SafeTuningMutator + '_> {
+        Box::new(tuning::LinuxTuningMutator)
     }
 }
 

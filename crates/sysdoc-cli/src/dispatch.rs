@@ -2,19 +2,25 @@
 
 use std::time::Instant;
 
-use sysdoc_core::{CoreError, SkippedApplyItem, StartupApplyReport, StorageApplyReport};
+use sysdoc_core::{
+    CoreError, SkippedApplyItem, StartupApplyReport, StorageApplyReport, TuningApplyReport,
+};
 use sysdoc_guard::{
-    current_epoch_ms, resolve_active_clean_roots, resolve_custom_startup_dir, AuditOutcomeStatus,
-    GuardError, NewAuditRecord, ENV_CUSTOM_CLEAN_ROOTS,
+    current_epoch_ms, resolve_active_clean_roots, resolve_custom_startup_dir,
+    resolve_custom_tuning_dir, AuditOutcomeStatus, GuardError, NewAuditRecord, UserDenyZonesStatus,
+    ENV_CUSTOM_CLEAN_ROOTS,
 };
 use sysdoc_platform::{
-    build_guard_engine, default_keystore, run_startup_apply_with_verified_token,
-    run_startup_backups, run_startup_list, run_startup_preview, run_storage_preview,
-    storage_mutator, PlatformRuntime, StartupOperationError, StoragePreviewError,
+    analyze_bloat_profile, build_guard_engine, default_keystore,
+    run_startup_apply_with_verified_token, run_startup_backups, run_startup_list,
+    run_startup_preview, run_storage_preview, run_tuning_apply_with_verified_token,
+    run_tuning_backups, run_tuning_list, run_tuning_preview, storage_mutator, PlatformRuntime,
+    StartupOperationError, StoragePreviewError, TuningOperationError,
 };
 use sysdoc_protocol::{
     parse_and_validate_bytes, ExitCode, ProtocolErrorCode, ResponseEnvelope, StartupApplyArgs,
-    StorageApplyArgs, ValidatedCommand, ValidatedRequest, ALL_SUPPORTED_COMMANDS, PROTOCOL_VERSION,
+    StorageApplyArgs, TuningApplyArgs, ValidatedCommand, ValidatedRequest, ALL_SUPPORTED_COMMANDS,
+    PROTOCOL_VERSION,
 };
 use tracing::{debug, warn};
 
@@ -91,6 +97,9 @@ pub fn handle_validated_request(
                     caps.feature_flags.storage_tree = true;
                     caps.feature_flags.network_visibility = true;
                     caps.feature_flags.logs_inspection = true;
+                    caps.feature_flags.user_deny_zones = true;
+                    caps.feature_flags.dev_bloat_cleanup = true;
+                    caps.feature_flags.tuning_management = true;
                     caps
                 })
                 .and_then(|data| serde_json::to_value(data).map_err(serialization_err));
@@ -120,10 +129,25 @@ pub fn handle_validated_request(
             )
         }
         ValidatedCommand::StorageAnalyze(query) => {
-            let result = runtime
-                .analyze_storage(&query)
-                .and_then(|data| serde_json::to_value(data).map_err(serialization_err));
-            wrap_core_result(request_id, started, result)
+            if query.profile.is_some() {
+                match analyze_bloat_profile(runtime, &query) {
+                    Ok(report) => {
+                        let result = serde_json::to_value(report).map_err(serialization_err);
+                        wrap_core_result(request_id, started, result)
+                    }
+                    Err(StoragePreviewError::Core(err)) => {
+                        wrap_core_result(request_id, started, Err(err))
+                    }
+                    Err(StoragePreviewError::Guard(err)) => {
+                        wrap_guard_error(request_id, started, err)
+                    }
+                }
+            } else {
+                let result = runtime
+                    .analyze_storage(&query)
+                    .and_then(|data| serde_json::to_value(data).map_err(serialization_err));
+                wrap_core_result(request_id, started, result)
+            }
         }
         ValidatedCommand::GuardStatus(_) => handle_guard_status(runtime, request_id, started),
         ValidatedCommand::AuditVerify(_) => handle_audit_verify(runtime, request_id, started),
@@ -234,6 +258,45 @@ pub fn handle_validated_request(
                 .and_then(|data| serde_json::to_value(data).map_err(serialization_err));
             wrap_core_result(request_id, started, result)
         }
+        ValidatedCommand::TuningList(_) => match run_tuning_list(runtime) {
+            Ok(report) => {
+                let result = serde_json::to_value(report).map_err(serialization_err);
+                wrap_core_result(request_id, started, result)
+            }
+            Err(TuningOperationError::Core(err)) => wrap_core_result(request_id, started, Err(err)),
+            Err(TuningOperationError::Guard(err)) => wrap_guard_error(request_id, started, err),
+        },
+        ValidatedCommand::TuningPreview(query) => {
+            let keystore = default_keystore(runtime);
+            let engine = build_guard_engine(runtime, &keystore);
+            match run_tuning_preview(runtime, &engine, &query) {
+                Ok(report) => {
+                    let result = serde_json::to_value(report).map_err(serialization_err);
+                    wrap_core_result(request_id, started, result)
+                }
+                Err(TuningOperationError::Core(err)) => {
+                    wrap_core_result(request_id, started, Err(err))
+                }
+                Err(TuningOperationError::Guard(err)) => wrap_guard_error(request_id, started, err),
+            }
+        }
+        ValidatedCommand::TuningApply(args) => {
+            handle_tuning_apply(runtime, request_id, args, started)
+        }
+        ValidatedCommand::TuningBackups(query) => {
+            let keystore = default_keystore(runtime);
+            let engine = build_guard_engine(runtime, &keystore);
+            match run_tuning_backups(&engine, &query) {
+                Ok(report) => {
+                    let result = serde_json::to_value(report).map_err(serialization_err);
+                    wrap_core_result(request_id, started, result)
+                }
+                Err(TuningOperationError::Core(err)) => {
+                    wrap_core_result(request_id, started, Err(err))
+                }
+                Err(TuningOperationError::Guard(err)) => wrap_guard_error(request_id, started, err),
+            }
+        }
     }
 }
 
@@ -246,7 +309,7 @@ fn handle_guard_status(
     let engine = build_guard_engine(runtime, &keystore);
     let lock_res = engine.inspect_lock_mode();
     let ks_status = engine.inspect_keystore();
-    let policy = engine.deny_zone_policy();
+    let (policy, user_deny_report) = engine.inspect_deny_zone_policy();
     let deny_summary = policy.summary();
     let audit_report = engine.audit().verify_chain();
 
@@ -291,18 +354,25 @@ fn handle_guard_status(
         }),
     };
 
+    let user_deny_ok = user_deny_report.status != UserDenyZonesStatus::Error;
     let data = serde_json::json!({
         "lock_mode": lock_res.effective_mode.as_str(),
         "lock_mode_source": lock_res.source,
         "config_valid": lock_res.config_valid,
         "config_error": lock_res.config_error,
-        "mutations_permitted": lock_res.config_valid && lock_res.effective_mode.allows_storage_apply(),
+        "mutations_permitted": lock_res.config_valid
+            && user_deny_ok
+            && lock_res.effective_mode.allows_storage_apply(),
         "custom_clean_roots_active": custom_active,
         "custom_clean_roots_error": custom_error,
         "data_dir": engine.guard_dir().to_string_lossy().into_owned(),
         "keystore": ks_status,
         "audit_log": audit_summary,
         "deny_zones": deny_summary,
+        "user_deny_zones": user_deny_report.paths,
+        "user_deny_zones_file": user_deny_report.file_path,
+        "user_deny_zones_status": user_deny_report.status.as_str(),
+        "user_deny_zones_error": user_deny_report.error,
         "allowlisted_clean_roots": clean_roots_val,
     });
 
@@ -393,6 +463,7 @@ fn handle_storage_apply(
     let manifest_sha256 = verified_token.manifest_sha256().to_string();
     let lock_mode = verified_token.lock_mode();
     let custom_active = verified_token.custom_clean_roots_active();
+    let profile_target_id = verified_token.manifest().profile.clone();
 
     let mutator = storage_mutator(runtime);
     let exec = match mutator.apply_storage_cleanup(verified_token) {
@@ -406,7 +477,7 @@ fn handle_storage_apply(
                 custom_clean_roots_active: custom_active,
                 token_id: Some(token_id),
                 manifest_sha256: Some(manifest_sha256),
-                target_id: None,
+                target_id: profile_target_id,
                 backup_id: None,
                 targets_attempted: 0,
                 targets_deleted: 0,
@@ -438,7 +509,7 @@ fn handle_storage_apply(
         custom_clean_roots_active: custom_active,
         token_id: Some(token_id.clone()),
         manifest_sha256: Some(manifest_sha256.clone()),
-        target_id: None,
+        target_id: profile_target_id,
         backup_id: None,
         targets_attempted: exec.targets_attempted,
         targets_deleted: exec.targets_deleted,
@@ -485,7 +556,18 @@ fn handle_startup_apply(
 ) -> (ResponseEnvelope, ExitCode) {
     let keystore = default_keystore(runtime);
     let engine = build_guard_engine(runtime, &keystore);
-    let policy = engine.deny_zone_policy();
+    let policy = match engine.deny_zone_policy_strict() {
+        Ok(pol) => pol,
+        Err(guard_err) => {
+            engine.record_denied_attempt(
+                &request_id,
+                "startup.apply",
+                None,
+                Some(args.manifest_sha256),
+            );
+            return wrap_guard_error(request_id, started, guard_err);
+        }
+    };
 
     let sandbox_active = match resolve_custom_startup_dir(runtime, &policy) {
         Ok(opt) => opt.is_some(),
@@ -580,6 +662,134 @@ fn handle_startup_apply(
         location: exec.location,
         previous_state: exec.previous_state,
         resulting_state: exec.resulting_state,
+        backup_id: exec.backup_id,
+        backup_path: exec.backup_path,
+        backup_verified: true,
+        post_check_verified: exec.post_check_verified,
+        status: "applied".to_string(),
+        audit_sequence: audit_entry.sequence,
+        audit_entry_hash: audit_entry.entry_hash,
+    };
+
+    let result = serde_json::to_value(report).map_err(serialization_err);
+    wrap_core_result(request_id, started, result)
+}
+
+fn handle_tuning_apply(
+    runtime: &dyn PlatformRuntime,
+    request_id: String,
+    args: TuningApplyArgs,
+    started: Instant,
+) -> (ResponseEnvelope, ExitCode) {
+    let keystore = default_keystore(runtime);
+    let engine = build_guard_engine(runtime, &keystore);
+    let policy = match engine.deny_zone_policy_strict() {
+        Ok(pol) => pol,
+        Err(guard_err) => {
+            engine.record_denied_attempt(
+                &request_id,
+                "tuning.apply",
+                None,
+                Some(args.manifest_sha256),
+            );
+            return wrap_guard_error(request_id, started, guard_err);
+        }
+    };
+
+    let sandbox_active = match resolve_custom_tuning_dir(runtime, &policy) {
+        Ok(opt) => opt.is_some(),
+        Err(guard_err) => return wrap_guard_error(request_id, started, guard_err),
+    };
+
+    let verified_token = match engine.verify_and_mint_tuning_execution_token(
+        &args.approval_token,
+        &args.manifest_sha256,
+        args.confirm,
+        sandbox_active,
+    ) {
+        Ok(tok) => tok,
+        Err(guard_err) => {
+            let code = ProtocolErrorCode::from(&guard_err);
+            if !matches!(
+                code,
+                ProtocolErrorCode::AuditChainCorrupted | ProtocolErrorCode::AuditWriteFailed
+            ) {
+                engine.record_denied_attempt(
+                    &request_id,
+                    "tuning.apply",
+                    None,
+                    Some(args.manifest_sha256),
+                );
+            }
+            return wrap_guard_error(request_id, started, guard_err);
+        }
+    };
+
+    let token_id = verified_token.token_id().to_string();
+    let manifest_sha256 = verified_token.manifest_sha256().to_string();
+    let lock_mode = verified_token.lock_mode();
+    let operation = verified_token.operation().to_string();
+    let (action, target_lever_id) = match verified_token.tuning_manifest() {
+        Ok(m) => (m.action, m.lever_id.clone()),
+        Err(guard_err) => return wrap_guard_error(request_id, started, guard_err),
+    };
+
+    let (exec, resolved_sandbox_active) =
+        match run_tuning_apply_with_verified_token(runtime, &engine, verified_token) {
+            Ok(pair) => pair,
+            Err(guard_err) => {
+                let _ = engine.audit().append_entry(NewAuditRecord {
+                    timestamp_epoch_ms: current_epoch_ms(),
+                    request_id: request_id.clone(),
+                    operation,
+                    lock_mode,
+                    custom_clean_roots_active: sandbox_active,
+                    token_id: Some(token_id),
+                    manifest_sha256: Some(manifest_sha256),
+                    target_id: Some(target_lever_id),
+                    backup_id: None,
+                    targets_attempted: 1,
+                    targets_deleted: 0,
+                    targets_skipped: 0,
+                    bytes_reclaimed: 0,
+                    status: AuditOutcomeStatus::Failed,
+                });
+                return wrap_guard_error(request_id, started, guard_err);
+            }
+        };
+
+    let audit_entry = match engine.audit().append_entry(NewAuditRecord {
+        timestamp_epoch_ms: current_epoch_ms(),
+        request_id: request_id.clone(),
+        operation,
+        lock_mode,
+        custom_clean_roots_active: resolved_sandbox_active,
+        token_id: Some(token_id.clone()),
+        manifest_sha256: Some(manifest_sha256.clone()),
+        target_id: Some(exec.lever_id.clone()),
+        backup_id: Some(exec.backup_id.clone()),
+        targets_attempted: 1,
+        targets_deleted: 1,
+        targets_skipped: 0,
+        bytes_reclaimed: 0,
+        status: AuditOutcomeStatus::Applied,
+    }) {
+        Ok(entry) => entry,
+        Err(audit_err) => return wrap_guard_error(request_id, started, audit_err),
+    };
+
+    let report = TuningApplyReport {
+        action,
+        lock_mode: lock_mode.as_str().to_string(),
+        sandbox_active: resolved_sandbox_active,
+        token_id,
+        manifest_sha256,
+        lever_id: exec.lever_id,
+        kind: exec.kind,
+        backend: exec.backend,
+        previous_value_id: exec.previous_value_id,
+        resulting_value_id: exec.resulting_value_id,
+        resulting_label: exec.resulting_label,
         backup_id: exec.backup_id,
         backup_path: exec.backup_path,
         backup_verified: true,

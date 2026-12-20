@@ -6,7 +6,7 @@ use crate::models::{
     LogsRecentQuery, LogsRecentReport, NetworkConnectionsQuery, NetworkConnectionsReport,
     NetworkInterfacesReport, ProcessQuery, ProcessSnapshotReport, StartupListQuery,
     StartupListReport, StorageAnalyzeQuery, StorageAnalyzeReport, StorageTreeQuery,
-    StorageTreeReport, SystemInfoQuery, SystemInfoReport,
+    StorageTreeReport, SystemInfoQuery, SystemInfoReport, TuningListReport,
 };
 
 /// Contract implemented by OS-specific inspection backends in `sysdoc-platform`.
@@ -78,4 +78,10 @@ pub trait NetworkInspectionProvider: Send + Sync {
 pub trait LogsInspectionProvider: Send + Sync {
     /// Collects bounded recent OS error/boot events and crash dump metadata without elevation.
     fn logs_recent(&self, query: &LogsRecentQuery) -> Result<LogsRecentReport, CoreError>;
+}
+
+/// Read-only discovery trait for reversible tuning levers (`tuning.list`).
+pub trait TuningInspectionProvider: Send + Sync {
+    /// Discovers unprivileged reversible tuning levers and active values without mutating OS state.
+    fn list_tuning_levers(&self) -> Result<TuningListReport, CoreError>;
 }

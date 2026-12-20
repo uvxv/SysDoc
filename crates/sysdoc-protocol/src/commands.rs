@@ -4,17 +4,18 @@ use serde::{Deserialize, Serialize};
 use sysdoc_core::{
     LogSeverityFilter, LogsRecentQuery, NetworkConnectionsQuery, ProcessQuery, ProcessSortField,
     StartupAction, StartupBackupsQuery, StartupListQuery, StartupPreviewQuery, StorageAnalyzeQuery,
-    StoragePreviewQuery, StorageTreeQuery, SystemInfoQuery, DEFAULT_ANALYZE_MAX_DEPTH,
-    DEFAULT_ANALYZE_MAX_ENTRIES, DEFAULT_ANALYZE_TOP_N, DEFAULT_AUDIT_LIST_LIMIT,
-    DEFAULT_CONNECTIONS_LIMIT, DEFAULT_LOGS_RECENT_LIMIT, DEFAULT_LOGS_SINCE_HOURS,
-    DEFAULT_MAX_DUPLICATE_GROUPS, DEFAULT_MIN_DUPLICATE_BYTES, DEFAULT_PREVIEW_MAX_CANDIDATES,
-    DEFAULT_PREVIEW_MIN_AGE_SECONDS, DEFAULT_PROCESS_LIMIT, DEFAULT_STARTUP_BACKUPS_LIMIT,
-    DEFAULT_TREE_MAX_DEPTH, DEFAULT_TREE_MAX_ENTRIES, DEFAULT_TREE_TOP_DIRS,
-    DEFAULT_TREE_TOP_FILES,
+    StoragePreviewQuery, StorageTreeQuery, SystemInfoQuery, TuningAction, TuningBackupsQuery,
+    TuningPreviewQuery, DEFAULT_ANALYZE_MAX_DEPTH, DEFAULT_ANALYZE_MAX_ENTRIES,
+    DEFAULT_ANALYZE_TOP_N, DEFAULT_AUDIT_LIST_LIMIT, DEFAULT_CONNECTIONS_LIMIT,
+    DEFAULT_LOGS_RECENT_LIMIT, DEFAULT_LOGS_SINCE_HOURS, DEFAULT_MAX_DUPLICATE_GROUPS,
+    DEFAULT_MIN_DUPLICATE_BYTES, DEFAULT_PREVIEW_MAX_CANDIDATES, DEFAULT_PREVIEW_MIN_AGE_SECONDS,
+    DEFAULT_PROCESS_LIMIT, DEFAULT_STARTUP_BACKUPS_LIMIT, DEFAULT_TREE_MAX_DEPTH,
+    DEFAULT_TREE_MAX_ENTRIES, DEFAULT_TREE_TOP_DIRS, DEFAULT_TREE_TOP_FILES,
+    DEFAULT_TUNING_BACKUPS_LIMIT,
 };
 use sysdoc_guard::{ManifestTarget, DEFAULT_TOKEN_TTL_SECONDS};
 
-/// Canonical list of all Protocol v1 commands supported by the engine (21 commands).
+/// Canonical list of all Protocol v1 commands supported by the engine (25 commands).
 pub const ALL_SUPPORTED_COMMANDS: &[&str] = &[
     "capabilities",
     "system.info",
@@ -37,6 +38,10 @@ pub const ALL_SUPPORTED_COMMANDS: &[&str] = &[
     "network.interfaces",
     "network.connections",
     "logs.recent",
+    "tuning.list",
+    "tuning.preview",
+    "tuning.apply",
+    "tuning.backups",
 ];
 
 /// Arguments for the `capabilities` command (`{}`).
@@ -159,6 +164,8 @@ pub struct StorageAnalyzeArgs {
     pub top_n: u32,
     #[serde(default = "default_max_entries")]
     pub max_entries: u32,
+    #[serde(default)]
+    pub profile: Option<String>,
 }
 
 impl Default for StorageAnalyzeArgs {
@@ -168,6 +175,7 @@ impl Default for StorageAnalyzeArgs {
             max_depth: DEFAULT_ANALYZE_MAX_DEPTH,
             top_n: DEFAULT_ANALYZE_TOP_N,
             max_entries: DEFAULT_ANALYZE_MAX_ENTRIES,
+            profile: None,
         }
     }
 }
@@ -179,6 +187,7 @@ impl From<StorageAnalyzeArgs> for StorageAnalyzeQuery {
             max_depth: args.max_depth,
             top_n: args.top_n,
             max_entries: args.max_entries,
+            profile: args.profile,
         }
     }
 }
@@ -195,6 +204,10 @@ pub struct StoragePreviewArgs {
     pub max_candidates: u32,
     #[serde(default = "default_ttl_seconds")]
     pub ttl_seconds: u64,
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub root_path: Option<String>,
 }
 
 impl Default for StoragePreviewArgs {
@@ -204,6 +217,8 @@ impl Default for StoragePreviewArgs {
             min_age_seconds: DEFAULT_PREVIEW_MIN_AGE_SECONDS,
             max_candidates: DEFAULT_PREVIEW_MAX_CANDIDATES,
             ttl_seconds: DEFAULT_TOKEN_TTL_SECONDS,
+            profile: None,
+            root_path: None,
         }
     }
 }
@@ -215,6 +230,8 @@ impl From<StoragePreviewArgs> for StoragePreviewQuery {
             min_age_seconds: args.min_age_seconds,
             max_candidates: args.max_candidates,
             ttl_seconds: args.ttl_seconds,
+            profile: args.profile,
+            root_path: args.root_path,
         }
     }
 }
@@ -429,6 +446,76 @@ impl Default for LogsRecentArgs {
     }
 }
 
+/// Arguments for `tuning.list` (`{}`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TuningListArgs {}
+
+/// Arguments for `tuning.preview`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TuningPreviewArgs {
+    pub action: TuningAction,
+    #[serde(default)]
+    pub lever_id: Option<String>,
+    #[serde(default)]
+    pub target_value_id: Option<String>,
+    #[serde(default)]
+    pub backup_id: Option<String>,
+    #[serde(default = "default_ttl_seconds")]
+    pub ttl_seconds: u64,
+}
+
+impl From<TuningPreviewArgs> for TuningPreviewQuery {
+    fn from(args: TuningPreviewArgs) -> Self {
+        Self {
+            action: args.action,
+            lever_id: args.lever_id,
+            target_value_id: args.target_value_id,
+            backup_id: args.backup_id,
+            ttl_seconds: args.ttl_seconds,
+        }
+    }
+}
+
+/// Arguments for `tuning.apply`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TuningApplyArgs {
+    pub approval_token: String,
+    pub manifest_sha256: String,
+    #[serde(default = "default_true")]
+    pub confirm: bool,
+}
+
+/// Arguments for `tuning.backups`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TuningBackupsArgs {
+    #[serde(default = "default_tuning_backups_limit")]
+    pub limit: u32,
+    #[serde(default)]
+    pub lever_id: Option<String>,
+}
+
+impl Default for TuningBackupsArgs {
+    fn default() -> Self {
+        Self {
+            limit: DEFAULT_TUNING_BACKUPS_LIMIT,
+            lever_id: None,
+        }
+    }
+}
+
+impl From<TuningBackupsArgs> for TuningBackupsQuery {
+    fn from(args: TuningBackupsArgs) -> Self {
+        Self {
+            limit: args.limit,
+            lever_id: args.lever_id,
+        }
+    }
+}
+
 /// Validated Protocol v1 command ready for execution.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ValidatedCommand {
@@ -453,6 +540,10 @@ pub enum ValidatedCommand {
     NetworkInterfaces(NetworkInterfacesArgs),
     NetworkConnections(NetworkConnectionsQuery),
     LogsRecent(LogsRecentQuery),
+    TuningList(TuningListArgs),
+    TuningPreview(TuningPreviewQuery),
+    TuningApply(TuningApplyArgs),
+    TuningBackups(TuningBackupsQuery),
 }
 
 /// Validated request carrying correlation metadata and typed command query.
@@ -536,4 +627,8 @@ const fn default_logs_limit() -> u32 {
 
 const fn default_logs_since_hours() -> u32 {
     DEFAULT_LOGS_SINCE_HOURS
+}
+
+const fn default_tuning_backups_limit() -> u32 {
+    DEFAULT_TUNING_BACKUPS_LIMIT
 }

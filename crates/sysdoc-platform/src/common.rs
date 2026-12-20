@@ -477,6 +477,10 @@ pub fn build_capabilities(
             "network.interfaces".to_string(),
             "network.connections".to_string(),
             "logs.recent".to_string(),
+            "tuning.list".to_string(),
+            "tuning.preview".to_string(),
+            "tuning.apply".to_string(),
+            "tuning.backups".to_string(),
         ],
         feature_flags: FeatureFlags {
             system_info: true,
@@ -492,6 +496,9 @@ pub fn build_capabilities(
             storage_tree: true,
             network_visibility: true,
             logs_inspection: true,
+            user_deny_zones: true,
+            dev_bloat_cleanup: true,
+            tuning_management: true,
         },
         requires_elevation: false,
     }

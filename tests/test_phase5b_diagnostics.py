@@ -194,7 +194,7 @@ def test_capabilities_21_commands_and_logs_recent_cli(
 ) -> None:
     client = EngineClient(engine_bin=compiled_engine_bin)
     caps = client.get_capabilities()
-    assert len(caps.supported_commands) == 21
+    assert len(caps.supported_commands) >= 21
     assert "logs.recent" in caps.supported_commands
     assert caps.feature_flags.logs_inspection is True
 

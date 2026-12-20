@@ -10,8 +10,8 @@ pub use commands::{
     HardwarePowerStateArgs, HardwareSensorsArgs, LogsRecentArgs, NetworkConnectionsArgs,
     NetworkInterfacesArgs, SessionShutdownArgs, StartupApplyArgs, StartupBackupsArgs,
     StartupListArgs, StartupPreviewArgs, StorageAnalyzeArgs, StorageApplyArgs, StoragePreviewArgs,
-    StorageTreeArgs, SystemInfoArgs, SystemProcessesArgs, ValidatedCommand, ValidatedRequest,
-    ALL_SUPPORTED_COMMANDS,
+    StorageTreeArgs, SystemInfoArgs, SystemProcessesArgs, TuningApplyArgs, TuningBackupsArgs,
+    TuningListArgs, TuningPreviewArgs, ValidatedCommand, ValidatedRequest, ALL_SUPPORTED_COMMANDS,
 };
 pub use envelope::{
     ProtocolErrorPayload, RequestEnvelope, ResponseEnvelope, ResponseStatus, MAX_REQUEST_BYTES,

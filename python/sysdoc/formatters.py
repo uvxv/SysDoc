@@ -2,17 +2,27 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from sysdoc.baseline.capture import BaselineCaptureReceipt
     from sysdoc.baseline.diff import BaselineDiffReport
     from sysdoc.bundle.exporter import BundleExportReceipt, BundleVerifyReport
-    from sysdoc.diagnostics.models import DiagnosticsAnalysisReport, TraceRecordReceipt
+    from sysdoc.diagnostics.models import (
+        DiagnosticsAnalysisReport,
+        TraceComparisonReport,
+        TraceRecordReceipt,
+    )
     from sysdoc.projects.profiles import ProjectProfile
     from sysdoc.projects.scaffold import ScaffoldResult
     from sysdoc.projects.toolchain import EnvCheckReport
     from sysdoc.reports.generator import ReportWriteReceipt
+    from sysdoc.tuning.startup_sets import (
+        StartupSetApplyResult,
+        StartupSetPreviewReport,
+        StartupSetRestoreResult,
+    )
 
 from sysdoc.protocol import (
     AuditListData,
@@ -37,6 +47,10 @@ from sysdoc.protocol import (
     StorageTreeNodeData,
     SystemInfoData,
     SystemProcessesData,
+    TuningApplyData,
+    TuningBackupsData,
+    TuningListData,
+    TuningPreviewData,
 )
 
 
@@ -236,6 +250,20 @@ def format_guard_status(status: GuardStatusData) -> str:
         lines.append(f"Config Error      : {status.config_error}")
     if status.custom_clean_roots_error:
         lines.append(f"Clean Root Error  : {status.custom_clean_roots_error}")
+    lines.append(
+        f"User Deny Zones   : {status.user_deny_zones_status} "
+        f"({len(status.user_deny_zones)} active)"
+    )
+    if status.user_deny_zones_file:
+        lines.append(f"Deny Zones File   : {status.user_deny_zones_file}")
+    if status.user_deny_zones_error:
+        lines.append(f"User Deny Error   : {status.user_deny_zones_error}")
+    if status.user_deny_zones:
+        lines.append("")
+        lines.append("User-Defined Deny Zones")
+        lines.append("-----------------------")
+        for dz in status.user_deny_zones:
+            lines.append(f"- {dz}")
     lines.append("")
     lines.append("Allowlisted Clean Roots")
     lines.append("-----------------------")
@@ -286,7 +314,7 @@ def format_audit_list(report: AuditListData) -> str:
             extra += f"  target={entry.target_id}"
         if entry.backup_id:
             extra += f"  backup={entry.backup_id}"
-        if entry.operation.startswith("startup."):
+        if entry.operation.startswith(("startup.", "tuning.")):
             metrics = f"applied={entry.targets_deleted}/{entry.targets_attempted}"
         else:
             metrics = (
@@ -306,14 +334,36 @@ def format_storage_analyze(report: StorageAnalyzeData) -> str:
         "Storage Usage Analysis",
         "======================",
         f"Root Path        : {report.root_path}",
-        f"Total Size       : {format_bytes(report.total_bytes)}",
-        f"Files / Dirs     : {report.total_files} files / {report.total_directories} directories",
-        f"Symlinks Skipped : {report.total_symlinks_skipped}",
-        f"Permission Denied: {report.permission_denied_count}",
-        f"Truncated        : {'yes' if report.truncated else 'no'}",
     ]
+    if report.profile:
+        lines.append(f"Bloat Profile    : {report.profile}")
+    lines.extend(
+        [
+            f"Total Size       : {format_bytes(report.total_bytes)}",
+            (
+                f"Files / Dirs     : {report.total_files} files / "
+                f"{report.total_directories} directories"
+            ),
+            f"Symlinks Skipped : {report.total_symlinks_skipped}",
+            f"Permission Denied: {report.permission_denied_count}",
+            f"Truncated        : {'yes' if report.truncated else 'no'}",
+        ]
+    )
     if report.truncation_reasons:
         lines.append(f"Truncation Why   : {', '.join(report.truncation_reasons)}")
+
+    if report.matched_artifacts:
+        lines.append("")
+        lines.append("Matched Bloat Artifacts")
+        lines.append("-----------------------")
+        for art in report.matched_artifacts:
+            marker_note = (
+                f" [verified: {art.verification_marker}]" if art.verification_marker else ""
+            )
+            lines.append(
+                f"{format_bytes(art.size_bytes):>12}  ({art.file_count} files)  "
+                f"[{art.category}/{art.artifact_kind}]  {art.path}{marker_note}"
+            )
 
     lines.append("")
     lines.append("Largest Directories")
@@ -343,20 +393,37 @@ def format_storage_preview(preview: StoragePreviewData) -> str:
         f"Lock Mode         : {preview.lock_mode}",
         f"Apply Permitted   : {'yes' if preview.lock_mode_allows_apply else 'no'}",
         f"Custom Roots      : {'yes' if preview.custom_clean_roots_active else 'no'}",
-        f"Candidates Found  : {preview.total_candidates}",
-        f"Reclaimable Space : {format_bytes(preview.estimated_reclaimable_bytes)}",
-        f"Truncated         : {'yes' if preview.truncated else 'no'}",
-        (
-            f"Skipped Summary   : total={preview.skipped.total_skipped} "
-            f"(recent/in-use={preview.skipped.in_use_or_recent}, "
-            f"symlink={preview.skipped.symlink_skipped}, "
-            f"perm={preview.skipped.permission_denied}, "
-            f"deny_zone={preview.skipped.deny_zone})"
-        ),
-        f"Manifest SHA-256  : {preview.manifest_sha256}",
-        f"Approval Token    : {preview.approval_token}",
-        f"Expires Epoch ms  : {preview.expires_at_epoch_ms}",
     ]
+    if preview.profile:
+        lines.append(f"Bloat Profile     : {preview.profile}")
+    if preview.workspace_root:
+        lines.append(f"Workspace Root    : {preview.workspace_root}")
+    lines.extend(
+        [
+            f"Candidates Found  : {preview.total_candidates}",
+            f"Reclaimable Space : {format_bytes(preview.estimated_reclaimable_bytes)}",
+            f"Truncated         : {'yes' if preview.truncated else 'no'}",
+            (
+                f"Skipped Summary   : total={preview.skipped.total_skipped} "
+                f"(recent/in-use={preview.skipped.in_use_or_recent}, "
+                f"symlink={preview.skipped.symlink_skipped}, "
+                f"perm={preview.skipped.permission_denied}, "
+                f"deny_zone={preview.skipped.deny_zone})"
+            ),
+            f"Manifest SHA-256  : {preview.manifest_sha256}",
+            f"Approval Token    : {preview.approval_token}",
+            f"Expires Epoch ms  : {preview.expires_at_epoch_ms}",
+        ]
+    )
+    if preview.matched_artifacts:
+        lines.append("")
+        lines.append("Matched Bloat Artifacts")
+        lines.append("-----------------------")
+        for art in preview.matched_artifacts[:25]:
+            lines.append(
+                f"{format_bytes(art.size_bytes):>12}  ({art.file_count} files)  "
+                f"[{art.category}/{art.artifact_kind}]  {art.path}"
+            )
     if preview.candidates:
         lines.append("")
         lines.append("Candidate Sample (up to 25)")
@@ -1176,4 +1243,318 @@ def format_bundle_verify_report(report: BundleVerifyReport) -> str:
     ]
     if report.failure_reason:
         lines.append(f"Failure Reason : {report.failure_reason}")
+    return "\n".join(lines)
+
+
+def format_guard_deny_zones(report: dict[str, Any]) -> str:
+    """Render `sysdoc guard deny-zones {list,add,remove}` outcomes."""
+    action = report.get("action")
+    lines = [
+        "SysDoc User-Defined Deny Zones",
+        "==============================",
+        f"Config File : {report.get('file_path', '')}",
+    ]
+    if action in ("added", "already_present", "removed"):
+        lines.append(f"Action      : {action} ({report.get('path', '')})")
+    else:
+        lines.append(f"Status      : {report.get('user_deny_zones_status', 'none')}")
+        if report.get("user_deny_zones_error"):
+            lines.append(f"Error       : {report['user_deny_zones_error']}")
+
+    zones = report.get("user_deny_zones", [])
+    lines.append(f"Active Zones: {len(zones)}")
+    if not zones:
+        lines.append(
+            "No user-defined deny zones configured (built-in DenyZonePolicy floor active)."
+        )
+    else:
+        for z in zones:
+            lines.append(f"- {z}")
+    return "\n".join(lines)
+
+
+def format_bloat_profiles(profiles: Sequence[dict[str, Any]]) -> str:
+    """Render built-in developer bloat cleanup profiles."""
+    lines = [
+        "Developer Bloat Cleanup Profiles",
+        "================================",
+    ]
+    for prof in profiles:
+        scope = (
+            "workspace root required"
+            if prof.get("requires_workspace_root")
+            else "allowlisted user cache roots only (root_path forbidden)"
+        )
+        lines.extend(
+            [
+                f"[{prof['name']}] ({scope})",
+                f"  Targets     : {prof['description']}",
+                f"  Verification: {prof['verification_rule']}",
+            ]
+        )
+    return "\n".join(lines)
+
+
+def format_diag_compare(report: TraceComparisonReport) -> str:
+    """Render controlled A/B workload trace comparison report with cited evidence."""
+    env_badge = "VALID" if report.environment_valid else "MISMATCH / INVALID"
+    lines = [
+        f"Controlled A/B Workload Comparison [{report.verdict.upper()}]",
+        "=" * 88,
+        f"Verdict           : {report.verdict}",
+        f"Reason            : {report.verdict_reason}",
+        f"Environment Check : {env_badge}",
+        (
+            f"Baseline (A)      : {report.baseline_trace_id} "
+            f"({report.baseline_sample_count} samples @ {report.baseline_started_at_iso}) "
+            f"[{report.baseline_path}]"
+        ),
+        (
+            f"Candidate (B)     : {report.candidate_trace_id} "
+            f"({report.candidate_sample_count} samples @ {report.candidate_started_at_iso}) "
+            f"[{report.candidate_path}]"
+        ),
+        "",
+        "Environmental Validity Checks",
+        "-----------------------------",
+    ]
+    for chk in report.validity_checks:
+        lines.append(f"  [{chk.status.upper():<11}] {chk.check_id}: {chk.summary}")
+
+    if report.external_metric is not None:
+        ext = report.external_metric
+        pct_str = f" ({ext.delta_percent:+.2f}%)" if ext.delta_percent is not None else " (n/a %)"
+        lines.extend(
+            [
+                "",
+                "External Benchmark Metric",
+                "-------------------------",
+                (
+                    f"  [{ext.outcome.upper():<13}] {ext.label} ({ext.polarity}): "
+                    f"{ext.baseline_value} -> {ext.candidate_value} "
+                    f"(delta={ext.delta_abs}{pct_str})"
+                ),
+            ]
+        )
+
+    lines.extend(
+        [
+            "",
+            "Telemetry Metric Deltas",
+            "-----------------------",
+        ]
+    )
+    for m in report.metrics:
+        if m.baseline_value is None or m.candidate_value is None:
+            note_sfx = f" ({m.note})" if m.note else ""
+            lines.append(f"  [{m.outcome.upper():<17}] {m.label}: unavailable{note_sfx}")
+            continue
+        pct_str = f" ({m.delta_percent:+.2f}%)" if m.delta_percent is not None else ""
+        ts_str = ""
+        if m.baseline_timestamp_iso and m.candidate_timestamp_iso:
+            ts_str = f" [A@{m.baseline_timestamp_iso} vs B@{m.candidate_timestamp_iso}]"
+        lines.append(
+            f"  [{m.outcome.upper():<17}] {m.label} ({m.unit}): "
+            f"{m.baseline_value} -> {m.candidate_value} (delta={m.delta_abs}{pct_str}){ts_str}"
+        )
+
+    if report.availability_notes:
+        lines.extend(
+            [
+                "",
+                "Availability Notes",
+                "------------------",
+            ]
+        )
+        for note in report.availability_notes:
+            lines.append(f"- {note}")
+
+    return "\n".join(lines)
+
+
+def format_tuning_list(report: TuningListData) -> str:
+    """Render reversible unprivileged OS/sandbox tuning levers."""
+    sandbox_tag = " [SANDBOX]" if report.sandbox_active else ""
+    apply_note = "yes" if report.lock_mode_allows_apply else "no (requires elevated_maintenance)"
+    lines = [
+        (
+            f"Reversible Tuning Levers{sandbox_tag} "
+            f"({report.modifiable_count} of {report.total_count} modifiable)"
+        ),
+        "=" * 88,
+        f"Lock Mode       : {report.lock_mode} (apply permitted: {apply_note})",
+    ]
+    if not report.levers:
+        lines.append("No tuning levers discovered.")
+    else:
+        for lv in report.levers:
+            mod_str = (
+                "modifiable"
+                if lv.modifiable
+                else f"read-only ({lv.unmodifiable_reason or 'restricted'})"
+            )
+            cur_disp = (
+                f"{lv.current_value_id} ({lv.current_label})"
+                if lv.current_value_id and lv.current_label
+                else (lv.current_value_id or lv.current_label or "unavailable")
+            )
+            lines.extend(
+                [
+                    "",
+                    f"[{lv.lever_id}] {lv.title}  ({lv.backend} | {mod_str})",
+                    f"  Current : {cur_disp}",
+                ]
+            )
+            if lv.options:
+                lines.append("  Options :")
+                for opt in lv.options:
+                    mark = "*" if opt.is_active else " "
+                    lines.append(f"    {mark} {opt.value_id} — {opt.label}")
+
+    _append_availability_notes(lines, report.availability_notes)
+    return "\n".join(lines)
+
+
+def format_tuning_preview(preview: TuningPreviewData) -> str:
+    """Render dry-run reversible tuning mutation preview and `sd2.` approval token."""
+    cur_disp = (
+        f"{preview.current_value_id} ({preview.current_label})"
+        if preview.current_value_id and preview.current_label
+        else (preview.current_value_id or "unknown")
+    )
+    prop_disp = f"{preview.proposed_value_id} ({preview.proposed_label})"
+    apply_note = "yes" if preview.lock_mode_allows_apply else "no (requires elevated_maintenance)"
+    backup_note = "yes" if preview.will_create_backup else "no (restoring verified backup)"
+    lines = [
+        f"Reversible Tuning Preview ({preview.action.upper()} - Dry-Run)",
+        "=" * 58,
+        f"Lever ID          : {preview.lever_id} ({preview.kind})",
+        f"Backend           : {preview.backend}",
+        f"Transition        : {cur_disp} -> {prop_disp}",
+        f"Lock Mode         : {preview.lock_mode}",
+        f"Apply Permitted   : {apply_note}",
+        f"Sandbox Active    : {'yes' if preview.sandbox_active else 'no'}",
+        f"Backup Before Edit: {backup_note}",
+    ]
+    if preview.backup_id:
+        lines.append(f"Source Backup ID  : {preview.backup_id}")
+    lines.extend(
+        [
+            f"Summary           : {preview.diff_summary}",
+            f"Manifest SHA-256  : {preview.manifest_sha256}",
+            f"Approval Token    : {preview.approval_token}",
+            f"Expires Epoch ms  : {preview.expires_at_epoch_ms}",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def format_tuning_apply(result: TuningApplyData) -> str:
+    """Render reversible tuning execution outcome, backup receipt, and audit hash linkage."""
+    prev_val = result.previous_value_id or "unknown"
+    lines = [
+        f"Reversible Tuning Applied ({result.action.upper()})",
+        "=" * 48,
+        f"Status             : {result.status}",
+        f"Lever ID           : {result.lever_id} ({result.backend})",
+        (
+            f"Transition         : {prev_val} -> {result.resulting_value_id} "
+            f"({result.resulting_label})"
+        ),
+        f"Lock Mode          : {result.lock_mode}",
+        f"Backup ID          : {result.backup_id}",
+        f"Backup Path        : {result.backup_path}",
+        f"Backup Verified    : {'yes' if result.backup_verified else 'NO'}",
+        f"Post-Check Verified: {'yes' if result.post_check_verified else 'NO'}",
+        f"Audit Sequence     : {result.audit_sequence}",
+        f"Audit Entry Hash   : {result.audit_entry_hash}",
+    ]
+    return "\n".join(lines)
+
+
+def format_tuning_backups(report: TuningBackupsData) -> str:
+    """Render authenticated reversible tuning backup snapshots and HMAC/SHA-256 status."""
+    lines = [
+        f"Tuning Backups (showing {report.returned_backups} of {report.total_backups})",
+        f"Directory: {report.backups_dir}",
+        "=" * 88,
+    ]
+    if not report.backups:
+        lines.append("No tuning backups recorded yet.")
+        return "\n".join(lines)
+
+    for item in report.backups:
+        integrity = "VALID" if item.checksum_valid else "CORRUPT"
+        lines.append(
+            f"[{item.backup_id}] {integrity:<7}  lever={item.lever_id}  "
+            f"backend={item.backend}  orig={item.original_value_id} ({item.original_label})"
+        )
+        if item.corrupt_reason:
+            lines.append(f"  Error: {item.corrupt_reason}")
+    return "\n".join(lines)
+
+
+def format_startup_set_preview(report: StartupSetPreviewReport) -> str:
+    """Render batch startup-set dry-run preview."""
+    apply_note = "yes" if report.lock_mode_allows_apply else "no (requires elevated_maintenance)"
+    lines = [
+        f"Startup Set Preview ({report.action.upper()} - {report.entry_count} entry/entries)",
+        "=" * 78,
+        f"Lock Mode       : {report.lock_mode} (apply permitted: {apply_note})",
+        f"Sandbox Active  : {'yes' if report.sandbox_active else 'no'}",
+        "",
+    ]
+    for item in report.items:
+        cur = item.current_state or "absent"
+        lines.append(
+            f"- [{item.entry_id}] {item.name}: {cur} -> {item.proposed_state} ({item.location})"
+        )
+    return "\n".join(lines)
+
+
+def format_startup_set_apply(result: StartupSetApplyResult) -> str:
+    """Render startup-set apply receipt (including partial-failure rollback receipts)."""
+    lines = [
+        f"Startup Set Apply Receipt [{result.status.upper()}]",
+        "=" * 78,
+        f"Action          : {result.action}",
+        f"Applied Entries : {result.applied_count} / {len(result.requested_entry_ids)}",
+        f"Receipt Path    : {result.output_path}",
+        f"Payload SHA-256 : {result.payload_sha256}",
+    ]
+    if result.failed_entry_id:
+        err_msg = (
+            result.failure_error.get("message", "unknown failure")
+            if isinstance(result.failure_error, dict)
+            else "unknown failure"
+        )
+        lines.append(f"Failed Entry    : {result.failed_entry_id} ({err_msg})")
+    if result.applied_entries:
+        lines.append("")
+        lines.append("Backed-Up Applied Entries")
+        lines.append("-------------------------")
+        for item in result.applied_entries:
+            prev = item.previous_state or "absent"
+            lines.append(
+                f"- [{item.entry_id}] {item.name}: {prev} -> {item.resulting_state}  "
+                f"backup={item.backup_id}  audit_seq={item.audit_sequence}"
+            )
+    return "\n".join(lines)
+
+
+def format_startup_set_restore(result: StartupSetRestoreResult) -> str:
+    """Render startup-set batch rollback summary."""
+    lines = [
+        f"Startup Set Restored ({result.restored_count} entry/entries)",
+        "=" * 78,
+        f"Source Receipt  : {result.source_receipt_path} (status={result.source_receipt_status})",
+        f"Receipt SHA-256 : {result.source_receipt_sha256}",
+        "",
+    ]
+    for item in result.restored_entries:
+        prev = item.previous_state or "absent"
+        lines.append(
+            f"- [{item.entry_id}] {item.name}: {prev} -> {item.resulting_state}  "
+            f"(from backup {item.source_backup_id}, audit_seq={item.audit_sequence})"
+        )
     return "\n".join(lines)

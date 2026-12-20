@@ -2,8 +2,9 @@
 
 use crate::error::CoreError;
 use crate::models::{
-    LogsRecentQuery, NetworkConnectionsQuery, ProcessQuery, StartupAction, StartupBackupsQuery,
-    StartupPreviewQuery, StorageAnalyzeQuery, StoragePreviewQuery, StorageTreeQuery,
+    BloatProfile, LogsRecentQuery, NetworkConnectionsQuery, ProcessQuery, StartupAction,
+    StartupBackupsQuery, StartupPreviewQuery, StorageAnalyzeQuery, StoragePreviewQuery,
+    StorageTreeQuery, TuningAction, TuningBackupsQuery, TuningPreviewQuery,
 };
 
 /// Default number of process records returned when `limit` is omitted.
@@ -34,8 +35,15 @@ pub const DEFAULT_PREVIEW_MIN_AGE_SECONDS: u64 = 3600;
 pub const MAX_PREVIEW_MIN_AGE_SECONDS: u64 = 31_536_000;
 pub const DEFAULT_PREVIEW_MAX_CANDIDATES: u32 = 5000;
 pub const MIN_PREVIEW_MAX_CANDIDATES: u32 = 1;
-pub const MAX_PREVIEW_MAX_CANDIDATES: u32 = 10_000;
+pub const MAX_PREVIEW_MAX_CANDIDATES: u32 = 100_000;
 pub const ALLOWED_CLEAN_CATEGORIES: &[&str] = &["user_temp", "user_cache"];
+pub const ALLOWED_BLOAT_PROFILES: &[&str] = &[
+    "dev-node",
+    "dev-rust",
+    "dev-python",
+    "dev-caches",
+    "dev-all",
+];
 
 /// Defaults and bounds for `audit.list`.
 pub const DEFAULT_AUDIT_LIST_LIMIT: u32 = 50;
@@ -100,6 +108,12 @@ pub const MAX_LOGS_RECENT_LIMIT: u32 = 500;
 pub const DEFAULT_LOGS_SINCE_HOURS: u32 = 24;
 pub const MIN_LOGS_SINCE_HOURS: u32 = 1;
 pub const MAX_LOGS_SINCE_HOURS: u32 = 720;
+
+/// Defaults and bounds for `tuning.backups` and `tuning.preview`.
+pub const DEFAULT_TUNING_BACKUPS_LIMIT: u32 = 50;
+pub const MIN_TUNING_BACKUPS_LIMIT: u32 = 1;
+pub const MAX_TUNING_BACKUPS_LIMIT: u32 = 200;
+pub const MAX_TUNING_ID_CHARS: usize = 128;
 
 /// Validates a `ProcessQuery` against Phase 1 + Phase 3A safety and resource bounds.
 pub fn validate_process_query(query: &ProcessQuery) -> Result<(), CoreError> {
@@ -167,6 +181,26 @@ pub fn validate_storage_analyze_query(query: &StorageAnalyzeQuery) -> Result<(),
             ));
         }
     }
+    if let Some(raw_prof) = &query.profile {
+        let Some(prof) = BloatProfile::parse(raw_prof) else {
+            return Err(CoreError::InvalidQuery(format!(
+                "unsupported developer bloat profile '{raw_prof}'; allowed: {}",
+                ALLOWED_BLOAT_PROFILES.join(", ")
+            )));
+        };
+        if !prof.requires_workspace_root() && query.path.is_some() {
+            return Err(CoreError::InvalidQuery(
+                "path must not be specified when profile is 'dev-caches'; dev-caches scans allowlisted OS developer cache roots only"
+                    .to_string(),
+            ));
+        }
+        if prof.requires_workspace_root() && query.path.is_none() {
+            return Err(CoreError::InvalidQuery(format!(
+                "path is required when profile is '{}'",
+                prof.as_str()
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -190,6 +224,11 @@ pub fn validate_storage_preview_query(query: &StoragePreviewQuery) -> Result<(),
             query.ttl_seconds
         )));
     }
+    if query.profile.is_some() && query.categories.is_some() {
+        return Err(CoreError::InvalidQuery(
+            "categories and profile are mutually exclusive in storage.preview".to_string(),
+        ));
+    }
     if let Some(cats) = &query.categories {
         if cats.is_empty() {
             return Err(CoreError::InvalidQuery(
@@ -201,6 +240,43 @@ pub fn validate_storage_preview_query(query: &StoragePreviewQuery) -> Result<(),
                 return Err(CoreError::InvalidQuery(format!(
                     "unsupported cleanup category '{cat}'; allowed: {}",
                     ALLOWED_CLEAN_CATEGORIES.join(", ")
+                )));
+            }
+        }
+    }
+    if let Some(rp) = &query.root_path {
+        if rp.trim().is_empty() || rp.contains('\0') {
+            return Err(CoreError::InvalidQuery(
+                "root_path must be a non-empty string without null bytes".to_string(),
+            ));
+        }
+    }
+    match &query.profile {
+        None => {
+            if query.root_path.is_some() {
+                return Err(CoreError::InvalidQuery(
+                    "root_path may only be specified alongside a developer bloat profile"
+                        .to_string(),
+                ));
+            }
+        }
+        Some(raw_prof) => {
+            let Some(prof) = BloatProfile::parse(raw_prof) else {
+                return Err(CoreError::InvalidQuery(format!(
+                    "unsupported developer bloat profile '{raw_prof}'; allowed: {}",
+                    ALLOWED_BLOAT_PROFILES.join(", ")
+                )));
+            };
+            if !prof.requires_workspace_root() && query.root_path.is_some() {
+                return Err(CoreError::InvalidQuery(
+                    "root_path must not be specified when profile is 'dev-caches'; dev-caches scans allowlisted OS developer cache roots only"
+                        .to_string(),
+                ));
+            }
+            if prof.requires_workspace_root() && query.root_path.is_none() {
+                return Err(CoreError::InvalidQuery(format!(
+                    "root_path is required when profile is '{}'",
+                    prof.as_str()
                 )));
             }
         }
@@ -343,6 +419,74 @@ pub fn validate_logs_recent_query(query: &LogsRecentQuery) -> Result<(), CoreErr
         return Err(CoreError::InvalidQuery(format!(
             "since_hours must be between {MIN_LOGS_SINCE_HOURS} and {MAX_LOGS_SINCE_HOURS}, got {}",
             query.since_hours
+        )));
+    }
+    Ok(())
+}
+
+/// Validates arguments for `tuning.preview`.
+pub fn validate_tuning_preview_query(query: &TuningPreviewQuery) -> Result<(), CoreError> {
+    if !(1..=900).contains(&query.ttl_seconds) {
+        return Err(CoreError::InvalidQuery(format!(
+            "ttl_seconds must be between 1 and 900, got {}",
+            query.ttl_seconds
+        )));
+    }
+
+    match query.action {
+        TuningAction::Apply => {
+            if query.backup_id.is_some() {
+                return Err(CoreError::InvalidQuery(
+                    "backup_id must not be set when action is 'apply'".to_string(),
+                ));
+            }
+            validate_tuning_identifier(query.lever_id.as_deref(), "lever_id")?;
+            validate_tuning_identifier(query.target_value_id.as_deref(), "target_value_id")?;
+        }
+        TuningAction::Restore => {
+            if query.lever_id.is_some() || query.target_value_id.is_some() {
+                return Err(CoreError::InvalidQuery(
+                    "lever_id and target_value_id must not be set when action is 'restore'"
+                        .to_string(),
+                ));
+            }
+            validate_tuning_identifier(query.backup_id.as_deref(), "backup_id")?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Validates arguments for `tuning.backups`.
+pub fn validate_tuning_backups_query(query: &TuningBackupsQuery) -> Result<(), CoreError> {
+    if !(MIN_TUNING_BACKUPS_LIMIT..=MAX_TUNING_BACKUPS_LIMIT).contains(&query.limit) {
+        return Err(CoreError::InvalidQuery(format!(
+            "limit must be between {MIN_TUNING_BACKUPS_LIMIT} and {MAX_TUNING_BACKUPS_LIMIT}, got {}",
+            query.limit
+        )));
+    }
+    if let Some(lever_id) = &query.lever_id {
+        validate_tuning_identifier(Some(lever_id.as_str()), "lever_id")?;
+    }
+    Ok(())
+}
+
+fn validate_tuning_identifier(raw: Option<&str>, field_name: &str) -> Result<(), CoreError> {
+    let Some(val) = raw else {
+        return Err(CoreError::InvalidQuery(format!(
+            "{field_name} is required and must be a non-empty string"
+        )));
+    };
+    let trimmed = val.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(CoreError::InvalidQuery(format!(
+            "{field_name} must be a non-empty string without null bytes"
+        )));
+    }
+    let count = trimmed.chars().count();
+    if count > MAX_TUNING_ID_CHARS {
+        return Err(CoreError::InvalidQuery(format!(
+            "{field_name} must be at most {MAX_TUNING_ID_CHARS} characters, got {count}"
         )));
     }
     Ok(())

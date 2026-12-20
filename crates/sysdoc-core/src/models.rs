@@ -45,6 +45,12 @@ pub struct FeatureFlags {
     pub network_visibility: bool,
     #[serde(default)]
     pub logs_inspection: bool,
+    #[serde(default)]
+    pub user_deny_zones: bool,
+    #[serde(default)]
+    pub dev_bloat_cleanup: bool,
+    #[serde(default)]
+    pub tuning_management: bool,
 }
 
 /// Response payload for the `capabilities` command.
@@ -229,6 +235,19 @@ pub struct StorageAnalyzeQuery {
     pub max_depth: u32,
     pub top_n: u32,
     pub max_entries: u32,
+    #[serde(default)]
+    pub profile: Option<String>,
+}
+
+/// Matched reproducible developer bloat artifact directory discovered during profile scans.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BloatArtifactEntry {
+    pub path: String,
+    pub category: String,
+    pub artifact_kind: String,
+    pub verification_marker: Option<String>,
+    pub size_bytes: u64,
+    pub file_count: u64,
 }
 
 /// Directory size subtotal recorded during `storage.analyze`.
@@ -260,6 +279,10 @@ pub struct StorageAnalyzeReport {
     pub truncation_reasons: Vec<String>,
     pub largest_directories: Vec<DirectoryUsageEntry>,
     pub largest_files: Vec<FileUsageEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matched_artifacts: Vec<BloatArtifactEntry>,
 }
 
 /// Query options for `storage.preview`.
@@ -269,6 +292,10 @@ pub struct StoragePreviewQuery {
     pub min_age_seconds: u64,
     pub max_candidates: u32,
     pub ttl_seconds: u64,
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub root_path: Option<String>,
 }
 
 /// Per-category rollup inside `storage.preview`.
@@ -318,6 +345,12 @@ pub struct StoragePreviewReport {
     pub manifest_sha256: String,
     pub issued_at_epoch_ms: u64,
     pub expires_at_epoch_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matched_artifacts: Vec<BloatArtifactEntry>,
 }
 
 /// Per-item skip entry inside `storage.apply`.
@@ -1442,4 +1475,245 @@ pub fn filter_sort_and_count_log_events(
     let matched_count = filtered.len() as u32;
     filtered.truncate(query.limit as usize);
     (filtered, matched_count)
+}
+
+// --- Developer Bloat Cleanup Profiles & Guarded Reversible Tuning Models ---
+
+/// Pre-scoped developer bloat cleanup profiles routed strictly through `DenyZonePolicy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum BloatProfile {
+    #[serde(rename = "dev-node")]
+    DevNode,
+    #[serde(rename = "dev-rust")]
+    DevRust,
+    #[serde(rename = "dev-python")]
+    DevPython,
+    #[serde(rename = "dev-caches")]
+    DevCaches,
+    #[serde(rename = "dev-all")]
+    DevAll,
+}
+
+impl BloatProfile {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DevNode => "dev-node",
+            Self::DevRust => "dev-rust",
+            Self::DevPython => "dev-python",
+            Self::DevCaches => "dev-caches",
+            Self::DevAll => "dev-all",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "dev-node" => Some(Self::DevNode),
+            "dev-rust" => Some(Self::DevRust),
+            "dev-python" => Some(Self::DevPython),
+            "dev-caches" => Some(Self::DevCaches),
+            "dev-all" => Some(Self::DevAll),
+            _ => None,
+        }
+    }
+
+    /// Returns true if this profile operates inside an explicit validated workspace `root_path`.
+    pub const fn requires_workspace_root(self) -> bool {
+        !matches!(self, Self::DevCaches)
+    }
+
+    /// Returns true if `category` is permitted inside a manifest signed for this bloat profile.
+    pub fn allows_category(self, category: &str) -> bool {
+        match self {
+            Self::DevNode => category == "dev_node",
+            Self::DevRust => category == "dev_rust",
+            Self::DevPython => category == "dev_python",
+            Self::DevCaches => category == "dev_cache",
+            Self::DevAll => matches!(category, "dev_node" | "dev_rust" | "dev_python"),
+        }
+    }
+}
+
+/// Supported reversible tuning lever domains.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TuningLeverKind {
+    PowerPlan,
+}
+
+impl TuningLeverKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PowerPlan => "power_plan",
+        }
+    }
+}
+
+/// Underlying OS or sandbox backend servicing a reversible tuning lever.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TuningBackend {
+    WindowsPowercfg,
+    LinuxPowerProfilesCtl,
+    MacosPmsetReadOnly,
+    Sandbox,
+}
+
+impl TuningBackend {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WindowsPowercfg => "windows_powercfg",
+            Self::LinuxPowerProfilesCtl => "linux_powerprofilesctl",
+            Self::MacosPmsetReadOnly => "macos_pmset_readonly",
+            Self::Sandbox => "sandbox",
+        }
+    }
+}
+
+/// Supported guarded reversible tuning actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TuningAction {
+    Apply,
+    Restore,
+}
+
+impl TuningAction {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Apply => "apply",
+            Self::Restore => "restore",
+        }
+    }
+
+    pub const fn operation_name(self) -> &'static str {
+        match self {
+            Self::Apply => "tuning.apply",
+            Self::Restore => "tuning.restore",
+        }
+    }
+}
+
+/// Discrete allowlisted target value for a reversible tuning lever.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TuningOptionEntry {
+    pub value_id: String,
+    pub label: String,
+    pub is_active: bool,
+}
+
+/// Read-only inspection descriptor of a reversible OS or sandbox tuning lever (`tuning.list`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TuningLeverEntry {
+    pub lever_id: String,
+    pub kind: TuningLeverKind,
+    pub backend: TuningBackend,
+    pub title: String,
+    pub current_value_id: Option<String>,
+    pub current_label: Option<String>,
+    pub options: Vec<TuningOptionEntry>,
+    pub modifiable: bool,
+    pub unmodifiable_reason: Option<String>,
+    pub requires_lock_mode: String,
+    pub state_sha256: String,
+}
+
+/// Response payload for `tuning.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TuningListReport {
+    pub sandbox_active: bool,
+    pub lock_mode: String,
+    pub lock_mode_allows_apply: bool,
+    pub total_count: u32,
+    pub modifiable_count: u32,
+    pub levers: Vec<TuningLeverEntry>,
+    pub availability_notes: Vec<AvailabilityNote>,
+}
+
+/// Query options for `tuning.preview`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TuningPreviewQuery {
+    pub action: TuningAction,
+    pub lever_id: Option<String>,
+    pub target_value_id: Option<String>,
+    pub backup_id: Option<String>,
+    pub ttl_seconds: u64,
+}
+
+/// Response payload for `tuning.preview`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TuningPreviewReport {
+    pub action: TuningAction,
+    pub lock_mode: String,
+    pub lock_mode_allows_apply: bool,
+    pub sandbox_active: bool,
+    pub lever_id: String,
+    pub kind: TuningLeverKind,
+    pub backend: TuningBackend,
+    pub current_value_id: Option<String>,
+    pub current_label: Option<String>,
+    pub proposed_value_id: String,
+    pub proposed_label: String,
+    pub backup_id: Option<String>,
+    pub will_create_backup: bool,
+    pub diff_summary: String,
+    pub approval_token: String,
+    pub token_id: String,
+    pub manifest_sha256: String,
+    pub issued_at_epoch_ms: u64,
+    pub expires_at_epoch_ms: u64,
+}
+
+/// Response payload for `tuning.apply`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TuningApplyReport {
+    pub action: TuningAction,
+    pub lock_mode: String,
+    pub sandbox_active: bool,
+    pub token_id: String,
+    pub manifest_sha256: String,
+    pub lever_id: String,
+    pub kind: TuningLeverKind,
+    pub backend: TuningBackend,
+    pub previous_value_id: Option<String>,
+    pub resulting_value_id: String,
+    pub resulting_label: String,
+    pub backup_id: String,
+    pub backup_path: String,
+    pub backup_verified: bool,
+    pub post_check_verified: bool,
+    pub status: String,
+    pub audit_sequence: u64,
+    pub audit_entry_hash: String,
+}
+
+/// Query options for `tuning.backups`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TuningBackupsQuery {
+    pub limit: u32,
+    pub lever_id: Option<String>,
+}
+
+/// Single verified or flagged tuning backup entry returned by `tuning.backups`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TuningBackupItem {
+    pub backup_id: String,
+    pub created_epoch_ms: u64,
+    pub lever_id: String,
+    pub kind: TuningLeverKind,
+    pub backend: TuningBackend,
+    pub original_value_id: String,
+    pub original_label: String,
+    pub payload_sha256: String,
+    pub snapshot_hmac_sha256: String,
+    pub checksum_valid: bool,
+    pub corrupt_reason: Option<String>,
+}
+
+/// Response payload for `tuning.backups`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TuningBackupsReport {
+    pub backups_dir: String,
+    pub total_backups: u32,
+    pub returned_backups: u32,
+    pub backups: Vec<TuningBackupItem>,
 }

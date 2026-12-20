@@ -4,6 +4,7 @@ mod hardware;
 mod logs;
 mod network;
 mod startup;
+mod tuning;
 
 use std::fs::{self, DirBuilder, Metadata, OpenOptions};
 use std::io::{ErrorKind, Write};
@@ -17,15 +18,16 @@ use sysdoc_core::{
     NetworkConnectionsReport, NetworkInspectionProvider, NetworkInterfacesReport,
     PlatformDescriptor, ProcessQuery, ProcessSnapshotReport, StartupKind, StartupListQuery,
     StartupListReport, SystemInfoQuery, SystemInfoReport, SystemInspectionProvider,
+    TuningListReport,
 };
 use sysdoc_guard::{
     AllowlistedRoot, BackupReceipt, DenyZonePolicy, GuardEngine, GuardError, PlatformGuardContext,
-    SafeStartupMutator, VerifiedExecutionToken,
+    SafeStartupMutator, SafeTuningMutator, TuningBackupReceipt, VerifiedExecutionToken,
 };
 
 use crate::common::{build_capabilities, WarmTelemetrySession};
 use crate::keystore_fs::{env_guard_data_dir_override, PlatformFsOps};
-use crate::PlatformStartupOps;
+use crate::{PlatformStartupOps, PlatformTuningOps};
 
 /// macOS implementation of `SystemInspectionProvider`, `PlatformGuardContext`, `PlatformFsOps`, and `PlatformStartupOps`.
 #[derive(Debug, Default)]
@@ -119,6 +121,30 @@ impl PlatformGuardContext for MacosPlatformProvider {
                 category: "user_cache".to_string(),
                 path: home.join("Library").join("Caches").join("com.sysdoc.cache"),
             });
+        }
+        roots
+    }
+
+    fn default_dev_cache_allowlist_roots(&self) -> Vec<AllowlistedRoot> {
+        let mut roots = Vec::new();
+        if let Some(home) = self.user_home_dir() {
+            let caches = home.join("Library").join("Caches");
+            for sub in ["pip", "npm", "Yarn", "uv", "ruff", "mypy"] {
+                roots.push(AllowlistedRoot {
+                    category: "dev_cache".to_string(),
+                    path: caches.join(sub),
+                });
+            }
+            let code_base = home
+                .join("Library")
+                .join("Application Support")
+                .join("Code");
+            for sub in ["Cache", "CachedData"] {
+                roots.push(AllowlistedRoot {
+                    category: "dev_cache".to_string(),
+                    path: code_base.join(sub),
+                });
+            }
         }
         roots
     }
@@ -266,5 +292,30 @@ impl NetworkInspectionProvider for MacosPlatformProvider {
 impl LogsInspectionProvider for MacosPlatformProvider {
     fn logs_recent(&self, query: &LogsRecentQuery) -> Result<LogsRecentReport, CoreError> {
         logs::collect_macos_logs_recent(self, query)
+    }
+}
+
+impl PlatformTuningOps for MacosPlatformProvider {
+    fn discover_host_tuning_levers(
+        &self,
+        lock_mode: &str,
+        lock_mode_allows_apply: bool,
+    ) -> Result<TuningListReport, CoreError> {
+        Ok(tuning::discover_macos_tuning_levers(
+            lock_mode,
+            lock_mode_allows_apply,
+        ))
+    }
+
+    fn prepare_host_tuning_backup(
+        &self,
+        engine: &GuardEngine<'_>,
+        token: &VerifiedExecutionToken,
+    ) -> Result<TuningBackupReceipt, GuardError> {
+        tuning::prepare_macos_tuning_backup(engine, token)
+    }
+
+    fn host_tuning_mutator(&self) -> Box<dyn SafeTuningMutator + '_> {
+        Box::new(tuning::MacosTuningMutator)
     }
 }

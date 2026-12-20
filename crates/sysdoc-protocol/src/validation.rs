@@ -10,8 +10,8 @@ use crate::commands::{
     HardwarePowerStateArgs, HardwareSensorsArgs, LogsRecentArgs, NetworkConnectionsArgs,
     NetworkInterfacesArgs, SessionShutdownArgs, StartupApplyArgs, StartupBackupsArgs,
     StartupListArgs, StartupPreviewArgs, StorageAnalyzeArgs, StorageApplyArgs, StoragePreviewArgs,
-    StorageTreeArgs, SystemInfoArgs, SystemProcessesArgs, ValidatedCommand, ValidatedRequest,
-    ALL_SUPPORTED_COMMANDS,
+    StorageTreeArgs, SystemInfoArgs, SystemProcessesArgs, TuningApplyArgs, TuningBackupsArgs,
+    TuningListArgs, TuningPreviewArgs, ValidatedCommand, ValidatedRequest, ALL_SUPPORTED_COMMANDS,
 };
 use crate::envelope::{MAX_REQUEST_BYTES, MAX_REQUEST_ID_CHARS, PROTOCOL_VERSION};
 use crate::exit_codes::ProtocolErrorCode;
@@ -19,9 +19,10 @@ use sysdoc_core::{
     validate_audit_list_limit, validate_logs_recent_query, validate_network_connections_query,
     validate_process_query, validate_startup_backups_query, validate_startup_preview_query,
     validate_storage_analyze_query, validate_storage_preview_query, validate_storage_tree_query,
-    LogSeverityFilter, LogsRecentQuery, NetworkConnectionsQuery, ProcessQuery, SocketProtocol,
-    StartupBackupsQuery, StartupListQuery, StartupPreviewQuery, StartupScope, StartupState,
-    StorageAnalyzeQuery, StoragePreviewQuery, StorageTreeQuery,
+    validate_tuning_backups_query, validate_tuning_preview_query, LogSeverityFilter,
+    LogsRecentQuery, NetworkConnectionsQuery, ProcessQuery, SocketProtocol, StartupBackupsQuery,
+    StartupListQuery, StartupPreviewQuery, StartupScope, StartupState, StorageAnalyzeQuery,
+    StoragePreviewQuery, StorageTreeQuery, TuningBackupsQuery, TuningPreviewQuery,
 };
 
 /// Structured validation failure preserving best-effort `request_id` correlation.
@@ -474,6 +475,46 @@ fn validate_command_and_args(
                 .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
             Ok(ValidatedCommand::LogsRecent(query))
         }
+        "tuning.list" => {
+            let parsed: TuningListArgs = serde_json::from_value(args_value)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            Ok(ValidatedCommand::TuningList(parsed))
+        }
+        "tuning.preview" => {
+            let parsed: TuningPreviewArgs = serde_json::from_value(args_value)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            let query: TuningPreviewQuery = parsed.into();
+            validate_tuning_preview_query(&query)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            Ok(ValidatedCommand::TuningPreview(query))
+        }
+        "tuning.apply" => {
+            let parsed: TuningApplyArgs = serde_json::from_value(args_value)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            if parsed.approval_token.trim().is_empty() {
+                return Err(invalid_args_err(
+                    command_name,
+                    request_id,
+                    "approval_token must be non-empty".to_string(),
+                ));
+            }
+            if parsed.manifest_sha256.trim().is_empty() {
+                return Err(invalid_args_err(
+                    command_name,
+                    request_id,
+                    "manifest_sha256 must be non-empty".to_string(),
+                ));
+            }
+            Ok(ValidatedCommand::TuningApply(parsed))
+        }
+        "tuning.backups" => {
+            let parsed: TuningBackupsArgs = serde_json::from_value(args_value)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            let query: TuningBackupsQuery = parsed.into();
+            validate_tuning_backups_query(&query)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            Ok(ValidatedCommand::TuningBackups(query))
+        }
         unknown => Err(ValidationError::new(
             ProtocolErrorCode::UnknownCommand,
             format!("Unknown protocol command '{unknown}'"),
@@ -662,7 +703,7 @@ mod tests {
 
     #[test]
     fn validates_phase5a_telemetry_tree_and_network_commands() {
-        assert_eq!(ALL_SUPPORTED_COMMANDS.len(), 21);
+        assert_eq!(ALL_SUPPORTED_COMMANDS.len(), 25);
 
         for cmd in [
             "hardware.inventory",
@@ -750,6 +791,68 @@ mod tests {
             r#"{"protocol_version":1,"request_id":"lr-b4","command":"logs.recent","arguments":{"extra":1}}"#,
         ] {
             let err = parse_and_validate_str(logs_bad).expect_err("invalid logs.recent filter");
+            assert_eq!(err.code, ProtocolErrorCode::InvalidArguments);
+            assert_eq!(err.code.exit_code(), ExitCode::InvalidArguments);
+        }
+    }
+
+    #[test]
+    fn validates_bloat_profiles_and_tuning_commands() {
+        // 1. Bloat profiles in storage.analyze & storage.preview (Adjustment #1: dev-caches forbids root_path/path!)
+        let bloat_ok = r#"{"protocol_version":1,"request_id":"bp-1","command":"storage.preview","arguments":{"profile":"dev-rust","root_path":"/tmp/ws"}}"#;
+        assert!(matches!(
+            parse_and_validate_str(bloat_ok)
+                .expect("valid bloat preview")
+                .command,
+            ValidatedCommand::StoragePreview(_)
+        ));
+
+        let caches_ok = r#"{"protocol_version":1,"request_id":"bp-2","command":"storage.preview","arguments":{"profile":"dev-caches"}}"#;
+        assert!(parse_and_validate_str(caches_ok).is_ok());
+
+        for bad_bloat in [
+            r#"{"protocol_version":1,"request_id":"bp-b1","command":"storage.preview","arguments":{"profile":"dev-caches","root_path":"/tmp/ws"}}"#,
+            r#"{"protocol_version":1,"request_id":"bp-b2","command":"storage.analyze","arguments":{"profile":"dev-caches","path":"/tmp/ws"}}"#,
+            r#"{"protocol_version":1,"request_id":"bp-b3","command":"storage.preview","arguments":{"profile":"dev-rust"}}"#,
+            r#"{"protocol_version":1,"request_id":"bp-b4","command":"storage.preview","arguments":{"profile":"dev-node","root_path":"/tmp/ws","categories":["user_temp"]}}"#,
+            r#"{"protocol_version":1,"request_id":"bp-b5","command":"storage.preview","arguments":{"profile":"dev-unknown","root_path":"/tmp/ws"}}"#,
+        ] {
+            let err = parse_and_validate_str(bad_bloat).expect_err("invalid bloat args");
+            assert_eq!(err.code, ProtocolErrorCode::InvalidArguments);
+            assert_eq!(err.code.exit_code(), ExitCode::InvalidArguments);
+        }
+
+        // 2. tuning.list, tuning.preview, tuning.apply, tuning.backups
+        let tl =
+            r#"{"protocol_version":1,"request_id":"tl-1","command":"tuning.list","arguments":{}}"#;
+        assert!(matches!(
+            parse_and_validate_str(tl).expect("tuning.list").command,
+            ValidatedCommand::TuningList(_)
+        ));
+
+        let tp_apply = r#"{"protocol_version":1,"request_id":"tp-1","command":"tuning.preview","arguments":{"action":"apply","lever_id":"power.active_plan","target_value_id":"performance"}}"#;
+        assert!(matches!(
+            parse_and_validate_str(tp_apply)
+                .expect("tuning.preview apply")
+                .command,
+            ValidatedCommand::TuningPreview(_)
+        ));
+
+        let tp_restore = r#"{"protocol_version":1,"request_id":"tp-2","command":"tuning.preview","arguments":{"action":"restore","backup_id":"tbk-123-abcdef01"}}"#;
+        assert!(matches!(
+            parse_and_validate_str(tp_restore)
+                .expect("tuning.preview restore")
+                .command,
+            ValidatedCommand::TuningPreview(_)
+        ));
+
+        for bad_tuning in [
+            r#"{"protocol_version":1,"request_id":"tb-1","command":"tuning.preview","arguments":{"action":"apply","lever_id":"power.active_plan","target_value_id":"performance","backup_id":"tbk-1"}}"#,
+            r#"{"protocol_version":1,"request_id":"tb-2","command":"tuning.preview","arguments":{"action":"restore","lever_id":"power.active_plan","backup_id":"tbk-1"}}"#,
+            r#"{"protocol_version":1,"request_id":"tb-3","command":"tuning.apply","arguments":{"approval_token":"","manifest_sha256":"abc"}}"#,
+            r#"{"protocol_version":1,"request_id":"tb-4","command":"tuning.backups","arguments":{"limit":0}}"#,
+        ] {
+            let err = parse_and_validate_str(bad_tuning).expect_err("invalid tuning args");
             assert_eq!(err.code, ProtocolErrorCode::InvalidArguments);
             assert_eq!(err.code.exit_code(), ExitCode::InvalidArguments);
         }

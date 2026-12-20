@@ -8,9 +8,12 @@ mod logs_common;
 mod startup_common;
 mod startup_sandbox;
 mod storage_analyze;
+mod storage_bloat;
 mod storage_clean;
 mod storage_tree;
 mod telemetry_parsers;
+mod tuning_common;
+mod tuning_sandbox;
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -22,18 +25,22 @@ mod macos;
 mod windows;
 
 use sysdoc_core::{
-    validate_startup_backups_query, validate_startup_preview_query, CoreError,
-    HardwareInspectionProvider, LogsInspectionProvider, NetworkInspectionProvider, StartupAction,
-    StartupBackupsQuery, StartupBackupsReport, StartupInspectionProvider, StartupKind,
-    StartupListQuery, StartupListReport, StartupPreviewQuery, StartupPreviewReport,
-    StorageAnalysisProvider, StorageAnalyzeQuery, StorageAnalyzeReport, StoragePreviewQuery,
-    StoragePreviewReport, StorageTreeProvider, StorageTreeQuery, StorageTreeReport,
-    SystemInspectionProvider,
+    validate_startup_backups_query, validate_startup_preview_query, validate_tuning_backups_query,
+    validate_tuning_preview_query, CoreError, HardwareInspectionProvider, LogsInspectionProvider,
+    NetworkInspectionProvider, StartupAction, StartupBackupsQuery, StartupBackupsReport,
+    StartupInspectionProvider, StartupKind, StartupListQuery, StartupListReport,
+    StartupPreviewQuery, StartupPreviewReport, StorageAnalysisProvider, StorageAnalyzeQuery,
+    StorageAnalyzeReport, StoragePreviewQuery, StoragePreviewReport, StorageTreeProvider,
+    StorageTreeQuery, StorageTreeReport, SystemInspectionProvider, TuningAction, TuningBackend,
+    TuningBackupsQuery, TuningBackupsReport, TuningInspectionProvider, TuningListReport,
+    TuningPreviewQuery, TuningPreviewReport,
 };
 use sysdoc_guard::{
-    resolve_custom_startup_dir, BackupReceipt, DenyZonePolicy, GuardEngine, GuardError,
-    PlatformGuardContext, SafeStartupMutator, SafeStorageMutator, SigningKeyProvider,
-    StartupMutationExecution, StartupMutationManifest, VerifiedExecutionToken,
+    inspect_lock_mode, resolve_custom_startup_dir, resolve_custom_tuning_dir, BackupReceipt,
+    DenyZonePolicy, GuardEngine, GuardError, PlatformGuardContext, SafeStartupMutator,
+    SafeStorageMutator, SafeTuningMutator, SigningKeyProvider, StartupMutationExecution,
+    StartupMutationManifest, TuningBackupReceipt, TuningMutationExecution, TuningMutationManifest,
+    VerifiedExecutionToken,
 };
 
 pub use common::{OsHardwareEnrichment, OsInterfaceHint, OsNetworkEnrichment};
@@ -50,6 +57,7 @@ pub use startup_common::{
     ParsedSystemdUnit, StartupOperationError,
 };
 pub use storage_analyze::analyze_storage_with_ops;
+pub use storage_bloat::{analyze_bloat_profile, preview_bloat_cleanup};
 pub use storage_clean::{preview_storage_cleanup, PlatformStorageCleaner, StoragePreviewError};
 pub use storage_tree::analyze_storage_tree_with_ops;
 pub use telemetry_parsers::{
@@ -62,6 +70,13 @@ pub use telemetry_parsers::{
     parse_macos_route_default_gateway, parse_macos_scutil_dns, parse_resolv_conf_dns,
     parse_timestamp_to_epoch_ms, parse_windows_powercfg_lastwake, parse_windows_wevtutil_xml,
     ParsedMacSmartBattery, ParsedProcNetSocket,
+};
+pub use tuning_common::{
+    compute_tuning_state_sha256, ensure_known_option, format_power_profile_label,
+    is_canonical_guid, is_safe_power_profile_id, map_known_windows_power_guid,
+    parse_linux_powerprofilesctl_list, parse_windows_powercfg_active_scheme,
+    parse_windows_powercfg_list, LivePowerInspection, TuningOperationError,
+    POWER_ACTIVE_PLAN_LEVER_ID,
 };
 
 #[cfg(target_os = "linux")]
@@ -100,7 +115,27 @@ pub trait PlatformStartupOps: PlatformFsOps {
     fn host_startup_mutator(&self) -> Box<dyn SafeStartupMutator + '_>;
 }
 
-/// Composite OS runtime bundle exposing Phase 1–5A inspection, guard, storage, startup, hardware, and network providers.
+/// OS-specific reversible tuning discovery and backup-first mutation operations.
+pub trait PlatformTuningOps: PlatformFsOps {
+    /// Discovers host OS reversible tuning levers when `SYSDOC_CUSTOM_TUNING_DIR` is not active.
+    fn discover_host_tuning_levers(
+        &self,
+        lock_mode: &str,
+        lock_mode_allows_apply: bool,
+    ) -> Result<TuningListReport, CoreError>;
+
+    /// Verifies live TOCTOU `state_sha256` and writes/verifies a pre-mutation `TuningBackupReceipt`.
+    fn prepare_host_tuning_backup(
+        &self,
+        engine: &GuardEngine<'_>,
+        token: &VerifiedExecutionToken,
+    ) -> Result<TuningBackupReceipt, GuardError>;
+
+    /// Returns the OS-specific `SafeTuningMutator`.
+    fn host_tuning_mutator(&self) -> Box<dyn SafeTuningMutator + '_>;
+}
+
+/// Composite OS runtime bundle exposing inspection, guard, storage, startup, hardware, network, logs, and tuning providers.
 pub trait PlatformRuntime:
     SystemInspectionProvider
     + StorageAnalysisProvider
@@ -110,6 +145,8 @@ pub trait PlatformRuntime:
     + HardwareInspectionProvider
     + NetworkInspectionProvider
     + LogsInspectionProvider
+    + TuningInspectionProvider
+    + PlatformTuningOps
 {
 }
 
@@ -122,6 +159,8 @@ impl<T> PlatformRuntime for T where
         + HardwareInspectionProvider
         + NetworkInspectionProvider
         + LogsInspectionProvider
+        + TuningInspectionProvider
+        + PlatformTuningOps
 {
 }
 
@@ -215,6 +254,36 @@ impl StartupInspectionProvider for MacosPlatformProvider {
     }
 }
 
+#[cfg(target_os = "windows")]
+impl TuningInspectionProvider for WindowsPlatformProvider {
+    fn list_tuning_levers(&self) -> Result<TuningListReport, CoreError> {
+        run_tuning_list(self).map_err(|err| match err {
+            TuningOperationError::Core(c) => c,
+            TuningOperationError::Guard(g) => CoreError::from(g),
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl TuningInspectionProvider for LinuxPlatformProvider {
+    fn list_tuning_levers(&self) -> Result<TuningListReport, CoreError> {
+        run_tuning_list(self).map_err(|err| match err {
+            TuningOperationError::Core(c) => c,
+            TuningOperationError::Guard(g) => CoreError::from(g),
+        })
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl TuningInspectionProvider for MacosPlatformProvider {
+    fn list_tuning_levers(&self) -> Result<TuningListReport, CoreError> {
+        run_tuning_list(self).map_err(|err| match err {
+            TuningOperationError::Core(c) => c,
+            TuningOperationError::Guard(g) => CoreError::from(g),
+        })
+    }
+}
+
 /// Returns the default unprivileged `SystemInspectionProvider` for the current host OS.
 pub fn default_provider() -> Box<dyn SystemInspectionProvider> {
     default_runtime()
@@ -272,7 +341,7 @@ pub fn run_startup_list(
     runtime: &dyn PlatformStartupOps,
     query: &StartupListQuery,
 ) -> Result<StartupListReport, StartupOperationError> {
-    let policy = DenyZonePolicy::from_context(runtime);
+    let (policy, _) = DenyZonePolicy::inspect_with_status(runtime);
     if let Some(sandbox_root) = resolve_custom_startup_dir(runtime, &policy)? {
         return Ok(startup_sandbox::list_sandbox_startup_entries(
             runtime,
@@ -292,7 +361,7 @@ pub fn run_startup_preview(
 ) -> Result<StartupPreviewReport, StartupOperationError> {
     validate_startup_preview_query(query)?;
 
-    let policy = engine.deny_zone_policy();
+    let policy = engine.deny_zone_policy_strict()?;
     let sandbox_opt = resolve_custom_startup_dir(runtime, &policy)?;
     let sandbox_active = sandbox_opt.is_some();
 
@@ -466,7 +535,7 @@ pub fn run_startup_apply_with_verified_token(
     engine: &GuardEngine<'_>,
     token: VerifiedExecutionToken,
 ) -> Result<(StartupMutationExecution, bool), GuardError> {
-    let policy = engine.deny_zone_policy();
+    let policy = engine.deny_zone_policy_strict()?;
     let sandbox_opt = resolve_custom_startup_dir(runtime, &policy)?;
     let sandbox_active = sandbox_opt.is_some();
     let action = token.startup_manifest()?.action;
@@ -537,6 +606,315 @@ pub fn run_startup_backups(
     let (total_backups, backups) = mgr.list_backups(query.limit, query.entry_id.as_deref())?;
     let returned_backups = backups.len() as u32;
     Ok(StartupBackupsReport {
+        backups_dir,
+        total_backups,
+        returned_backups,
+        backups,
+    })
+}
+
+/// Executes read-only `tuning.list`, enforcing `DenyZonePolicy` when `SYSDOC_CUSTOM_TUNING_DIR` is set.
+pub fn run_tuning_list(
+    runtime: &dyn PlatformTuningOps,
+) -> Result<TuningListReport, TuningOperationError> {
+    let lock_res = inspect_lock_mode(&runtime.guard_data_dir());
+    let lock_mode = lock_res.effective_mode.as_str();
+    let lock_allows = lock_res.effective_mode.allows_tuning_apply();
+    let (policy, _) = DenyZonePolicy::inspect_with_status(runtime);
+
+    if let Some(sandbox_root) = resolve_custom_tuning_dir(runtime, &policy)? {
+        return Ok(tuning_sandbox::list_sandbox_tuning_levers(
+            runtime,
+            &sandbox_root,
+            lock_mode,
+            lock_allows,
+        )?);
+    }
+    Ok(runtime.discover_host_tuning_levers(lock_mode, lock_allows)?)
+}
+
+/// Executes `tuning.preview`, validating modifiability or backup HMAC/SHA-256 integrity before minting an `sd2.` token.
+pub fn run_tuning_preview(
+    runtime: &dyn PlatformTuningOps,
+    engine: &GuardEngine<'_>,
+    query: &TuningPreviewQuery,
+) -> Result<TuningPreviewReport, TuningOperationError> {
+    validate_tuning_preview_query(query)?;
+
+    let policy = engine.deny_zone_policy_strict()?;
+    let sandbox_opt = resolve_custom_tuning_dir(runtime, &policy)?;
+    let sandbox_active = sandbox_opt.is_some();
+
+    let lock_res = engine.inspect_lock_mode();
+    let list_report = match &sandbox_opt {
+        Some(root) => tuning_sandbox::list_sandbox_tuning_levers(
+            runtime,
+            root,
+            lock_res.effective_mode.as_str(),
+            lock_res.effective_mode.allows_tuning_apply(),
+        )?,
+        None => runtime.discover_host_tuning_levers(
+            lock_res.effective_mode.as_str(),
+            lock_res.effective_mode.allows_tuning_apply(),
+        )?,
+    };
+
+    match query.action {
+        TuningAction::Apply => {
+            let wanted_lever = query.lever_id.as_deref().map(str::trim).unwrap_or_default();
+            let wanted_value = query
+                .target_value_id
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or_default();
+
+            let lever = list_report
+                .levers
+                .into_iter()
+                .find(|l| l.lever_id == wanted_lever)
+                .ok_or_else(|| {
+                    CoreError::InvalidQuery(format!("unknown tuning lever_id '{wanted_lever}'"))
+                })?;
+
+            if !lever.modifiable {
+                let reason = lever
+                    .unmodifiable_reason
+                    .as_deref()
+                    .unwrap_or("non_modifiable_tuning_lever");
+                return Err(GuardError::PolicyDenied(format!(
+                    "tuning lever '{}' is not modifiable on this host ({reason})",
+                    lever.lever_id
+                ))
+                .into());
+            }
+
+            let target_opt = lever
+                .options
+                .iter()
+                .find(|o| o.value_id.eq_ignore_ascii_case(wanted_value))
+                .cloned()
+                .ok_or_else(|| {
+                    let allowed: Vec<&str> =
+                        lever.options.iter().map(|o| o.value_id.as_str()).collect();
+                    CoreError::InvalidQuery(format!(
+                        "unknown target_value_id '{wanted_value}' for tuning lever '{}'; available: {}",
+                        lever.lever_id,
+                        allowed.join(", ")
+                    ))
+                })?;
+
+            let manifest = TuningMutationManifest::build_apply(
+                lever.lever_id.clone(),
+                lever.kind,
+                lever.backend,
+                lever.modifiable,
+                lever.unmodifiable_reason.as_deref(),
+                lever.current_value_id.clone(),
+                lever.state_sha256.clone(),
+                target_opt.value_id.clone(),
+                target_opt.label.clone(),
+            )?;
+
+            let cur_disp = lever
+                .current_label
+                .as_deref()
+                .or(lever.current_value_id.as_deref())
+                .unwrap_or("<unknown>");
+            let diff_summary = format!(
+                "Will switch reversible tuning lever '{}' ({}) from '{}' to '{}' ({}) after creating an HMAC-verified backup snapshot.",
+                lever.lever_id,
+                lever.backend.as_str(),
+                cur_disp,
+                target_opt.label,
+                target_opt.value_id
+            );
+
+            let minted =
+                engine.mint_tuning_preview_token(manifest, query.ttl_seconds, sandbox_active)?;
+            Ok(TuningPreviewReport {
+                action: TuningAction::Apply,
+                lock_mode: minted.lock_mode.as_str().to_string(),
+                lock_mode_allows_apply: minted.lock_mode.allows_tuning_apply(),
+                sandbox_active,
+                lever_id: lever.lever_id,
+                kind: lever.kind,
+                backend: lever.backend,
+                current_value_id: lever.current_value_id,
+                current_label: lever.current_label,
+                proposed_value_id: target_opt.value_id,
+                proposed_label: target_opt.label,
+                backup_id: None,
+                will_create_backup: true,
+                diff_summary,
+                approval_token: minted.approval_token,
+                token_id: minted.token_id,
+                manifest_sha256: minted.manifest_sha256,
+                issued_at_epoch_ms: minted.issued_at_epoch_ms,
+                expires_at_epoch_ms: minted.expires_at_epoch_ms,
+            })
+        }
+        TuningAction::Restore => {
+            let backup_id = query
+                .backup_id
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or_default();
+            let verified = engine
+                .tuning_backup_manager()
+                .load_and_verify_backup(backup_id)?;
+            let snap = verified.snapshot();
+
+            if (snap.backend == TuningBackend::Sandbox) != sandbox_active {
+                return Err(GuardError::PolicyDenied(format!(
+                    "tuning backup '{}' targets backend '{}' which does not match current sandbox mode (sandbox_active={sandbox_active})",
+                    snap.backup_id,
+                    snap.backend.as_str()
+                ))
+                .into());
+            }
+
+            let lever_opt = list_report
+                .levers
+                .into_iter()
+                .find(|l| l.lever_id == snap.lever_id);
+            let (modifiable, unmod_reason, current_value_id, current_label) = match lever_opt {
+                Some(l) => (
+                    l.modifiable,
+                    l.unmodifiable_reason,
+                    l.current_value_id,
+                    l.current_label,
+                ),
+                None => (
+                    false,
+                    Some("tuning_lever_not_available_on_host".to_string()),
+                    None,
+                    None,
+                ),
+            };
+
+            let manifest = TuningMutationManifest::build_restore(
+                &verified,
+                modifiable,
+                unmod_reason.as_deref(),
+            )?;
+
+            let diff_summary = format!(
+                "Will restore reversible tuning lever '{}' ({}) from verified backup '{}' to '{}' ({}).",
+                snap.lever_id,
+                snap.backend.as_str(),
+                snap.backup_id,
+                snap.original_label,
+                snap.original_value_id
+            );
+
+            let lever_id = snap.lever_id.clone();
+            let kind = snap.kind;
+            let backend = snap.backend;
+            let proposed_value_id = snap.original_value_id.clone();
+            let proposed_label = snap.original_label.clone();
+            let snap_backup_id = snap.backup_id.clone();
+
+            let minted =
+                engine.mint_tuning_preview_token(manifest, query.ttl_seconds, sandbox_active)?;
+            Ok(TuningPreviewReport {
+                action: TuningAction::Restore,
+                lock_mode: minted.lock_mode.as_str().to_string(),
+                lock_mode_allows_apply: minted.lock_mode.allows_tuning_apply(),
+                sandbox_active,
+                lever_id,
+                kind,
+                backend,
+                current_value_id,
+                current_label,
+                proposed_value_id,
+                proposed_label,
+                backup_id: Some(snap_backup_id),
+                will_create_backup: false,
+                diff_summary,
+                approval_token: minted.approval_token,
+                token_id: minted.token_id,
+                manifest_sha256: minted.manifest_sha256,
+                issued_at_epoch_ms: minted.issued_at_epoch_ms,
+                expires_at_epoch_ms: minted.expires_at_epoch_ms,
+            })
+        }
+    }
+}
+
+/// Executes the backup-first or verified-restore mutation for `tuning.apply` after token verification.
+pub fn run_tuning_apply_with_verified_token(
+    runtime: &dyn PlatformTuningOps,
+    engine: &GuardEngine<'_>,
+    token: VerifiedExecutionToken,
+) -> Result<(TuningMutationExecution, bool), GuardError> {
+    let policy = engine.deny_zone_policy_strict()?;
+    let sandbox_opt = resolve_custom_tuning_dir(runtime, &policy)?;
+    let sandbox_active = sandbox_opt.is_some();
+    let action = token.tuning_manifest()?.action;
+
+    match action {
+        TuningAction::Apply => match sandbox_opt {
+            Some(sandbox_root) => {
+                let receipt = tuning_sandbox::prepare_sandbox_tuning_backup(
+                    runtime,
+                    engine,
+                    &sandbox_root,
+                    &token,
+                )?;
+                let mutator = tuning_sandbox::SandboxTuningMutator::new(runtime, sandbox_root);
+                let exec = mutator.apply_tuning_change(token, receipt)?;
+                Ok((exec, sandbox_active))
+            }
+            None => {
+                let receipt = runtime.prepare_host_tuning_backup(engine, &token)?;
+                let mutator = runtime.host_tuning_mutator();
+                let exec = mutator.apply_tuning_change(token, receipt)?;
+                Ok((exec, sandbox_active))
+            }
+        },
+        TuningAction::Restore => {
+            let backup_id = token
+                .tuning_manifest()?
+                .backup_id
+                .clone()
+                .unwrap_or_default();
+            let verified_backup = engine
+                .tuning_backup_manager()
+                .load_and_verify_backup(&backup_id)?;
+            if (verified_backup.snapshot().backend == TuningBackend::Sandbox) != sandbox_active {
+                return Err(GuardError::PolicyDenied(format!(
+                    "tuning backup '{}' backend '{}' does not match current sandbox mode",
+                    verified_backup.snapshot().backup_id,
+                    verified_backup.snapshot().backend.as_str()
+                )));
+            }
+            match sandbox_opt {
+                Some(sandbox_root) => {
+                    let mutator = tuning_sandbox::SandboxTuningMutator::new(runtime, sandbox_root);
+                    let exec = mutator.apply_tuning_restore(token, verified_backup)?;
+                    Ok((exec, sandbox_active))
+                }
+                None => {
+                    let mutator = runtime.host_tuning_mutator();
+                    let exec = mutator.apply_tuning_restore(token, verified_backup)?;
+                    Ok((exec, sandbox_active))
+                }
+            }
+        }
+    }
+}
+
+/// Executes read-only `tuning.backups` inventory with live HMAC + SHA-256 verification.
+pub fn run_tuning_backups(
+    engine: &GuardEngine<'_>,
+    query: &TuningBackupsQuery,
+) -> Result<TuningBackupsReport, TuningOperationError> {
+    validate_tuning_backups_query(query)?;
+    let mgr = engine.tuning_backup_manager();
+    let backups_dir = mgr.backups_dir().to_string_lossy().into_owned();
+    let (total_backups, backups) = mgr.list_backups(query.limit, query.lever_id.as_deref())?;
+    let returned_backups = backups.len() as u32;
+    Ok(TuningBackupsReport {
         backups_dir,
         total_backups,
         returned_backups,
@@ -653,6 +1031,7 @@ mod tests {
                 max_depth: 4,
                 top_n: 10,
                 max_entries: 1000,
+                profile: None,
             })
             .expect("analyze should succeed");
 

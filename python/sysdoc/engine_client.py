@@ -41,6 +41,10 @@ from sysdoc.protocol import (
     StorageTreeData,
     SystemInfoData,
     SystemProcessesData,
+    TuningApplyData,
+    TuningBackupsData,
+    TuningListData,
+    TuningPreviewData,
 )
 
 LOGGER = logging.getLogger(__name__)
@@ -322,8 +326,9 @@ class _TypedCommandsMixin:
         max_depth: int = 4,
         top_n: int = 20,
         max_entries: int = 200_000,
+        profile: str | None = None,
     ) -> StorageAnalyzeData:
-        """Run a read-only bounded storage usage analysis."""
+        """Run a read-only bounded storage usage or developer bloat profile analysis."""
         args: dict[str, Any] = {
             "max_depth": max_depth,
             "top_n": top_n,
@@ -331,6 +336,8 @@ class _TypedCommandsMixin:
         }
         if path is not None:
             args["path"] = path
+        if profile is not None:
+            args["profile"] = profile
         resp = self.call("storage.analyze", args)
         assert resp.data is not None
         return StorageAnalyzeData.from_dict(resp.data)
@@ -342,8 +349,10 @@ class _TypedCommandsMixin:
         min_age_seconds: int = 3600,
         max_candidates: int = 5000,
         ttl_seconds: int = 300,
+        profile: str | None = None,
+        root_path: str | None = None,
     ) -> StoragePreviewData:
-        """Discover eligible allowlisted temp/cache files and mint a signed approval token."""
+        """Discover eligible allowlisted temp/cache or bloat files and mint an approval token."""
         args: dict[str, Any] = {
             "min_age_seconds": min_age_seconds,
             "max_candidates": max_candidates,
@@ -351,6 +360,10 @@ class _TypedCommandsMixin:
         }
         if categories:
             args["categories"] = categories
+        if profile is not None:
+            args["profile"] = profile
+        if root_path is not None:
+            args["root_path"] = root_path
         resp = self.call("storage.preview", args)
         assert resp.data is not None
         return StoragePreviewData.from_dict(resp.data)
@@ -545,6 +558,71 @@ class _TypedCommandsMixin:
         )
         assert resp.data is not None
         return LogsRecentData.from_dict(resp.data)
+
+    # --- Guarded Reversible Tuning Commands ---
+
+    def list_tuning(self) -> TuningListData:
+        """Discover reversible unprivileged OS or sandbox tuning levers read-only."""
+        resp = self.call("tuning.list", {})
+        assert resp.data is not None
+        return TuningListData.from_dict(resp.data)
+
+    def preview_tuning(
+        self,
+        *,
+        action: str,
+        lever_id: str | None = None,
+        target_value_id: str | None = None,
+        backup_id: str | None = None,
+        ttl_seconds: int = 300,
+    ) -> TuningPreviewData:
+        """Preview a reversible tuning mutation (`apply` or `restore`) and mint an `sd2.` token."""
+        args: dict[str, Any] = {
+            "action": action,
+            "ttl_seconds": ttl_seconds,
+        }
+        if lever_id is not None:
+            args["lever_id"] = lever_id
+        if target_value_id is not None:
+            args["target_value_id"] = target_value_id
+        if backup_id is not None:
+            args["backup_id"] = backup_id
+        resp = self.call("tuning.preview", args)
+        assert resp.data is not None
+        return TuningPreviewData.from_dict(resp.data)
+
+    def apply_tuning(
+        self,
+        *,
+        approval_token: str,
+        manifest_sha256: str,
+        confirm: bool = True,
+    ) -> TuningApplyData:
+        """Apply a signed reversible tuning mutation token (requires ElevatedMaintenance)."""
+        resp = self.call(
+            "tuning.apply",
+            {
+                "approval_token": approval_token,
+                "manifest_sha256": manifest_sha256,
+                "confirm": confirm,
+            },
+        )
+        assert resp.data is not None
+        return TuningApplyData.from_dict(resp.data)
+
+    def list_tuning_backups(
+        self,
+        *,
+        limit: int = 50,
+        lever_id: str | None = None,
+    ) -> TuningBackupsData:
+        """List authenticated reversible tuning backup snapshots with HMAC/SHA-256 verification."""
+        args: dict[str, Any] = {"limit": limit}
+        if lever_id is not None:
+            args["lever_id"] = lever_id
+        resp = self.call("tuning.backups", args)
+        assert resp.data is not None
+        return TuningBackupsData.from_dict(resp.data)
 
 
 class EngineClient(_TypedCommandsMixin):

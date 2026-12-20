@@ -2,12 +2,13 @@
 
 use clap::{Parser, Subcommand, ValueEnum};
 use sysdoc_core::{
-    ProcessSortField, StartupAction, DEFAULT_ANALYZE_MAX_DEPTH, DEFAULT_ANALYZE_MAX_ENTRIES,
-    DEFAULT_ANALYZE_TOP_N, DEFAULT_AUDIT_LIST_LIMIT, DEFAULT_CONNECTIONS_LIMIT,
-    DEFAULT_LOGS_RECENT_LIMIT, DEFAULT_LOGS_SINCE_HOURS, DEFAULT_MAX_DUPLICATE_GROUPS,
-    DEFAULT_MIN_DUPLICATE_BYTES, DEFAULT_PREVIEW_MAX_CANDIDATES, DEFAULT_PREVIEW_MIN_AGE_SECONDS,
-    DEFAULT_PROCESS_LIMIT, DEFAULT_STARTUP_BACKUPS_LIMIT, DEFAULT_TREE_MAX_DEPTH,
-    DEFAULT_TREE_MAX_ENTRIES, DEFAULT_TREE_TOP_DIRS, DEFAULT_TREE_TOP_FILES,
+    ProcessSortField, StartupAction, TuningAction, DEFAULT_ANALYZE_MAX_DEPTH,
+    DEFAULT_ANALYZE_MAX_ENTRIES, DEFAULT_ANALYZE_TOP_N, DEFAULT_AUDIT_LIST_LIMIT,
+    DEFAULT_CONNECTIONS_LIMIT, DEFAULT_LOGS_RECENT_LIMIT, DEFAULT_LOGS_SINCE_HOURS,
+    DEFAULT_MAX_DUPLICATE_GROUPS, DEFAULT_MIN_DUPLICATE_BYTES, DEFAULT_PREVIEW_MAX_CANDIDATES,
+    DEFAULT_PREVIEW_MIN_AGE_SECONDS, DEFAULT_PROCESS_LIMIT, DEFAULT_STARTUP_BACKUPS_LIMIT,
+    DEFAULT_TREE_MAX_DEPTH, DEFAULT_TREE_MAX_ENTRIES, DEFAULT_TREE_TOP_DIRS,
+    DEFAULT_TREE_TOP_FILES, DEFAULT_TUNING_BACKUPS_LIMIT,
 };
 use sysdoc_guard::DEFAULT_TOKEN_TTL_SECONDS;
 use sysdoc_protocol::{RequestEnvelope, PROTOCOL_VERSION};
@@ -104,6 +105,8 @@ pub enum CliSubcommand {
         top_n: u32,
         #[arg(long, default_value_t = DEFAULT_ANALYZE_MAX_ENTRIES)]
         max_entries: u32,
+        #[arg(long)]
+        profile: Option<String>,
     },
     /// Dry-run cleanup preview minting a signed approval token.
     StoragePreview {
@@ -117,6 +120,10 @@ pub enum CliSubcommand {
         max_candidates: u32,
         #[arg(long, default_value_t = DEFAULT_TOKEN_TTL_SECONDS)]
         ttl_seconds: u64,
+        #[arg(long)]
+        profile: Option<String>,
+        #[arg(long)]
+        root_path: Option<String>,
     },
     /// Apply a signed storage cleanup manifest with explicit confirmation.
     StorageApply {
@@ -243,6 +250,64 @@ pub enum CliSubcommand {
         #[arg(long)]
         no_crash_dumps: bool,
     },
+    /// Read-only discovery of reversible OS or sandbox tuning levers.
+    TuningList {
+        #[arg(long, default_value = "cli-oneshot-1")]
+        request_id: String,
+    },
+    /// Dry-run preview of a reversible tuning apply or restore action.
+    TuningPreview {
+        #[arg(long, default_value = "cli-oneshot-1")]
+        request_id: String,
+        #[arg(long, value_enum)]
+        action: CliTuningAction,
+        #[arg(long)]
+        lever_id: Option<String>,
+        #[arg(long)]
+        target_value_id: Option<String>,
+        #[arg(long)]
+        backup_id: Option<String>,
+        #[arg(long, default_value_t = DEFAULT_TOKEN_TTL_SECONDS)]
+        ttl_seconds: u64,
+    },
+    /// Apply a signed reversible tuning mutation token (requires ElevatedMaintenance).
+    TuningApply {
+        #[arg(long, default_value = "cli-oneshot-1")]
+        request_id: String,
+        #[arg(long)]
+        approval_token: String,
+        #[arg(long)]
+        manifest_sha256: String,
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// List HMAC-authenticated reversible tuning backup snapshots.
+    TuningBackups {
+        #[arg(long, default_value = "cli-oneshot-1")]
+        request_id: String,
+        #[arg(long, default_value_t = DEFAULT_TUNING_BACKUPS_LIMIT)]
+        limit: u32,
+        #[arg(long)]
+        lever_id: Option<String>,
+    },
+}
+
+/// Tuning mutation action selector for `tuning-preview`.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CliTuningAction {
+    #[value(name = "apply")]
+    Apply,
+    #[value(name = "restore")]
+    Restore,
+}
+
+impl From<CliTuningAction> for TuningAction {
+    fn from(val: CliTuningAction) -> Self {
+        match val {
+            CliTuningAction::Apply => Self::Apply,
+            CliTuningAction::Restore => Self::Restore,
+        }
+    }
 }
 
 /// Startup mutation action selector for `startup-preview`.
@@ -371,6 +436,7 @@ impl CliSubcommand {
                 max_depth,
                 top_n,
                 max_entries,
+                profile,
             } => {
                 let mut args = serde_json::json!({
                     "max_depth": max_depth,
@@ -379,6 +445,9 @@ impl CliSubcommand {
                 });
                 if let Some(p) = path {
                     args["path"] = serde_json::Value::String(p);
+                }
+                if let Some(prof) = profile {
+                    args["profile"] = serde_json::Value::String(prof);
                 }
                 RequestEnvelope {
                     protocol_version: PROTOCOL_VERSION,
@@ -393,6 +462,8 @@ impl CliSubcommand {
                 min_age_seconds,
                 max_candidates,
                 ttl_seconds,
+                profile,
+                root_path,
             } => {
                 let mut args = serde_json::json!({
                     "min_age_seconds": min_age_seconds,
@@ -401,6 +472,12 @@ impl CliSubcommand {
                 });
                 if !categories.is_empty() {
                     args["categories"] = serde_json::json!(categories);
+                }
+                if let Some(prof) = profile {
+                    args["profile"] = serde_json::Value::String(prof);
+                }
+                if let Some(rp) = root_path {
+                    args["root_path"] = serde_json::Value::String(rp);
                 }
                 RequestEnvelope {
                     protocol_version: PROTOCOL_VERSION,
@@ -603,6 +680,74 @@ impl CliSubcommand {
                     "include_crash_dumps": !no_crash_dumps,
                 }),
             },
+            Self::TuningList { request_id } => RequestEnvelope {
+                protocol_version: PROTOCOL_VERSION,
+                request_id,
+                command: "tuning.list".to_string(),
+                arguments: serde_json::json!({}),
+            },
+            Self::TuningPreview {
+                request_id,
+                action,
+                lever_id,
+                target_value_id,
+                backup_id,
+                ttl_seconds,
+            } => {
+                let act: TuningAction = action.into();
+                let mut args = serde_json::json!({
+                    "action": act,
+                    "ttl_seconds": ttl_seconds,
+                });
+                if let Some(lid) = lever_id {
+                    args["lever_id"] = serde_json::Value::String(lid);
+                }
+                if let Some(tv) = target_value_id {
+                    args["target_value_id"] = serde_json::Value::String(tv);
+                }
+                if let Some(bid) = backup_id {
+                    args["backup_id"] = serde_json::Value::String(bid);
+                }
+                RequestEnvelope {
+                    protocol_version: PROTOCOL_VERSION,
+                    request_id,
+                    command: "tuning.preview".to_string(),
+                    arguments: args,
+                }
+            }
+            Self::TuningApply {
+                request_id,
+                approval_token,
+                manifest_sha256,
+                confirm,
+            } => RequestEnvelope {
+                protocol_version: PROTOCOL_VERSION,
+                request_id,
+                command: "tuning.apply".to_string(),
+                arguments: serde_json::json!({
+                    "approval_token": approval_token,
+                    "manifest_sha256": manifest_sha256,
+                    "confirm": confirm,
+                }),
+            },
+            Self::TuningBackups {
+                request_id,
+                limit,
+                lever_id,
+            } => {
+                let mut args = serde_json::json!({
+                    "limit": limit,
+                });
+                if let Some(lid) = lever_id {
+                    args["lever_id"] = serde_json::Value::String(lid);
+                }
+                RequestEnvelope {
+                    protocol_version: PROTOCOL_VERSION,
+                    request_id,
+                    command: "tuning.backups".to_string(),
+                    arguments: args,
+                }
+            }
         }
     }
 }

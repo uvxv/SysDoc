@@ -8,17 +8,17 @@ SysDoc is a cross-platform local System Management & Developer Environment Manag
 
 SysDoc enforces a strict one-way 5-crate Rust dependency graph (`unsafe_code = "forbid"` in all crates) paired with a standard-library-only Python frontend:
 
-1. **`crates/sysdoc-core`** *(zero internal crate deps)* — Platform-independent domain models (`SystemInfoReport`, `ProcessSnapshotReport`, `StorageAnalyzeReport`, `StartupEntry`, `StartupListReport`, `StartupPreviewReport`, `StartupApplyReport`, `StartupBackupsReport`), input bounds policies, and read-only provider traits.
+1. **`crates/sysdoc-core`** *(zero internal crate deps)* — Platform-independent domain models (`SystemInfoReport`, `ProcessSnapshotReport`, `StorageAnalyzeReport`, `BloatProfile`, `StartupEntry`, `StartupListReport`, `StartupPreviewReport`, `StartupApplyReport`, `StartupBackupsReport`, `TuningListReport`, `TuningPreviewReport`, `TuningApplyReport`, `TuningBackupsReport`), input bounds policies, and read-only provider traits.
 2. **`crates/sysdoc-guard`** *(depends on `sysdoc-core`)* — Central security boundary enforcing:
-   - **`LockMode`:** `Locked` (all mutations blocked), `Standard` (default; permits allowlisted `storage.apply` only), and `ElevatedMaintenance` (required for reversible user-scoped `startup.apply` mutations).
-   - **`DenyZonePolicy`:** Deepest-existing-ancestor canonicalization protecting filesystem roots, `$HOME` / `%USERPROFILE%`, `Documents`/`Desktop`/`Downloads`, `.ssh`/`.git`/`.gnupg`/`.aws`, system OS directories, and `<guard_data_dir>` itself.
-   - **HMAC-SHA256 `sd2.` Tokens & Replay Ledger:** Constant-time verified Preview -> Apply tokens bound to canonical `CleanupManifest` or `StartupMutationManifest` SHA-256 digests and consumed once via kernel-atomic `create_new(true)` markers (`<guard_dir>/consumed/<token_id>.used`).
-   - **HMAC-Authenticated Startup Backups (`StartupBackupManager`):** Writes `<guard_dir>/backups/startup/<backup_id>.json` containing verbatim raw payload bytes (`payload_hex`), `payload_sha256`, and `snapshot_hmac_sha256` over all backup metadata, returning a sealed move-only `BackupReceipt` before any OS mutation can execute.
-   - **Hash-Chained Audit Log (`audit.jsonl`):** `std::fs::File::lock()`-protected append-only SHA-256 hash chain verified **before** every `storage.apply` or `startup.apply` mutation (failing closed with exit code `10` if tampered).
-3. **`crates/sysdoc-platform`** *(depends on `sysdoc-core`, `sysdoc-guard`)* — **Sole crate allowed to contain `#[cfg(target_os = "...")]` (`src/lib.rs`)** and OS modules (`windows/`, `linux/`, `macos/`). Hosts `WarmTelemetrySession` (warm `sysinfo::System` + warm `network.interfaces` throughput baselines), read-only storage analysis & `storage.tree` explorer (with 3-stage SHA-256 duplicate finder), unprivileged hardware/sensor/power/socket/crash-log collectors, TOCTOU-safe storage cleanup, cross-platform startup discovery, and token + backup-gated `SafeStartupMutator` adapters.
-4. **`crates/sysdoc-protocol`** *(depends on `sysdoc-core`, `sysdoc-guard`)* — Strict `#[serde(deny_unknown_fields)]` request parsing across 21 Protocol v1 commands, `1 MiB` frame cap, and canonical exit codes (`0, 2..=10`).
+   - **`LockMode`:** `Locked` (all mutations blocked), `Standard` (default; permits allowlisted `storage.apply` and bloat profile cleanup only), and `ElevatedMaintenance` (required for reversible user-scoped `startup.apply` and `tuning.apply` mutations).
+   - **`DenyZonePolicy` & Monotonic `deny_zones.toml`:** Longest-existing-ancestor canonicalization protecting filesystem roots, `$HOME` / `%USERPROFILE%`, `Documents`/`Desktop`/`Downloads`, `.ssh`/`.git`/`.gnupg`/`.aws`, system OS directories, and `<guard_data_dir>` itself, plus strictly monotonic user-defined extensions in `<guard_data_dir>/deny_zones.toml` and `SYSDOC_USER_DENY_ZONES` (corrupted or symlinked files fail closed with `POLICY_DENIED`, exit `8`).
+   - **HMAC-SHA256 `sd2.` Tokens & Replay Ledger:** Constant-time verified Preview -> Apply tokens bound to canonical `CleanupManifest`, `StartupMutationManifest`, or `TuningMutationManifest` SHA-256 digests and consumed once via kernel-atomic `create_new(true)` markers (`<guard_dir>/consumed/<token_id>.used`).
+   - **HMAC-Authenticated Backups (`StartupBackupManager` & `TuningBackupManager`):** Writes `<guard_dir>/backups/{startup,tuning}/<backup_id>.json` containing verbatim raw payload bytes (`payload_hex`), `payload_sha256`, and `snapshot_hmac_sha256` over all backup metadata, returning a sealed move-only `BackupReceipt` / `TuningBackupReceipt` before any OS mutation can execute.
+   - **Hash-Chained Audit Log (`audit.jsonl`):** `std::fs::File::lock()`-protected append-only SHA-256 hash chain verified **before** every `storage.apply`, `startup.apply`, or `tuning.apply` mutation (failing closed with exit code `10` if tampered).
+3. **`crates/sysdoc-platform`** *(depends on `sysdoc-core`, `sysdoc-guard`)* — **Sole crate allowed to contain `#[cfg(target_os = "...")]` (`src/lib.rs`)** and OS modules (`windows/`, `linux/`, `macos/`). Hosts `WarmTelemetrySession` (warm `sysinfo::System` + warm `network.interfaces` throughput baselines), read-only storage analysis, marker-verified developer bloat scanners, & `storage.tree` explorer (with 3-stage SHA-256 duplicate finder), unprivileged hardware/sensor/power/socket/crash-log collectors, TOCTOU-safe storage cleanup, cross-platform startup discovery, and token + backup-gated `SafeStartupMutator` & `SafeTuningMutator` adapters.
+4. **`crates/sysdoc-protocol`** *(depends on `sysdoc-core`, `sysdoc-guard`)* — Strict `#[serde(deny_unknown_fields)]` request parsing across 25 Protocol v1 commands, `1 MiB` frame cap, and canonical exit codes (`0, 2..=10`).
 5. **`crates/sysdoc-cli`** *(depends on all four)* — Headless binary supporting one-shot execution (`--stdin`, `--request-json`, subcommands) and persistent session-scoped `sysdoc-cli serve` mode (`stdout` = NDJSON only; `stderr` = `tracing` diagnostics).
-6. **`python/sysdoc/`** — Installable Python 3.11+ package (`shell=False`, explicit per-request timeouts, `EngineClient` for one-shot commands, `SessionEngineClient` for warm `serve` sessions, `fs_output` atomic non-symlink artifact writer, terminal/JSON formatters, the **Developer Environment Manager (`sysdoc.projects`)** under `projects/` + `templates/`, **Workload Diagnostics (`sysdoc.diagnostics`)**, **Golden Baselines (`sysdoc.baseline`)**, **Health Reports (`sysdoc.reports`)**, and **Privacy-Safe Support Bundles (`sysdoc.bundle`)**).
+6. **`python/sysdoc/`** — Installable Python 3.11+ package (`shell=False`, explicit per-request timeouts, `EngineClient` for one-shot commands, `SessionEngineClient` for warm `serve` sessions, `fs_output` atomic non-symlink artifact writer, `guard_config` monotonic `deny_zones.toml` helpers, terminal/JSON formatters, the **Developer Environment Manager (`sysdoc.projects`)** under `projects/` + `templates/`, **Workload Diagnostics & Controlled A/B Comparator (`sysdoc.diagnostics`)**, **Reversible Startup-Set Orchestrator (`sysdoc.tuning`)**, **Golden Baselines (`sysdoc.baseline`)**, **Health Reports (`sysdoc.reports`)**, and **Privacy-Safe Support Bundles (`sysdoc.bundle`)**).
 
 ---
 
@@ -58,6 +58,10 @@ sysdoc diag record --output ./workload.jsonl -- python -m pytest -q
 # Run evidence-based analyzers (memory pressure, thermal throttling, power behavior, bottlenecks)
 sysdoc diag analyze ./trace.jsonl
 
+# Controlled A/B workload trace comparison with automated environmental validity checks
+sysdoc diag compare ./before.jsonl ./after.jsonl
+sysdoc diag compare ./before.jsonl ./after.jsonl --metric-name "1% Low FPS" --baseline-metric 88.5 --candidate-metric 110.2 --higher-is-better
+
 # Capture a SHA-256-sealed golden baseline and detect configuration drift
 sysdoc baseline capture --output ./golden-baseline.json --label workstation-v1
 sysdoc baseline diff ./golden-baseline.json
@@ -80,6 +84,17 @@ sysdoc storage clean --dry-run
 
 # Interactive confirmation + token-gated cleanup + audit record
 sysdoc storage clean --apply
+
+# Monotonic user-defined deny zones (`<guard_data_dir>/deny_zones.toml`, zero shell hooks)
+sysdoc guard deny-zones list
+sysdoc guard deny-zones add ~/Projects/frozen-vendor-monorepo
+sysdoc guard deny-zones remove ~/Projects/frozen-vendor-monorepo
+
+# Marker-verified developer bloat cleanup (`dev-node`, `dev-rust`, `dev-python`, `dev-caches`, `dev-all`)
+sysdoc storage bloat profiles
+sysdoc storage bloat analyze ~/Projects --profile dev-all
+sysdoc storage bloat clean ~/Projects --profile dev-rust --dry-run
+sysdoc storage bloat clean ~/Projects --profile dev-rust --apply
 ```
 
 ### Startup Discovery & Reversible User-Scoped Startup Edits (`LockMode::ElevatedMaintenance`)
@@ -103,6 +118,27 @@ SYSDOC_LOCK_MODE=elevated_maintenance sysdoc startup restore <backup_id> --apply
 # Verify full hash-chained audit trail
 sysdoc audit verify
 sysdoc audit list --limit 20
+```
+
+### Guarded Reversible Power-Plan Tuning & Startup Sets (`LockMode::ElevatedMaintenance`)
+```bash
+# Inspect unprivileged OS power-plan levers (`powercfg.exe` on Windows, `powerprofilesctl` on Linux, read-only `pmset` on macOS)
+sysdoc tuning list
+
+# Preview switching the active power plan/profile (mints single-use sd2. token, mutates nothing)
+sysdoc tuning power set <plan_id> --dry-run
+
+# Apply under ElevatedMaintenance (verifies audit chain, saves HMAC prior-state backup, applies, post-verifies, audits)
+SYSDOC_LOCK_MODE=elevated_maintenance sysdoc tuning power set <plan_id> --apply
+
+# Inspect verified tuning backups and roll back in one command
+sysdoc tuning backups
+SYSDOC_LOCK_MODE=elevated_maintenance sysdoc tuning restore <backup_id> --apply
+
+# Preview, apply, and roll back a reversible set of user-scoped startup items via SHA-256-sealed receipt
+sysdoc tuning startup-set preview --entry <entry_id_1> --entry <entry_id_2>
+SYSDOC_LOCK_MODE=elevated_maintenance sysdoc tuning startup-set apply --entry <entry_id_1> --entry <entry_id_2> --output ./startup-set-receipt.json --yes
+SYSDOC_LOCK_MODE=elevated_maintenance sysdoc tuning startup-set restore ./startup-set-receipt.json --yes
 ```
 
 ### Developer Environment Management (`sysdoc env` & `sysdoc project`)
@@ -157,3 +193,5 @@ author = "Platform Team"
 | `SYSDOC_CUSTOM_CLEAN_ROOTS` | Replaces default OS temp/cache roots for isolated `storage.preview`/`storage.apply` testing (validated against `DenyZonePolicy`). |
 | `SYSDOC_CUSTOM_STARTUP_DIR` | Isolates `startup.*` commands strictly to a `DenyZonePolicy`-validated sandbox directory (`<dir>/user/*.desktop` and `<dir>/system/*.desktop`) for deterministic cross-OS CI testing. |
 | `SYSDOC_CUSTOM_LOGS_DIR` | Redirects `logs.recent` strictly to a validated non-symlink fixture directory (`*.wevt.xml`, `*.journal.jsonl`, `*.ips`, `*.crash`, `*.dmp`, `*.core`) for deterministic cross-OS testing. |
+| `SYSDOC_USER_DENY_ZONES` | Appends OS-path-separated (`;` on Windows, `:` on Unix) monotonic protected directories on top of `<guard_dir>/deny_zones.toml` and the embedded `DenyZonePolicy` floor. |
+| `SYSDOC_CUSTOM_TUNING_DIR` | Isolates `tuning.{list,preview,apply,backups}` to a `DenyZonePolicy`-validated non-symlink sandbox directory (`power_plan.json`) for deterministic cross-OS CI verification. |

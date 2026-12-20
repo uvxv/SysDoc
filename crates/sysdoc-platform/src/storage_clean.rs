@@ -44,9 +44,12 @@ pub fn preview_storage_cleanup(
     engine: &GuardEngine<'_>,
     query: &StoragePreviewQuery,
 ) -> Result<StoragePreviewReport, StoragePreviewError> {
+    if query.profile.is_some() {
+        return crate::storage_bloat::preview_bloat_cleanup(fs_ops, engine, query);
+    }
     validate_storage_preview_query(query)?;
 
-    let policy = engine.deny_zone_policy();
+    let policy = engine.deny_zone_policy_strict()?;
     let (active_roots, custom_clean_roots_active) = resolve_active_clean_roots(fs_ops, &policy)?;
     let lock_res = engine.inspect_lock_mode();
     let now_epoch_ms = current_epoch_ms();
@@ -264,6 +267,9 @@ pub fn preview_storage_cleanup(
         manifest_sha256: minted.manifest_sha256,
         issued_at_epoch_ms: minted.issued_at_epoch_ms,
         expires_at_epoch_ms: minted.expires_at_epoch_ms,
+        profile: None,
+        workspace_root: None,
+        matched_artifacts: Vec::new(),
     })
 }
 
@@ -283,7 +289,7 @@ impl SafeStorageMutator for PlatformStorageCleaner<'_> {
         &self,
         token: VerifiedExecutionToken,
     ) -> Result<StorageCleanupExecution, GuardError> {
-        let policy = DenyZonePolicy::from_context(self.fs_ops);
+        let policy = DenyZonePolicy::from_context_strict(self.fs_ops)?;
         let case_insensitive = self.fs_ops.case_insensitive_paths();
 
         let mut files: Vec<&ManifestTarget> = Vec::new();

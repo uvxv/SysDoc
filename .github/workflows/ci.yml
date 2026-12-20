@@ -231,3 +231,24 @@ jobs:
                   env,
               )
               run(["sysdoc", "bundle", "verify", str(bundle_path), "--json"], env)
+
+              # User Deny Zones, Developer Bloat Profiles, A/B Comparison & Reversible Tuning smoke checks
+              vault_dir = root / "protected_vault"
+              bloat_ws = root / "bloat_ws"
+              tuning_dir = root / "tuning_sandbox"
+              (bloat_ws / "demo_crate" / "target" / "debug").mkdir(parents=True)
+              (bloat_ws / "demo_crate" / "Cargo.toml").write_text('[package]\nname = "demo"\n', encoding="utf-8")
+              (bloat_ws / "demo_crate" / "target" / "debug" / "art.bin").write_bytes(b"ci-bloat")
+              tuning_dir.mkdir()
+              env["SYSDOC_CUSTOM_TUNING_DIR"] = str(tuning_dir)
+
+              run(["sysdoc", "guard", "deny-zones", "add", str(vault_dir), "--json"], env)
+              run(["sysdoc", "guard", "deny-zones", "list", "--json"], env)
+              run(["sysdoc", "guard", "deny-zones", "remove", str(vault_dir), "--json"], env)
+              run(["sysdoc", "storage", "bloat", "profiles", "--json"], env)
+              run(["sysdoc", "storage", "bloat", "analyze", str(bloat_ws), "--profile", "dev-all", "--json"], env)
+              run(["sysdoc", "storage", "bloat", "clean", str(bloat_ws), "--profile", "dev-all", "--dry-run", "--json"], env)
+              run(["sysdoc", "diag", "compare", str(trace_path), str(trace_path), "--json"], env)
+              run(["sysdoc", "tuning", "list", "--json"], env)
+              run(["sysdoc", "tuning", "power", "set", "performance", "--dry-run", "--json"], env)
+              run(["sysdoc", "tuning", "backups", "--json"], env)
