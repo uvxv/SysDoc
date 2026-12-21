@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from sysdoc.projects.profiles import ProjectProfile
     from sysdoc.projects.scaffold import ScaffoldResult
     from sysdoc.projects.toolchain import EnvCheckReport
+    from sysdoc.policy.checker import PolicyCheckReport
     from sysdoc.reports.generator import ReportWriteReceipt
     from sysdoc.tuning.startup_sets import (
         StartupSetApplyResult,
@@ -36,6 +37,14 @@ from sysdoc.protocol import (
     LogsRecentData,
     NetworkConnectionsData,
     NetworkInterfacesData,
+    PackagesListData,
+    QuarantineApplyData,
+    QuarantineListData,
+    QuarantinePreviewData,
+    RulesVerifyData,
+    SecurityPostureData,
+    SecurityScanData,
+    ServicesListData,
     StartupApplyData,
     StartupBackupsData,
     StartupListData,
@@ -47,6 +56,7 @@ from sysdoc.protocol import (
     StorageTreeNodeData,
     SystemInfoData,
     SystemProcessesData,
+    TasksListData,
     TuningApplyData,
     TuningBackupsData,
     TuningListData,
@@ -1557,4 +1567,332 @@ def format_startup_set_restore(result: StartupSetRestoreResult) -> str:
             f"- [{item.entry_id}] {item.name}: {prev} -> {item.resulting_state}  "
             f"(from backup {item.source_backup_id}, audit_seq={item.audit_sequence})"
         )
+    return "\n".join(lines)
+
+
+def format_services_list(report: ServicesListData) -> str:
+    """Render cross-OS read-only service discovery (`services.list`)."""
+    sb = " [SANDBOX]" if report.sandbox_active else ""
+    lines = [
+        f"OS Services Inventory{sb} (showing {report.returned_count} of {report.matched_count} matched / {report.total_count} total)",
+        "=" * 94,
+        f"{'STATE':<10}  {'START':<9}  {'SCOPE':<7}  {'PID':>7}  {'NAME':<28}  {'BINARY / SOURCE'}",
+        f"{'-' * 10}  {'-' * 9}  {'-' * 7}  {'-' * 7}  {'-' * 28}  {'-' * 24}",
+    ]
+    if not report.services:
+        lines.append("No services matched the filter criteria.")
+    else:
+        for s in report.services:
+            pid_s = str(s.pid) if s.pid is not None else "-"
+            bin_s = s.binary_path or s.source
+            lines.append(
+                f"{s.state:<10}  {s.start_mode:<9}  {s.scope:<7}  {pid_s:>7}  {s.name[:28]:<28}  {bin_s}"
+            )
+    _append_availability_notes(lines, report.availability_notes)
+    return "\n".join(lines)
+
+
+def format_tasks_list(report: TasksListData) -> str:
+    """Render cross-OS read-only scheduled tasks, timers, and cron jobs (`tasks.list`)."""
+    sb = " [SANDBOX]" if report.sandbox_active else ""
+    lines = [
+        f"Scheduled Tasks & Timers{sb} (showing {report.returned_count} of {report.matched_count} matched / {report.total_count} total)",
+        "=" * 94,
+        f"{'STATE':<10}  {'SCOPE':<7}  {'SOURCE':<20}  {'NAME':<28}  {'SCHEDULE / TARGET'}",
+        f"{'-' * 10}  {'-' * 7}  {'-' * 20}  {'-' * 28}  {'-' * 24}",
+    ]
+    if not report.tasks:
+        lines.append("No scheduled tasks matched the filter criteria.")
+    else:
+        for t in report.tasks:
+            sched = t.schedule_summary or "-"
+            tgt = t.target_binary_path or t.location
+            lines.append(
+                f"{t.state:<10}  {t.scope:<7}  {t.source[:20]:<20}  {t.name[:28]:<28}  [{sched}] {tgt}"
+            )
+    _append_availability_notes(lines, report.availability_notes)
+    return "\n".join(lines)
+
+
+def format_packages_list(report: PackagesListData) -> str:
+    """Render cross-OS read-only installed packages inventory (`packages.list`)."""
+    sb = " [SANDBOX]" if report.sandbox_active else ""
+    lines = [
+        f"Installed Software Packages{sb} (showing {report.returned_count} of {report.matched_count} matched / {report.total_count} total)",
+        "=" * 94,
+        f"{'SOURCE':<18}  {'SCOPE':<7}  {'VERSION':<20}  {'NAME'}",
+        f"{'-' * 18}  {'-' * 7}  {'-' * 20}  {'-' * 32}",
+    ]
+    if not report.packages:
+        lines.append("No installed packages matched the filter criteria.")
+    else:
+        for p in report.packages:
+            pub = f" ({p.publisher})" if p.publisher else ""
+            lines.append(
+                f"{p.source[:18]:<18}  {p.scope:<7}  {p.version[:20]:<20}  {p.name}{pub}"
+            )
+    _append_availability_notes(lines, report.availability_notes)
+    return "\n".join(lines)
+
+
+def format_security_posture(report: SecurityPostureData) -> str:
+    """Render Tier 1 OS defense posture and objective binary hygiene anomalies (`security.posture`)."""
+    sb = " [SANDBOX]" if report.sandbox_active else ""
+    av = report.antivirus
+    mac = report.mac_enforcement
+    enc = report.disk_encryption
+    fw = report.firewall
+    reb = report.reboot_pending
+    hyg = report.hygiene_summary
+
+    age_s = f"{av.signature_age_hours}h old" if av.signature_age_hours is not None else "N/A"
+    lines = [
+        f"Tier 1 Host Security Posture{sb}",
+        "=" * 84,
+        f"Antivirus / EDR   : {av.provider or 'N/A'} "
+        f"(installed={av.installed}, realtime={av.realtime_protection_enabled}, "
+        f"tamper={av.tamper_protection_enabled})",
+        f"AV Signatures     : version={av.signature_version or 'N/A'}, "
+        f"engine={av.engine_version or 'N/A'}, freshness={age_s}",
+        f"MAC / Integrity   : framework={mac.framework or 'N/A'}, mode={mac.mode or 'N/A'}, "
+        f"SIP={mac.sip_enabled}, Gatekeeper={mac.gatekeeper_enabled}",
+        f"Disk Encryption   : {enc.status} (provider={enc.provider or 'N/A'}, "
+        f"volumes={', '.join(enc.protected_volumes) or 'none'})",
+        f"Host Firewall     : {fw.status} (provider={fw.provider or 'N/A'}, profiles={fw.profiles})",
+        f"Reboot Pending    : {reb.reboot_required} "
+        f"({', '.join(reb.reasons) if reb.reasons else 'none'})",
+        "",
+        f"Startup & Task Binary Hygiene ({hyg.anomaly_count} anomaly candidate(s) / {hyg.inspected_targets} inspected)",
+        "-" * 84,
+    ]
+    if not report.hygiene_candidates:
+        lines.append("No binary hygiene anomalies detected across active startup and scheduled task targets.")
+    else:
+        for c in report.hygiene_candidates:
+            lines.append(
+                f"- [{c.candidate_id}] ({c.origin_kind}) {c.origin_name}: {c.target_path}"
+            )
+            lines.append(f"  Anomalies: {', '.join(c.anomalies)}")
+
+    _append_availability_notes(lines, report.availability_notes)
+    return "\n".join(lines)
+
+
+def format_rules_status(status_obj: dict[str, Any]) -> str:
+    """Render managed `uvxv/SysDoc-Rules` status."""
+    inst = "INSTALLED & VERIFIED" if status_obj.get("installed") else "NOT INSTALLED (empty)"
+    lines = [
+        f"SysDoc Managed Security Rules [{inst}]",
+        "=" * 78,
+        f"Rules Directory   : {status_obj.get('rules_dir')}",
+        f"YARA-X Engine     : v{status_obj.get('yara_x_version')}",
+        f"Compiled Rules    : {status_obj.get('rules_loaded', 0)} "
+        f"({status_obj.get('rule_files_checked', 0)} file(s))",
+        f"IOC / Allowlist   : {status_obj.get('ioc_hashes_loaded', 0)} IOC SHA-256 / "
+        f"{status_obj.get('allowlist_hashes_loaded', 0)} allowlisted",
+        f"Rule Pack SHA-256 : {status_obj.get('rule_pack_sha256') or 'none'}",
+    ]
+    manifest = status_obj.get("manifest")
+    if isinstance(manifest, dict):
+        lines.append(
+            f"Curated Release   : {manifest.get('pack_name')}@{manifest.get('release_tag')} "
+            f"(generated {manifest.get('generated_at_utc')})"
+        )
+    return "\n".join(lines)
+
+
+def format_rules_verify(report: RulesVerifyData) -> str:
+    """Render `security.rules.verify` output."""
+    badge = "VALID" if report.valid else "INVALID"
+    lines = [
+        f"Security Rule Pack Verification [{badge}]",
+        "=" * 78,
+        f"Target            : {report.rules_dir} ({report.target_kind})",
+        f"YARA-X Version    : {report.yara_x_version}",
+        f"Rules Loaded      : {report.rules_loaded} ({report.rule_files_checked} file(s))",
+        f"IOC / Allowlist   : {report.ioc_hashes_loaded} IOC / {report.allowlist_hashes_loaded} allowlist",
+        f"Rule Pack SHA-256 : {report.rule_pack_sha256 or 'none'}",
+    ]
+    for err in report.compile_errors:
+        lines.append(f"  Compile Error: {err}")
+    _append_availability_notes(lines, report.availability_notes)
+    return "\n".join(lines)
+
+
+def format_rules_update(receipt: dict[str, Any]) -> str:
+    """Render `sysdoc security rules update` receipt."""
+    return "\n".join(
+        [
+            f"Curated Security Rules Updated ({receipt.get('repo')}@{receipt.get('release_tag')})",
+            "=" * 78,
+            f"Rules Directory   : {receipt.get('rules_dir')}",
+            f"Archive           : {receipt.get('archive_filename')} "
+            f"(sha256={str(receipt.get('archive_sha256', ''))[:16]}...)",
+            f"Rule Pack SHA-256 : {receipt.get('rule_pack_sha256')}",
+            f"Loaded            : {receipt.get('rules_loaded')} YARA-X rules, "
+            f"{receipt.get('ioc_hashes_loaded')} IOC hashes, "
+            f"{receipt.get('allowlist_hashes_loaded')} allowlisted hashes",
+        ]
+    )
+
+
+def format_security_scan(report: SecurityScanData) -> str:
+    """Render Tier 2 bounded YARA-X + SHA-256 IOC scan findings (`security.scan`)."""
+    lines = [
+        f"Tier 2 Security Scan [{report.scan_status.upper()}]",
+        "=" * 84,
+        f"Scope             : {report.scope}",
+        f"Rules Source      : {report.rules_dir}",
+        f"Rule Pack SHA-256 : {report.rule_pack_sha256 or 'none (no rules configured)'}",
+        f"Rules / IOCs      : {report.rules_loaded} YARA-X rules, "
+        f"{report.ioc_hashes_loaded} IOC hashes "
+        f"(warm cache: {'hit' if report.warm_cache_hit else 'cold'})",
+        f"Files Scanned     : {report.files_scanned} / {report.files_discovered} discovered "
+        f"({format_bytes(report.total_bytes_scanned)})",
+        f"Suppressed/Skipped: {report.files_allowlisted} allowlisted, "
+        f"{report.files_skipped_oversized} oversized, {report.files_skipped_symlink} symlinks, "
+        f"{report.files_skipped_permission_denied} perm-denied, {report.files_timed_out} timed-out",
+        f"Findings          : {report.finding_count}",
+    ]
+    if report.findings:
+        lines.append("")
+        lines.append("Matched Findings (Read-Only — Zero Auto-Mutation)")
+        lines.append("-" * 84)
+        for f in report.findings:
+            lines.append(
+                f"* [{f.finding_id}] {f.path} ({format_bytes(f.file_size_bytes)}, sha256={f.content_sha256})"
+            )
+            for r in f.matched_rules:
+                tags_s = f" tags={r.tags}" if r.tags else ""
+                lines.append(
+                    f"    YARA: {r.namespace}:{r.identifier} "
+                    f"(matches={r.match_count}, offsets={r.match_offsets}){tags_s}"
+                )
+            for ioc in f.matched_iocs:
+                lbl = f" ({ioc.label})" if ioc.label else ""
+                lines.append(f"    IOC : {ioc.sha256}{lbl}")
+
+    _append_availability_notes(lines, report.availability_notes)
+    return "\n".join(lines)
+
+
+def format_quarantine_list(report: QuarantineListData) -> str:
+    """Render `.sdq` quarantine vault metadata (`quarantine.list`)."""
+    lines = [
+        f"Quarantine Vault (showing {report.returned_items} of {report.total_items})",
+        f"Directory: {report.quarantine_dir}",
+        "=" * 88,
+    ]
+    if not report.items:
+        lines.append("Quarantine vault is empty.")
+        return "\n".join(lines)
+
+    for item in report.items:
+        badge = "VALID" if (item.hmac_valid and item.payload_valid) else "CORRUPT"
+        fid = f" [finding={item.finding_id}]" if item.finding_id else ""
+        lines.append(
+            f"[{item.quarantine_id}] {badge:<7}  {format_bytes(item.file_size_bytes):>10}  "
+            f"{item.original_path}{fid}"
+        )
+        if item.corrupt_reason:
+            lines.append(f"  Error: {item.corrupt_reason}")
+    return "\n".join(lines)
+
+
+def format_quarantine_preview(preview: QuarantinePreviewData) -> str:
+    """Render dry-run `.sdq` quarantine/restore/purge preview and `sd2.` token."""
+    apply_note = "yes" if preview.lock_mode_allows_apply else "no (requires elevated_maintenance)"
+    lines = [
+        f"Quarantine Vault Preview ({preview.action.upper()} - Dry-Run)",
+        "=" * 64,
+        f"Action            : {preview.action}",
+        f"Target Path       : {preview.target_path}",
+        f"File Size         : {format_bytes(preview.file_size_bytes)}",
+        f"Content SHA-256   : {preview.content_sha256}",
+        f"Lock Mode         : {preview.lock_mode} (apply permitted: {apply_note})",
+    ]
+    if preview.quarantine_id:
+        lines.append(f"Quarantine ID     : {preview.quarantine_id}")
+    if preview.finding_id:
+        lines.append(f"Finding ID        : {preview.finding_id}")
+    lines.extend(
+        [
+            f"Summary           : {preview.diff_summary}",
+            f"Manifest SHA-256  : {preview.manifest_sha256}",
+            f"Approval Token    : {preview.approval_token}",
+            f"Expires Epoch ms  : {preview.expires_at_epoch_ms}",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def format_quarantine_apply(result: QuarantineApplyData) -> str:
+    """Render `.sdq` quarantine vault execution receipt and audit hash linkage."""
+    return "\n".join(
+        [
+            f"Quarantine Vault Action Applied ({result.action.upper()})",
+            "=" * 58,
+            f"Status             : {result.status}",
+            f"Quarantine ID      : {result.quarantine_id}",
+            f"Original Path      : {result.original_path}",
+            f"Vault Container    : {result.vault_path}",
+            f"Content SHA-256    : {result.content_sha256} ({format_bytes(result.file_size_bytes)})",
+            f"Vault Verified     : {'yes' if result.vault_verified else 'NO'}",
+            f"Post-Check Verified: {'yes' if result.post_check_verified else 'NO'}",
+            f"Audit Sequence     : {result.audit_sequence}",
+            f"Audit Entry Hash   : {result.audit_entry_hash}",
+        ]
+    )
+
+
+def format_policy_check(report: PolicyCheckReport) -> str:
+    """Render declarative `sysdoc policy check` compliance results."""
+    badge = "COMPLIANT" if report.compliant else "NON-COMPLIANT"
+    lines = [
+        f"Declarative Policy Evaluation [{badge}]",
+        "=" * 84,
+        f"Policy Name : {report.policy_name} ({report.policy_path})",
+        f"Evaluated   : {report.rules_passed} / {report.rules_evaluated} rule(s) passed "
+        f"({report.violation_count} violation(s))",
+        "",
+    ]
+    for chk in report.checks:
+        mark = "PASS" if chk["passed"] else "FAIL"
+        lines.append(f"  [{mark}] {chk['rule']}: {chk['detail']}")
+    return "\n".join(lines)
+
+
+def format_schedule_report(report: dict[str, Any]) -> str:
+    """Render `sysdoc schedule {status,preview,install,remove}` output."""
+    sb = " [SANDBOX]" if report.get("sandbox_active") else ""
+    if "schedules" in report:
+        lines = [
+            f"Opt-In Read-Only Scheduled Watchdogs{sb} (backend: {report.get('backend')})",
+            "=" * 82,
+        ]
+        for s in report.get("schedules", []):
+            state = "INSTALLED" if s.get("installed") else "not installed"
+            cad = (
+                f" ({s['interval']} @ {s['at_time']})"
+                if s.get("interval") and s.get("at_time")
+                else ""
+            )
+            lines.append(f"- {s['preset']:<18} [{state}]{cad} -> {s['target_location']}")
+        return "\n".join(lines)
+
+    action = report.get("action", "preview")
+    lines = [
+        f"Opt-In Read-Only Schedule ({str(action).upper()}){sb}",
+        "=" * 78,
+        f"Backend  : {report.get('backend')}",
+        f"Preset   : {report.get('preset')}",
+        f"Target   : {report.get('target_location')}",
+    ]
+    if "interval" in report:
+        lines.append(f"Cadence  : {report.get('interval')} @ {report.get('at_time')}")
+    if "executable" in report:
+        argv_str = " ".join([str(report["executable"]), *[str(a) for a in report.get("arguments", [])]])
+        lines.append(f"Command  : {argv_str}")
+    if "artifact_preview" in report:
+        lines.extend(["", "Artifact Preview", "----------------", str(report["artifact_preview"]).rstrip()])
     return "\n".join(lines)

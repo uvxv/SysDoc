@@ -1,12 +1,16 @@
 //! Platform-independent provider trait implemented by OS adapters.
 
+use std::path::{Path, PathBuf};
+
 use crate::error::CoreError;
 use crate::models::{
     CapabilitiesReport, HardwareInventoryReport, HardwarePowerStateReport, HardwareSensorsReport,
     LogsRecentQuery, LogsRecentReport, NetworkConnectionsQuery, NetworkConnectionsReport,
-    NetworkInterfacesReport, ProcessQuery, ProcessSnapshotReport, StartupListQuery,
-    StartupListReport, StorageAnalyzeQuery, StorageAnalyzeReport, StorageTreeQuery,
-    StorageTreeReport, SystemInfoQuery, SystemInfoReport, TuningListReport,
+    NetworkInterfacesReport, PackagesListQuery, PackagesListReport, ProcessQuery,
+    ProcessSnapshotReport, SecurityPostureQuery, SecurityPostureReport, ServicesListQuery,
+    ServicesListReport, StartupListQuery, StartupListReport, StorageAnalyzeQuery,
+    StorageAnalyzeReport, StorageTreeQuery, StorageTreeReport, SystemInfoQuery, SystemInfoReport,
+    TasksListQuery, TasksListReport, TuningListReport,
 };
 
 /// Contract implemented by OS-specific inspection backends in `sysdoc-platform`.
@@ -84,4 +88,37 @@ pub trait LogsInspectionProvider: Send + Sync {
 pub trait TuningInspectionProvider: Send + Sync {
     /// Discovers unprivileged reversible tuning levers and active values without mutating OS state.
     fn list_tuning_levers(&self) -> Result<TuningListReport, CoreError>;
+}
+
+/// Read-only cross-OS services, scheduled tasks, and installed packages discovery trait.
+pub trait InventoryInspectionProvider: Send + Sync {
+    /// Discovers OS services read-only without mutating service configuration.
+    fn list_services(&self, query: &ServicesListQuery) -> Result<ServicesListReport, CoreError>;
+
+    /// Discovers OS scheduled tasks/timers/cron jobs read-only.
+    fn list_tasks(&self, query: &TasksListQuery) -> Result<TasksListReport, CoreError>;
+
+    /// Discovers installed software packages read-only without invoking network package searches.
+    fn list_packages(&self, query: &PackagesListQuery) -> Result<PackagesListReport, CoreError>;
+}
+
+/// Read-only Tier 1 OS defense posture and startup/task binary hygiene discovery trait.
+pub trait SecurityPostureProvider: Send + Sync {
+    /// Collects unprivileged AV/MAC/encryption/firewall/reboot posture and binary hygiene anomalies.
+    fn security_posture(
+        &self,
+        query: &SecurityPostureQuery,
+    ) -> Result<SecurityPostureReport, CoreError>;
+}
+
+/// OS-agnostic read-only filesystem safety probe injected into `sysdoc-scanner`.
+///
+/// Implemented in `sysdoc-platform` so `sysdoc-scanner` stays 100% free of `#[cfg(target_os)]`,
+/// `MetadataExt`, `sysdoc-guard`, and `sysdoc-platform`.
+pub trait PathSafetyProbe: Send + Sync {
+    /// Returns true if `path` itself is a symlink or OS reparse point (NTFS junction/mount point) without following it.
+    fn is_symlink_or_reparse_point(&self, path: &Path) -> Result<bool, std::io::Error>;
+
+    /// Validates that `path` contains no unsafe traversal or leaf symlink/reparse traps and returns a normalized path.
+    fn validate_safe_input_path(&self, path: &Path) -> Result<PathBuf, CoreError>;
 }

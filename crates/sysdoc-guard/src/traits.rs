@@ -1,7 +1,7 @@
 //! Token-gated mutation trait boundary between `sysdoc-guard` and `sysdoc-platform`.
 
 use serde::{Deserialize, Serialize};
-use sysdoc_core::{StartupState, TuningBackend, TuningLeverKind};
+use sysdoc_core::{QuarantineAction, StartupState, TuningBackend, TuningLeverKind};
 
 use crate::error::GuardError;
 use crate::startup::{BackupReceipt, VerifiedBackupSnapshot};
@@ -98,4 +98,28 @@ pub trait SafeTuningMutator: Send + Sync {
         token: VerifiedExecutionToken,
         verified_backup: VerifiedTuningBackupSnapshot,
     ) -> Result<TuningMutationExecution, GuardError>;
+}
+
+/// Execution outcome produced by `SafeQuarantineMutator`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuarantineMutationExecution {
+    pub action: QuarantineAction,
+    pub quarantine_id: String,
+    pub original_path: String,
+    pub vault_path: String,
+    pub content_sha256: String,
+    pub file_size_bytes: u64,
+    pub finding_id: Option<String>,
+    pub vault_verified: bool,
+    pub post_check_verified: bool,
+}
+
+/// Contract implemented by `sysdoc-platform` for guarded `.sdq` quarantine vault mutations.
+///
+/// Consumes `VerifiedExecutionToken` by value so no quarantine, restore, or purge can run unapproved.
+pub trait SafeQuarantineMutator: Send + Sync {
+    fn apply_quarantine_mutation(
+        &self,
+        token: VerifiedExecutionToken,
+    ) -> Result<QuarantineMutationExecution, GuardError>;
 }

@@ -117,11 +117,15 @@ def build_live_baseline_payload(
             "network.connections",
             {"protocol": "tcp", "listening_only": True, "limit": 2000},
         )
+        svc_env = session.call("services.list", {"limit": 2000})
+        post_env = session.call("security.posture", {"include_hygiene": True})
         assert (
             sys_env.data is not None
             and hw_env.data is not None
             and st_env.data is not None
             and conn_env.data is not None
+            and svc_env.data is not None
+            and post_env.data is not None
         )
 
     env_report = check_environment(timeout_seconds=min(timeout_seconds, 10.0))
@@ -283,6 +287,75 @@ def build_live_baseline_payload(
         for st_name, st_obj in sorted(env_report.stacks.items())
     }
 
+    services_norm = sorted(
+        [
+            {
+                "service_id": s.get("service_id"),
+                "name": s.get("name"),
+                "display_name": s.get("display_name"),
+                "scope": s.get("scope"),
+                "start_mode": s.get("start_mode"),
+                "binary_path": s.get("binary_path"),
+                "account": s.get("account"),
+                "source": s.get("source"),
+            }
+            for s in svc_env.data.get("services", [])
+        ],
+        key=lambda s: (str(s.get("name") or "").lower(), str(s.get("service_id") or "")),
+    )
+
+    post_raw = post_env.data
+    av_raw = post_raw.get("antivirus") or {}
+    mac_raw = post_raw.get("mac_enforcement") or {}
+    enc_raw = post_raw.get("disk_encryption") or {}
+    fw_raw = post_raw.get("firewall") or {}
+    hyg_norm = sorted(
+        [
+            {
+                "origin_kind": c.get("origin_kind"),
+                "origin_name": c.get("origin_name"),
+                "target_path": c.get("target_path"),
+                "anomalies": sorted(str(a) for a in (c.get("anomalies") or [])),
+            }
+            for c in post_raw.get("hygiene_candidates", [])
+        ],
+        key=lambda c: (
+            str(c.get("target_path") or ""),
+            str(c.get("origin_kind") or ""),
+            str(c.get("origin_name") or ""),
+        ),
+    )
+    posture_norm = {
+        "antivirus": {
+            "provider": av_raw.get("provider"),
+            "installed": av_raw.get("installed"),
+            "realtime_protection_enabled": av_raw.get("realtime_protection_enabled"),
+            "tamper_protection_enabled": av_raw.get("tamper_protection_enabled"),
+        },
+        "mac_enforcement": {
+            "framework": mac_raw.get("framework"),
+            "mode": mac_raw.get("mode"),
+            "sip_enabled": mac_raw.get("sip_enabled"),
+            "gatekeeper_enabled": mac_raw.get("gatekeeper_enabled"),
+        },
+        "disk_encryption": {
+            "provider": enc_raw.get("provider"),
+            "status": enc_raw.get("status"),
+            "protected_volumes": sorted(
+                str(v) for v in (enc_raw.get("protected_volumes") or [])
+            ),
+        },
+        "firewall": {
+            "provider": fw_raw.get("provider"),
+            "status": fw_raw.get("status"),
+            "profiles": {
+                str(k): bool(v) for k, v in sorted((fw_raw.get("profiles") or {}).items())
+            },
+        },
+        "hygiene_anomaly_count": len(hyg_norm),
+        "hygiene_candidates": hyg_norm,
+    }
+
     return {
         "system": normalized_system,
         "hardware": normalized_hardware,
@@ -293,9 +366,8 @@ def build_live_baseline_payload(
             "tools": tools_norm,
             "stacks": stacks_norm,
         },
-        # Additive nullable slots reserved for service and security posture extensions
-        "services": None,
-        "security_posture": None,
+        "services": services_norm,
+        "security_posture": posture_norm,
         "security_scan": None,
     }
 

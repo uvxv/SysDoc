@@ -48,6 +48,11 @@ impl LockMode {
         matches!(self, Self::ElevatedMaintenance)
     }
 
+    /// Whether Tier 3 `.sdq` quarantine, restore, and purge operations are permitted under this lock mode.
+    pub const fn allows_quarantine_apply(self) -> bool {
+        matches!(self, Self::ElevatedMaintenance)
+    }
+
     /// Parses a lock mode string strictly.
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {

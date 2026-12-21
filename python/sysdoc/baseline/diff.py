@@ -228,7 +228,15 @@ def diff_baseline_payloads(
             changes.append(DriftChange(slot, "removed", slot, b_slot, None))
         else:
             additive_slots_status[slot] = "compared"
-            if isinstance(b_slot, dict) and isinstance(a_slot, dict):
+            if slot == "services" and isinstance(b_slot, list) and isinstance(a_slot, list):
+                _diff_keyed_records(
+                    "services",
+                    list(b_slot),
+                    list(a_slot),
+                    lambda s: str(s.get("service_id") or s.get("name") or "unknown"),
+                    changes,
+                )
+            elif isinstance(b_slot, dict) and isinstance(a_slot, dict):
                 _diff_flat_mapping(slot, slot, b_slot, a_slot, changes)
             elif b_slot != a_slot:
                 changes.append(DriftChange(slot, "changed", slot, b_slot, a_slot))

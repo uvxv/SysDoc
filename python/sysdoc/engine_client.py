@@ -29,7 +29,15 @@ from sysdoc.protocol import (
     LogsRecentData,
     NetworkConnectionsData,
     NetworkInterfacesData,
+    PackagesListData,
+    QuarantineApplyData,
+    QuarantineListData,
+    QuarantinePreviewData,
     ResponseEnvelope,
+    RulesVerifyData,
+    SecurityPostureData,
+    SecurityScanData,
+    ServicesListData,
     SessionShutdownData,
     StartupApplyData,
     StartupBackupsData,
@@ -41,6 +49,7 @@ from sysdoc.protocol import (
     StorageTreeData,
     SystemInfoData,
     SystemProcessesData,
+    TasksListData,
     TuningApplyData,
     TuningBackupsData,
     TuningListData,
@@ -75,6 +84,7 @@ ERROR_CODE_TO_EXIT_CODE: dict[str, ExitCode] = {
     "INVALID_ARGUMENTS": ExitCode.INVALID_ARGUMENTS,
     "PROVIDER_ERROR": ExitCode.EXECUTION_ERROR,
     "INTERNAL_ERROR": ExitCode.EXECUTION_ERROR,
+    "UNSUPPORTED_FEATURE": ExitCode.EXECUTION_ERROR,
     "LOCK_MODE_BLOCKED": ExitCode.POLICY_DENIED,
     "POLICY_DENIED": ExitCode.POLICY_DENIED,
     "DENY_ZONE_VIOLATION": ExitCode.POLICY_DENIED,
@@ -623,6 +633,160 @@ class _TypedCommandsMixin:
         resp = self.call("tuning.backups", args)
         assert resp.data is not None
         return TuningBackupsData.from_dict(resp.data)
+
+    # --- Cross-OS Inventory, Security Posture, YARA-X Scanner & Quarantine Commands ---
+
+    def list_services(
+        self,
+        *,
+        scope: str | None = None,
+        state: str | None = None,
+        start_mode: str | None = None,
+        name_contains: str | None = None,
+        limit: int = 200,
+    ) -> ServicesListData:
+        """Discover OS services read-only without mutating service configuration."""
+        args: dict[str, Any] = {"limit": limit}
+        if scope is not None:
+            args["scope"] = scope
+        if state is not None:
+            args["state"] = state
+        if start_mode is not None:
+            args["start_mode"] = start_mode
+        if name_contains is not None:
+            args["name_contains"] = name_contains
+        resp = self.call("services.list", args)
+        assert resp.data is not None
+        return ServicesListData.from_dict(resp.data)
+
+    def list_tasks(
+        self,
+        *,
+        scope: str | None = None,
+        state: str | None = None,
+        name_contains: str | None = None,
+        limit: int = 200,
+    ) -> TasksListData:
+        """Discover OS scheduled tasks, timers, and cron jobs read-only."""
+        args: dict[str, Any] = {"limit": limit}
+        if scope is not None:
+            args["scope"] = scope
+        if state is not None:
+            args["state"] = state
+        if name_contains is not None:
+            args["name_contains"] = name_contains
+        resp = self.call("tasks.list", args)
+        assert resp.data is not None
+        return TasksListData.from_dict(resp.data)
+
+    def list_packages(
+        self,
+        *,
+        source: str | None = None,
+        name_contains: str | None = None,
+        limit: int = 500,
+    ) -> PackagesListData:
+        """Discover installed software packages read-only."""
+        args: dict[str, Any] = {"limit": limit}
+        if source is not None:
+            args["source"] = source
+        if name_contains is not None:
+            args["name_contains"] = name_contains
+        resp = self.call("packages.list", args)
+        assert resp.data is not None
+        return PackagesListData.from_dict(resp.data)
+
+    def get_security_posture(self, *, include_hygiene: bool = True) -> SecurityPostureData:
+        """Inspect Tier 1 OS defense posture and startup/task binary hygiene anomalies."""
+        resp = self.call("security.posture", {"include_hygiene": include_hygiene})
+        assert resp.data is not None
+        return SecurityPostureData.from_dict(resp.data)
+
+    def verify_security_rules(self, *, rules_dir: str | None = None) -> RulesVerifyData:
+        """Verify and compile a YARA-X rule pack directory or standalone `.yar`/`.yara` file."""
+        args: dict[str, Any] = {}
+        if rules_dir is not None:
+            args["rules_dir"] = rules_dir
+        resp = self.call("security.rules.verify", args)
+        assert resp.data is not None
+        return RulesVerifyData.from_dict(resp.data)
+
+    def run_security_scan(
+        self,
+        *,
+        scope: str,
+        paths: list[str] | None = None,
+        rules_dir: str | None = None,
+        max_files: int = 2500,
+        max_file_bytes: int = 33_554_432,
+        per_file_timeout_ms: int = 2000,
+    ) -> SecurityScanData:
+        """Execute a bounded read-only YARA-X and SHA-256 IOC scan."""
+        args: dict[str, Any] = {
+            "scope": scope,
+            "max_files": max_files,
+            "max_file_bytes": max_file_bytes,
+            "per_file_timeout_ms": per_file_timeout_ms,
+        }
+        if paths is not None:
+            args["paths"] = paths
+        if rules_dir is not None:
+            args["rules_dir"] = rules_dir
+        resp = self.call("security.scan", args)
+        assert resp.data is not None
+        return SecurityScanData.from_dict(resp.data)
+
+    def list_quarantine(self, *, limit: int = 50) -> QuarantineListData:
+        """List `.sdq` quarantine vault metadata with live HMAC + payload verification."""
+        resp = self.call("quarantine.list", {"limit": limit})
+        assert resp.data is not None
+        return QuarantineListData.from_dict(resp.data)
+
+    def preview_quarantine(
+        self,
+        *,
+        action: str,
+        path: str | None = None,
+        finding_id: str | None = None,
+        expected_sha256: str | None = None,
+        quarantine_id: str | None = None,
+        ttl_seconds: int = 300,
+    ) -> QuarantinePreviewData:
+        """Preview a `.sdq` quarantine, restore, or purge operation and mint an `sd2.` token."""
+        args: dict[str, Any] = {
+            "action": action,
+            "ttl_seconds": ttl_seconds,
+        }
+        if path is not None:
+            args["path"] = path
+        if finding_id is not None:
+            args["finding_id"] = finding_id
+        if expected_sha256 is not None:
+            args["expected_sha256"] = expected_sha256
+        if quarantine_id is not None:
+            args["quarantine_id"] = quarantine_id
+        resp = self.call("quarantine.preview", args)
+        assert resp.data is not None
+        return QuarantinePreviewData.from_dict(resp.data)
+
+    def apply_quarantine(
+        self,
+        *,
+        approval_token: str,
+        manifest_sha256: str,
+        confirm: bool = True,
+    ) -> QuarantineApplyData:
+        """Apply a signed `.sdq` quarantine vault token (requires ElevatedMaintenance)."""
+        resp = self.call(
+            "quarantine.apply",
+            {
+                "approval_token": approval_token,
+                "manifest_sha256": manifest_sha256,
+                "confirm": confirm,
+            },
+        )
+        assert resp.data is not None
+        return QuarantineApplyData.from_dict(resp.data)
 
 
 class EngineClient(_TypedCommandsMixin):

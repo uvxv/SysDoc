@@ -213,6 +213,11 @@ def export_support_bundle(
         grd_env = session.call("guard.status", {})
         aud_ver = session.call("audit.verify", {})
         aud_lst = session.call("audit.list", {"limit": 100})
+        svc_env = session.call("services.list", {"limit": 1000})
+        tsk_env = session.call("tasks.list", {"limit": 500})
+        pkg_env = session.call("packages.list", {"limit": 1000})
+        post_env = session.call("security.posture", {"include_hygiene": True})
+        qrn_env = session.call("quarantine.list", {"limit": 200})
 
         assert (
             sys_env.data is not None
@@ -228,6 +233,11 @@ def export_support_bundle(
             and grd_env.data is not None
             and aud_ver.data is not None
             and aud_lst.data is not None
+            and svc_env.data is not None
+            and tsk_env.data is not None
+            and pkg_env.data is not None
+            and post_env.data is not None
+            and qrn_env.data is not None
         )
 
     created_ms, created_iso = _utc_now_ms_and_iso()
@@ -245,6 +255,11 @@ def export_support_bundle(
     raw_guard = dict(grd_env.data)
     raw_aud_ver = dict(aud_ver.data)
     raw_aud_lst = dict(aud_lst.data)
+    raw_services = dict(svc_env.data)
+    raw_tasks = dict(tsk_env.data)
+    raw_packages = dict(pkg_env.data)
+    raw_posture = dict(post_env.data)
+    raw_quarantine_meta = dict(qrn_env.data)
 
     health_report_obj = build_health_report_from_snapshots(
         generated_at_epoch_ms=created_ms,
@@ -263,6 +278,8 @@ def export_support_bundle(
         audit_list=raw_aud_lst,
         diagnostics_analysis=diag_dict,
         baseline_drift=baseline_drift_dict,
+        services_list=raw_services,
+        security_posture=raw_posture,
     )
 
     guard_and_audit_obj = {
@@ -295,6 +312,11 @@ def export_support_bundle(
         "artifacts/processes.json": maybe_redact_obj(raw_procs),
         "artifacts/logs_recent.json": maybe_redact_obj(raw_logs),
         "artifacts/guard_and_audit.json": maybe_redact_obj(guard_and_audit_obj),
+        "artifacts/services.json": maybe_redact_obj(raw_services),
+        "artifacts/tasks.json": maybe_redact_obj(raw_tasks),
+        "artifacts/packages.json": maybe_redact_obj(raw_packages),
+        "artifacts/security_posture.json": maybe_redact_obj(raw_posture),
+        "artifacts/quarantine_metadata.json": maybe_redact_obj(raw_quarantine_meta),
     }
 
     redacted_report_obj = maybe_redact_obj(health_report_obj)
@@ -314,6 +336,11 @@ def export_support_bundle(
     archive_members: dict[str, bytes] = {
         arc_path: _json_bytes(payload) for arc_path, payload in sorted(json_artifacts.items())
     }
+    if any(arc_path.lower().endswith(".sdq") for arc_path in archive_members):
+        raise BundleError(
+            "FORBIDDEN_QUARANTINE_PAYLOAD",
+            "Support bundles must never contain raw .sdq quarantine vault payloads.",
+        )
 
     # Adjustment #5: ensure `health_report.md` and optional `trace.jsonl` are redacted too!
     md_text = render_health_report_markdown(redacted_report_obj)
@@ -391,7 +418,14 @@ def export_support_bundle(
 
 
 def _is_safe_archive_member_path(name: str) -> bool:
-    if not name or "\x00" in name or "\\" in name or ":" in name or name.startswith("/"):
+    if (
+        not name
+        or "\x00" in name
+        or "\\" in name
+        or ":" in name
+        or name.startswith("/")
+        or name.lower().endswith(".sdq")
+    ):
         return False
     parts = name.split("/")
     return all(part not in ("", ".", "..") for part in parts)

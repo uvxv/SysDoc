@@ -8,9 +8,11 @@ pub mod validation;
 pub use commands::{
     AuditListArgs, AuditVerifyArgs, CapabilitiesArgs, GuardStatusArgs, HardwareInventoryArgs,
     HardwarePowerStateArgs, HardwareSensorsArgs, LogsRecentArgs, NetworkConnectionsArgs,
-    NetworkInterfacesArgs, SessionShutdownArgs, StartupApplyArgs, StartupBackupsArgs,
-    StartupListArgs, StartupPreviewArgs, StorageAnalyzeArgs, StorageApplyArgs, StoragePreviewArgs,
-    StorageTreeArgs, SystemInfoArgs, SystemProcessesArgs, TuningApplyArgs, TuningBackupsArgs,
+    NetworkInterfacesArgs, PackagesListArgs, QuarantineApplyArgs, QuarantineListArgs,
+    QuarantinePreviewArgs, SecurityPostureArgs, SecurityRulesVerifyArgs, SecurityScanArgs,
+    ServicesListArgs, SessionShutdownArgs, StartupApplyArgs, StartupBackupsArgs, StartupListArgs,
+    StartupPreviewArgs, StorageAnalyzeArgs, StorageApplyArgs, StoragePreviewArgs, StorageTreeArgs,
+    SystemInfoArgs, SystemProcessesArgs, TasksListArgs, TuningApplyArgs, TuningBackupsArgs,
     TuningListArgs, TuningPreviewArgs, ValidatedCommand, ValidatedRequest, ALL_SUPPORTED_COMMANDS,
 };
 pub use envelope::{

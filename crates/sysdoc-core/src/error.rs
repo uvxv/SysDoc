@@ -9,6 +9,10 @@ pub enum CoreError {
     #[error("invalid query: {0}")]
     InvalidQuery(String),
 
+    /// A filesystem path failed safety checks (symlink, reparse point, traversal, or policy boundary).
+    #[error("unsafe target path: {0}")]
+    UnsafePath(String),
+
     /// An underlying platform inspection provider failed.
     #[error("inspection provider failure: {0}")]
     ProviderFailure(String),

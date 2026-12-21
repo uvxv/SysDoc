@@ -1,8 +1,10 @@
 //! macOS platform adapter (no elevated privileges required).
 
 mod hardware;
+mod inventory;
 mod logs;
 mod network;
+mod posture;
 mod startup;
 mod tuning;
 
@@ -14,11 +16,13 @@ use std::path::{Path, PathBuf};
 use sysdoc_core::{
     CapabilitiesReport, CoreError, EnvironmentHints, HardwareInspectionProvider,
     HardwareInventoryReport, HardwarePowerStateReport, HardwareSensorsReport,
-    LogsInspectionProvider, LogsRecentQuery, LogsRecentReport, NetworkConnectionsQuery,
-    NetworkConnectionsReport, NetworkInspectionProvider, NetworkInterfacesReport,
-    PlatformDescriptor, ProcessQuery, ProcessSnapshotReport, StartupKind, StartupListQuery,
-    StartupListReport, SystemInfoQuery, SystemInfoReport, SystemInspectionProvider,
-    TuningListReport,
+    InventoryInspectionProvider, LogsInspectionProvider, LogsRecentQuery, LogsRecentReport,
+    NetworkConnectionsQuery, NetworkConnectionsReport, NetworkInspectionProvider,
+    NetworkInterfacesReport, PackagesListQuery, PackagesListReport, PlatformDescriptor,
+    ProcessQuery, ProcessSnapshotReport, SecurityPostureProvider, SecurityPostureQuery,
+    SecurityPostureReport, ServicesListQuery, ServicesListReport, StartupKind, StartupListQuery,
+    StartupListReport, SystemInfoQuery, SystemInfoReport, SystemInspectionProvider, TasksListQuery,
+    TasksListReport, TuningListReport,
 };
 use sysdoc_guard::{
     AllowlistedRoot, BackupReceipt, DenyZonePolicy, GuardEngine, GuardError, PlatformGuardContext,
@@ -155,6 +159,21 @@ impl PlatformGuardContext for MacosPlatformProvider {
 
     fn is_symlink_or_reparse_point(&self, path: &Path) -> Result<bool, std::io::Error> {
         Ok(fs::symlink_metadata(path)?.file_type().is_symlink())
+    }
+
+    fn ensure_private_vault_dir(&self, dir: &Path) -> Result<(), std::io::Error> {
+        if !dir.exists() {
+            DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        }
+        Ok(())
+    }
+
+    fn create_private_vault_file(&self, path: &Path) -> Result<fs::File, std::io::Error> {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
     }
 }
 
@@ -317,5 +336,28 @@ impl PlatformTuningOps for MacosPlatformProvider {
 
     fn host_tuning_mutator(&self) -> Box<dyn SafeTuningMutator + '_> {
         Box::new(tuning::MacosTuningMutator)
+    }
+}
+
+impl InventoryInspectionProvider for MacosPlatformProvider {
+    fn list_services(&self, query: &ServicesListQuery) -> Result<ServicesListReport, CoreError> {
+        inventory::collect_macos_services(self, query)
+    }
+
+    fn list_tasks(&self, query: &TasksListQuery) -> Result<TasksListReport, CoreError> {
+        inventory::collect_macos_tasks(self, query)
+    }
+
+    fn list_packages(&self, query: &PackagesListQuery) -> Result<PackagesListReport, CoreError> {
+        inventory::collect_macos_packages(self, query)
+    }
+}
+
+impl SecurityPostureProvider for MacosPlatformProvider {
+    fn security_posture(
+        &self,
+        query: &SecurityPostureQuery,
+    ) -> Result<SecurityPostureReport, CoreError> {
+        posture::collect_macos_security_posture(self, query)
     }
 }

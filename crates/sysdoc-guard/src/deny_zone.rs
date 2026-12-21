@@ -21,6 +21,9 @@ pub const ENV_USER_DENY_ZONES: &str = "SYSDOC_USER_DENY_ZONES";
 /// Environment variable isolating reversible tuning discovery and mutations to a deterministic sandbox directory.
 pub const ENV_CUSTOM_TUNING_DIR: &str = "SYSDOC_CUSTOM_TUNING_DIR";
 
+/// Environment variable isolating cross-OS read-only inventory & posture discovery to a deterministic sandbox directory.
+pub const ENV_CUSTOM_INVENTORY_DIR: &str = "SYSDOC_CUSTOM_INVENTORY_DIR";
+
 /// Filename for declarative user-defined deny zones inside `<guard_data_dir>`.
 pub const USER_DENY_ZONES_FILENAME: &str = "deny_zones.toml";
 
@@ -119,6 +122,19 @@ pub trait PlatformGuardContext: Send + Sync {
 
     /// Returns true if `path` is a symlink or OS reparse point (junction/mount point) without following it.
     fn is_symlink_or_reparse_point(&self, path: &Path) -> Result<bool, std::io::Error>;
+
+    /// Creates `dir` with owner-private permissions (`0700` on Unix).
+    fn ensure_private_vault_dir(&self, dir: &Path) -> Result<(), std::io::Error> {
+        fs::create_dir_all(dir)
+    }
+
+    /// Exclusively opens a new file (`create_new(true)`) with owner-private `0600` permissions on Unix.
+    fn create_private_vault_file(&self, path: &Path) -> Result<fs::File, std::io::Error> {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+    }
 }
 
 /// Enforces immutable deny-zones, monotonic user-defined extensions, and strict allowlist containment.
@@ -128,6 +144,8 @@ pub struct DenyZonePolicy {
     user_home_dir: Option<PathBuf>,
     system_deny_roots: Vec<PathBuf>,
     protected_user_paths: Vec<PathBuf>,
+    quarantine_protected_user_paths: Vec<PathBuf>,
+    user_downloads_dirs: Vec<PathBuf>,
     user_deny_paths: Vec<PathBuf>,
     user_deny_display: Vec<String>,
     case_insensitive: bool,
@@ -152,9 +170,21 @@ impl DenyZonePolicy {
         }
 
         let mut protected_user_paths = Vec::new();
+        let mut quarantine_protected_user_paths = Vec::new();
+        let mut user_downloads_dirs = Vec::new();
         if let Some(home) = &user_home_dir {
             for sub in PROTECTED_USER_SUBDIRS {
-                push_normalized_pair(&mut protected_user_paths, &home.join(sub), case_insensitive);
+                let sub_path = home.join(sub);
+                push_normalized_pair(&mut protected_user_paths, &sub_path, case_insensitive);
+                if sub.eq_ignore_ascii_case("Downloads") {
+                    push_normalized_pair(&mut user_downloads_dirs, &sub_path, case_insensitive);
+                } else {
+                    push_normalized_pair(
+                        &mut quarantine_protected_user_paths,
+                        &sub_path,
+                        case_insensitive,
+                    );
+                }
             }
             for nested in [
                 &["Library", "Keychains"][..],
@@ -168,6 +198,7 @@ impl DenyZonePolicy {
                     p.push(part);
                 }
                 push_normalized_pair(&mut protected_user_paths, &p, case_insensitive);
+                push_normalized_pair(&mut quarantine_protected_user_paths, &p, case_insensitive);
             }
         }
 
@@ -176,6 +207,8 @@ impl DenyZonePolicy {
             user_home_dir,
             system_deny_roots,
             protected_user_paths,
+            quarantine_protected_user_paths,
+            user_downloads_dirs,
             user_deny_paths: Vec::new(),
             user_deny_display: Vec::new(),
             case_insensitive,
@@ -380,6 +413,21 @@ impl DenyZonePolicy {
         Ok(normalized)
     }
 
+    /// Validates a single-file `.sdq` quarantine or restore target under `LockMode::ElevatedMaintenance`.
+    ///
+    /// Enforces every system root, `$HOME`, `<guard_data_dir>`, Keychains/Credentials, `PROTECTED_PATH_SEGMENTS`,
+    /// `Documents`/`Desktop`/`Pictures`/`Music`/`Videos`, and all user-defined `deny_zones.toml` /
+    /// `SYSDOC_USER_DENY_ZONES` rules, while permitting individual regular files *inside* `~/Downloads`
+    /// (never the `~/Downloads` directory itself).
+    pub fn validate_quarantine_target(&self, raw_path: &Path) -> Result<PathBuf, GuardError> {
+        self.check_basic_path_safety(raw_path)?;
+        let lexical = lexical_normalize(raw_path);
+        self.check_not_root_or_home_or_quarantine_deny(&lexical)?;
+        let normalized = normalize_policy_path(&lexical);
+        self.check_not_root_or_home_or_quarantine_deny(&normalized)?;
+        Ok(normalized)
+    }
+
     fn check_not_enclosing_guard_dir(&self, root: &Path) -> Result<(), GuardError> {
         if path_has_component_prefix(&self.guard_data_dir, root, self.case_insensitive) {
             return Err(GuardError::DenyZoneViolation(format!(
@@ -464,6 +512,72 @@ impl DenyZonePolicy {
         }
 
         for user_deny in &self.protected_user_paths {
+            if path_has_component_prefix(path, user_deny, self.case_insensitive) {
+                return Err(GuardError::DenyZoneViolation(format!(
+                    "path '{}' falls inside protected user directory '{}'",
+                    path.display(),
+                    user_deny.display()
+                )));
+            }
+        }
+
+        for custom_deny in &self.user_deny_paths {
+            if path_has_component_prefix(path, custom_deny, self.case_insensitive) {
+                return Err(GuardError::DenyZoneViolation(format!(
+                    "path '{}' falls inside user-defined deny-zone '{}'",
+                    path.display(),
+                    custom_deny.display()
+                )));
+            }
+        }
+
+        Ok(())
+    }
+
+    fn check_not_root_or_home_or_quarantine_deny(&self, path: &Path) -> Result<(), GuardError> {
+        if is_filesystem_root(path) {
+            return Err(GuardError::DenyZoneViolation(format!(
+                "filesystem root '{}' is forbidden",
+                path.display()
+            )));
+        }
+
+        if let Some(home) = &self.user_home_dir {
+            if paths_equal(path, home, self.case_insensitive) {
+                return Err(GuardError::DenyZoneViolation(format!(
+                    "user home directory '{}' cannot be targeted directly",
+                    path.display()
+                )));
+            }
+        }
+
+        if path_has_component_prefix(path, &self.guard_data_dir, self.case_insensitive) {
+            return Err(GuardError::DenyZoneViolation(format!(
+                "SysDoc guard directory '{}' is protected",
+                path.display()
+            )));
+        }
+
+        for deny in &self.system_deny_roots {
+            if path_has_component_prefix(path, deny, self.case_insensitive) {
+                return Err(GuardError::DenyZoneViolation(format!(
+                    "path '{}' falls inside protected system deny-zone '{}'",
+                    path.display(),
+                    deny.display()
+                )));
+            }
+        }
+
+        for dl_dir in &self.user_downloads_dirs {
+            if paths_equal(path, dl_dir, self.case_insensitive) {
+                return Err(GuardError::DenyZoneViolation(format!(
+                    "user Downloads directory '{}' itself cannot be targeted for quarantine",
+                    path.display()
+                )));
+            }
+        }
+
+        for user_deny in &self.quarantine_protected_user_paths {
             if path_has_component_prefix(path, user_deny, self.case_insensitive) {
                 return Err(GuardError::DenyZoneViolation(format!(
                     "path '{}' falls inside protected user directory '{}'",
@@ -607,6 +721,23 @@ pub fn resolve_custom_tuning_dir(
     if raw_env.is_empty() || raw_env.to_string_lossy().trim().is_empty() {
         return Err(GuardError::DenyZoneViolation(format!(
             "{ENV_CUSTOM_TUNING_DIR} is set but contains an empty path"
+        )));
+    }
+    let validated = policy.validate_allowlist_root(Path::new(&raw_env), ctx)?;
+    Ok(Some(validated))
+}
+
+/// Resolves and validates `SYSDOC_CUSTOM_INVENTORY_DIR` against `DenyZonePolicy`, if set.
+pub fn resolve_custom_inventory_dir(
+    ctx: &dyn PlatformGuardContext,
+    policy: &DenyZonePolicy,
+) -> Result<Option<PathBuf>, GuardError> {
+    let Some(raw_env) = std::env::var_os(ENV_CUSTOM_INVENTORY_DIR) else {
+        return Ok(None);
+    };
+    if raw_env.is_empty() || raw_env.to_string_lossy().trim().is_empty() {
+        return Err(GuardError::DenyZoneViolation(format!(
+            "{ENV_CUSTOM_INVENTORY_DIR} is set but contains an empty path"
         )));
     }
     let validated = policy.validate_allowlist_root(Path::new(&raw_env), ctx)?;

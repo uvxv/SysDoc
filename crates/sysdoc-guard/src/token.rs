@@ -22,6 +22,7 @@ use crate::hex_util::{decode_hex, encode_hex};
 use crate::keystore::{KeyStoreStatus, SigningKeyProvider};
 use crate::lock_mode::{inspect_lock_mode, resolve_lock_mode_strict, LockMode, LockModeResolution};
 use crate::manifest::{CleanupManifest, ManifestTarget};
+use crate::quarantine::{QuarantineMutationManifest, QuarantineVaultManager};
 use crate::startup::{StartupBackupManager, StartupMutationManifest};
 use crate::tuning::{TuningBackupManager, TuningMutationManifest};
 
@@ -68,6 +69,7 @@ enum VerifiedTokenPayload {
     StorageCleanup(CleanupManifest),
     StartupMutation(StartupMutationManifest),
     TuningMutation(TuningMutationManifest),
+    QuarantineMutation(QuarantineMutationManifest),
 }
 
 /// Sealed, unforgeable, move-only capability token required by `SafeStorageMutator`, `SafeStartupMutator`, and `SafeTuningMutator`.
@@ -138,6 +140,23 @@ impl VerifiedExecutionToken {
         }
     }
 
+    fn new_quarantine(
+        token_id: String,
+        operation: String,
+        lock_mode: LockMode,
+        manifest: QuarantineMutationManifest,
+        manifest_sha256: String,
+    ) -> Self {
+        Self {
+            token_id,
+            operation,
+            lock_mode,
+            payload: VerifiedTokenPayload::QuarantineMutation(manifest),
+            manifest_sha256,
+            custom_clean_roots_active: false,
+        }
+    }
+
     pub fn token_id(&self) -> &str {
         &self.token_id
     }
@@ -153,7 +172,9 @@ impl VerifiedExecutionToken {
     pub fn manifest(&self) -> &CleanupManifest {
         match &self.payload {
             VerifiedTokenPayload::StorageCleanup(m) => m,
-            VerifiedTokenPayload::StartupMutation(_) | VerifiedTokenPayload::TuningMutation(_) => {
+            VerifiedTokenPayload::StartupMutation(_)
+            | VerifiedTokenPayload::TuningMutation(_)
+            | VerifiedTokenPayload::QuarantineMutation(_) => {
                 panic!("VerifiedExecutionToken::manifest() called on a non-storage mutation token")
             }
         }
@@ -173,6 +194,15 @@ impl VerifiedExecutionToken {
             VerifiedTokenPayload::TuningMutation(m) => Ok(m),
             _ => Err(GuardError::TokenMalformed(
                 "expected tuning mutation token payload".to_string(),
+            )),
+        }
+    }
+
+    pub fn quarantine_manifest(&self) -> Result<&QuarantineMutationManifest, GuardError> {
+        match &self.payload {
+            VerifiedTokenPayload::QuarantineMutation(m) => Ok(m),
+            _ => Err(GuardError::TokenMalformed(
+                "expected quarantine mutation token payload".to_string(),
             )),
         }
     }
@@ -250,6 +280,11 @@ impl<'a> GuardEngine<'a> {
     /// Returns the HMAC-authenticated reversible tuning backup manager bound to this guard directory & keystore.
     pub fn tuning_backup_manager(&self) -> TuningBackupManager<'a> {
         TuningBackupManager::new(&self.guard_dir, self.keystore)
+    }
+
+    /// Returns the HMAC-authenticated `.sdq` quarantine vault manager bound to this guard context & keystore.
+    pub fn quarantine_manager(&self) -> QuarantineVaultManager<'a> {
+        QuarantineVaultManager::new(self.ctx, self.keystore)
     }
 
     /// Mints a signed HMAC-SHA256 Preview approval token and persists its canonical manifest.
@@ -1211,6 +1246,283 @@ impl<'a> GuardEngine<'a> {
         ))
     }
 
+    /// Mints a signed `sd2.` HMAC-SHA256 Preview token for a `.sdq` quarantine vault operation.
+    pub fn mint_quarantine_preview_token(
+        &self,
+        manifest: QuarantineMutationManifest,
+        ttl_seconds: u64,
+    ) -> Result<MintedPreviewToken, GuardError> {
+        let _policy = self.deny_zone_policy_strict()?;
+
+        if !(MIN_TOKEN_TTL_SECONDS..=MAX_TOKEN_TTL_SECONDS).contains(&ttl_seconds) {
+            return Err(GuardError::TokenMalformed(format!(
+                "ttl_seconds must be between {MIN_TOKEN_TTL_SECONDS} and {MAX_TOKEN_TTL_SECONDS}, got {ttl_seconds}"
+            )));
+        }
+
+        manifest.validate_invariants()?;
+        let manifest_sha256 = manifest.sha256_hex()?;
+        let lock_res = inspect_lock_mode(&self.guard_dir);
+
+        let (key, _status) = self.keystore.load_or_create_signing_key()?;
+        let mut id_bytes = [0u8; TOKEN_ID_BYTES];
+        getrandom::fill(&mut id_bytes).map_err(|err| {
+            GuardError::KeyStoreFailure(format!("failed to generate token_id: {err}"))
+        })?;
+        let token_id = encode_hex(&id_bytes);
+
+        let now_ms = current_epoch_ms();
+        let expires_ms = now_ms.saturating_add(ttl_seconds.saturating_mul(1000));
+
+        let claims = TokenClaims {
+            v: TOKEN_CLAIMS_VERSION,
+            token_id: token_id.clone(),
+            op: manifest.operation.clone(),
+            lock_mode: lock_res.effective_mode,
+            manifest_sha256: manifest_sha256.clone(),
+            issued_at_epoch_ms: now_ms,
+            expires_at_epoch_ms: expires_ms,
+        };
+
+        let claims_json = serde_json::to_vec(&claims).map_err(|err| {
+            GuardError::TokenMalformed(format!("failed to serialize token claims: {err}"))
+        })?;
+        let payload_hex = encode_hex(&claims_json);
+        let signing_input = format!("{TOKEN_PREFIX}.{payload_hex}");
+
+        let mut mac = HmacSha256::new_from_slice(key.as_bytes()).map_err(|err| {
+            GuardError::KeyStoreFailure(format!("failed to initialize HMAC: {err}"))
+        })?;
+        mac.update(signing_input.as_bytes());
+        let tag_hex = encode_hex(&mac.finalize().into_bytes());
+        let approval_token = format!("{signing_input}.{tag_hex}");
+
+        self.persist_pending_quarantine_manifest(&token_id, &manifest)?;
+
+        Ok(MintedPreviewToken {
+            approval_token,
+            token_id,
+            manifest_sha256,
+            issued_at_epoch_ms: now_ms,
+            expires_at_epoch_ms: expires_ms,
+            lock_mode: lock_res.effective_mode,
+            custom_clean_roots_active: false,
+        })
+    }
+
+    /// Validates `deny_zones.toml`, `LockMode::ElevatedMaintenance`, pre-mutation `audit.jsonl` integrity (exit `10`),
+    /// `sd2.` HMAC-SHA256 signature, TTL, and `QuarantineMutationManifest` SHA-256, consuming the token atomically
+    /// before returning a sealed `VerifiedExecutionToken`.
+    pub fn verify_and_mint_quarantine_execution_token(
+        &self,
+        approval_token: &str,
+        expected_manifest_sha256: &str,
+        confirm: bool,
+    ) -> Result<VerifiedExecutionToken, GuardError> {
+        self.verify_and_mint_quarantine_execution_token_at(
+            approval_token,
+            expected_manifest_sha256,
+            confirm,
+            current_epoch_ms(),
+        )
+    }
+
+    /// Deterministic clock-injected variant of `verify_and_mint_quarantine_execution_token`.
+    pub fn verify_and_mint_quarantine_execution_token_at(
+        &self,
+        approval_token: &str,
+        expected_manifest_sha256: &str,
+        confirm: bool,
+        now_epoch_ms: u64,
+    ) -> Result<VerifiedExecutionToken, GuardError> {
+        if !confirm {
+            return Err(GuardError::ConfirmationRequired(
+                "quarantine apply requests must include confirm=true".to_string(),
+            ));
+        }
+
+        // 0. Strict fail-closed user deny-zone configuration check.
+        let policy = self.deny_zone_policy_strict()?;
+
+        // 1. Strict fail-closed lock mode check: MUST be ElevatedMaintenance.
+        let lock_res = resolve_lock_mode_strict(&self.guard_dir)?;
+        if !lock_res.effective_mode.allows_quarantine_apply() {
+            return Err(GuardError::LockModeBlocked(format!(
+                "lock mode '{}' blocks quarantine operations; ElevatedMaintenance is required",
+                lock_res.effective_mode.as_str()
+            )));
+        }
+
+        // 2. Pre-mutation audit log integrity gate (exit code 10 before any vault or filesystem mutation).
+        let audit_check = self.audit.verify_chain()?;
+        if !audit_check.valid {
+            return Err(GuardError::AuditChainCorrupted(
+                audit_check
+                    .failure_reason
+                    .unwrap_or_else(|| "audit log integrity check failed".to_string()),
+            ));
+        }
+
+        // 3. Parse token structure and verify constant-time HMAC-SHA256 signature.
+        let parts: Vec<&str> = approval_token.trim().split('.').collect();
+        if parts.len() != 3 || parts[0] != TOKEN_PREFIX {
+            return Err(GuardError::TokenMalformed(
+                "token must follow format 'sd2.<payload_hex>.<signature_hex>'".to_string(),
+            ));
+        }
+        let payload_hex = parts[1];
+        let sig_hex = parts[2];
+
+        let provided_sig = decode_hex(sig_hex).map_err(|_| {
+            GuardError::TokenMalformed("token signature is not valid hex".to_string())
+        })?;
+        if provided_sig.len() != 32 {
+            return Err(GuardError::TokenSignatureInvalid(
+                "token signature must be 32 bytes (HMAC-SHA256)".to_string(),
+            ));
+        }
+
+        let (key, _status) = self.keystore.load_or_create_signing_key()?;
+        let signing_input = format!("{TOKEN_PREFIX}.{payload_hex}");
+        let mut mac = HmacSha256::new_from_slice(key.as_bytes()).map_err(|err| {
+            GuardError::KeyStoreFailure(format!("failed to initialize HMAC: {err}"))
+        })?;
+        mac.update(signing_input.as_bytes());
+        let expected_sig = mac.finalize().into_bytes();
+
+        if !bool::from(expected_sig.as_slice().ct_eq(&provided_sig)) {
+            return Err(GuardError::TokenSignatureInvalid(
+                "HMAC-SHA256 signature verification failed".to_string(),
+            ));
+        }
+
+        // 4. Decode and validate claims.
+        let payload_bytes = decode_hex(payload_hex).map_err(|_| {
+            GuardError::TokenMalformed("token payload is not valid hex".to_string())
+        })?;
+        let claims: TokenClaims = serde_json::from_slice(&payload_bytes).map_err(|err| {
+            GuardError::TokenMalformed(format!("malformed token claims JSON: {err}"))
+        })?;
+
+        if claims.v != TOKEN_CLAIMS_VERSION {
+            return Err(GuardError::TokenMalformed(format!(
+                "unsupported token claims version {}",
+                claims.v
+            )));
+        }
+        if !is_valid_token_id(&claims.token_id) {
+            return Err(GuardError::TokenMalformed(
+                "token_id is not a valid 32-char lowercase hex identifier".to_string(),
+            ));
+        }
+        if !matches!(
+            claims.op.as_str(),
+            "quarantine.quarantine" | "quarantine.restore" | "quarantine.purge"
+        ) {
+            return Err(GuardError::TokenMalformed(format!(
+                "token operation '{}' is not a valid quarantine mutation command",
+                claims.op
+            )));
+        }
+
+        // 5. Expiry check.
+        if claims.expires_at_epoch_ms
+            > claims
+                .issued_at_epoch_ms
+                .saturating_add(MAX_TOKEN_TTL_SECONDS * 1000)
+        {
+            return Err(GuardError::TokenMalformed(
+                "token expires_at exceeds maximum allowed TTL".to_string(),
+            ));
+        }
+        if now_epoch_ms > claims.expires_at_epoch_ms {
+            return Err(GuardError::TokenExpired(format!(
+                "token '{}' expired at {} ms (now {} ms)",
+                claims.token_id, claims.expires_at_epoch_ms, now_epoch_ms
+            )));
+        }
+
+        // 6. Replay check prior to loading manifest.
+        let consumed_path = self.consumed_marker_path(&claims.token_id);
+        if consumed_path.exists() {
+            return Err(GuardError::TokenReplayed(format!(
+                "token '{}' has already been consumed",
+                claims.token_id
+            )));
+        }
+
+        // 7. Verify manifest_sha256 binding, invariants, and DenyZonePolicy target check.
+        if !expected_manifest_sha256
+            .trim()
+            .eq_ignore_ascii_case(&claims.manifest_sha256)
+        {
+            return Err(GuardError::ManifestMismatch(
+                "provided manifest_sha256 does not match signed approval token".to_string(),
+            ));
+        }
+
+        let manifest = self.load_pending_quarantine_manifest(&claims.token_id)?;
+        let recomputed_sha = manifest.sha256_hex()?;
+        if recomputed_sha != claims.manifest_sha256 {
+            return Err(GuardError::ManifestMismatch(format!(
+                "computed quarantine manifest digest '{recomputed_sha}' does not match signed digest '{}'",
+                claims.manifest_sha256
+            )));
+        }
+        if manifest.operation != claims.op {
+            return Err(GuardError::ManifestMismatch(format!(
+                "quarantine manifest operation '{}' does not match token claims '{}'",
+                manifest.operation, claims.op
+            )));
+        }
+        if matches!(
+            manifest.action,
+            sysdoc_core::QuarantineAction::Quarantine | sysdoc_core::QuarantineAction::Restore
+        ) {
+            policy.validate_quarantine_target(Path::new(&manifest.target_path))?;
+        }
+
+        // 8. Kernel-atomic single-use replay marker creation.
+        let consumed_dir = self.guard_dir.join("consumed");
+        fs::create_dir_all(&consumed_dir).map_err(|err| {
+            GuardError::KeyStoreFailure(format!(
+                "failed to create consumed token ledger '{}': {err}",
+                consumed_dir.display()
+            ))
+        })?;
+
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&consumed_path)
+        {
+            Ok(mut marker) => {
+                let _ = writeln!(marker, "{now_epoch_ms}");
+                let _ = marker.sync_data();
+            }
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                return Err(GuardError::TokenReplayed(format!(
+                    "token '{}' has already been consumed",
+                    claims.token_id
+                )));
+            }
+            Err(err) => {
+                return Err(GuardError::KeyStoreFailure(format!(
+                    "failed to persist consumed token marker '{}': {err}",
+                    consumed_path.display()
+                )));
+            }
+        }
+
+        Ok(VerifiedExecutionToken::new_quarantine(
+            claims.token_id,
+            claims.op,
+            lock_res.effective_mode,
+            manifest,
+            claims.manifest_sha256,
+        ))
+    }
+
     /// Best-effort audit recording for denied mutation attempts (never overwrites a corrupted chain).
     pub fn record_denied_attempt(
         &self,
@@ -1256,6 +1568,10 @@ impl<'a> GuardEngine<'a> {
 
     fn tuning_manifests_dir(&self) -> PathBuf {
         self.guard_dir.join("tuning_manifests")
+    }
+
+    fn quarantine_manifests_dir(&self) -> PathBuf {
+        self.guard_dir.join("quarantine_manifests")
     }
 
     fn consumed_marker_path(&self, token_id: &str) -> PathBuf {
@@ -1391,6 +1707,52 @@ impl<'a> GuardEngine<'a> {
         serde_json::from_slice(&bytes).map_err(|err| {
             GuardError::ManifestMismatch(format!(
                 "pending tuning manifest for token '{token_id}' is corrupted: {err}"
+            ))
+        })
+    }
+
+    fn persist_pending_quarantine_manifest(
+        &self,
+        token_id: &str,
+        manifest: &QuarantineMutationManifest,
+    ) -> Result<(), GuardError> {
+        let dir = self.quarantine_manifests_dir();
+        fs::create_dir_all(&dir).map_err(|err| {
+            GuardError::KeyStoreFailure(format!(
+                "failed to create quarantine manifests directory '{}': {err}",
+                dir.display()
+            ))
+        })?;
+        prune_stale_manifests(&dir);
+
+        let path = dir.join(format!("{token_id}.json"));
+        let bytes = serde_json::to_vec(manifest).map_err(|err| {
+            GuardError::ManifestMismatch(format!("failed to serialize quarantine manifest: {err}"))
+        })?;
+        fs::write(&path, bytes).map_err(|err| {
+            GuardError::KeyStoreFailure(format!(
+                "failed to persist pending quarantine manifest '{}': {err}",
+                path.display()
+            ))
+        })?;
+        Ok(())
+    }
+
+    fn load_pending_quarantine_manifest(
+        &self,
+        token_id: &str,
+    ) -> Result<QuarantineMutationManifest, GuardError> {
+        let path = self
+            .quarantine_manifests_dir()
+            .join(format!("{token_id}.json"));
+        let bytes = fs::read(&path).map_err(|err| {
+            GuardError::ManifestMismatch(format!(
+                "pending quarantine manifest for token '{token_id}' is missing or unreadable: {err}"
+            ))
+        })?;
+        serde_json::from_slice(&bytes).map_err(|err| {
+            GuardError::ManifestMismatch(format!(
+                "pending quarantine manifest for token '{token_id}' is corrupted: {err}"
             ))
         })
     }

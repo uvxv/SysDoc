@@ -56,6 +56,10 @@ class FeatureFlags:
     user_deny_zones: bool = False
     dev_bloat_cleanup: bool = False
     tuning_management: bool = False
+    inventory_inspection: bool = False
+    security_posture: bool = False
+    yara_scan: bool = False
+    quarantine_management: bool = False
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> FeatureFlags:
@@ -76,6 +80,10 @@ class FeatureFlags:
             user_deny_zones=bool(raw.get("user_deny_zones", False)),
             dev_bloat_cleanup=bool(raw.get("dev_bloat_cleanup", False)),
             tuning_management=bool(raw.get("tuning_management", False)),
+            inventory_inspection=bool(raw.get("inventory_inspection", False)),
+            security_posture=bool(raw.get("security_posture", False)),
+            yara_scan=bool(raw.get("yara_scan", False)),
+            quarantine_management=bool(raw.get("quarantine_management", False)),
         )
 
 
@@ -1741,6 +1749,604 @@ class TuningBackupsData:
             total_backups=int(raw.get("total_backups", len(items))),
             returned_backups=int(raw.get("returned_backups", len(items))),
             backups=items,
+        )
+
+
+# --- Cross-OS Inventory, Security Posture, YARA-X Scanner & Quarantine Vault Models ---
+
+
+@dataclass(frozen=True)
+class ServiceEntryData:
+    service_id: str
+    name: str
+    display_name: str | None
+    scope: str
+    state: str
+    start_mode: str
+    binary_path: str | None
+    raw_command: str | None
+    account: str | None
+    pid: int | None
+    source: str
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> ServiceEntryData:
+        pid_val = raw.get("pid")
+        return cls(
+            service_id=str(raw["service_id"]),
+            name=str(raw["name"]),
+            display_name=raw.get("display_name"),
+            scope=str(raw["scope"]),
+            state=str(raw["state"]),
+            start_mode=str(raw["start_mode"]),
+            binary_path=raw.get("binary_path"),
+            raw_command=raw.get("raw_command"),
+            account=raw.get("account"),
+            pid=int(pid_val) if pid_val is not None else None,
+            source=str(raw["source"]),
+        )
+
+
+@dataclass(frozen=True)
+class ServicesListData:
+    sandbox_active: bool
+    total_count: int
+    matched_count: int
+    returned_count: int
+    services: list[ServiceEntryData]
+    availability_notes: list[AvailabilityNote]
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> ServicesListData:
+        items = [ServiceEntryData.from_dict(x) for x in raw.get("services", [])]
+        returned = int(raw.get("returned_count", len(items)))
+        return cls(
+            sandbox_active=bool(raw.get("sandbox_active", False)),
+            total_count=int(raw.get("total_count", returned)),
+            matched_count=int(raw.get("matched_count", returned)),
+            returned_count=returned,
+            services=items,
+            availability_notes=[
+                AvailabilityNote.from_dict(n) for n in raw.get("availability_notes", [])
+            ],
+        )
+
+
+@dataclass(frozen=True)
+class ScheduledTaskEntryData:
+    task_id: str
+    name: str
+    scope: str
+    state: str
+    schedule_summary: str | None
+    command: str | None
+    target_binary_path: str | None
+    location: str
+    run_as: str | None
+    source: str
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> ScheduledTaskEntryData:
+        return cls(
+            task_id=str(raw["task_id"]),
+            name=str(raw["name"]),
+            scope=str(raw["scope"]),
+            state=str(raw["state"]),
+            schedule_summary=raw.get("schedule_summary"),
+            command=raw.get("command"),
+            target_binary_path=raw.get("target_binary_path"),
+            location=str(raw["location"]),
+            run_as=raw.get("run_as"),
+            source=str(raw["source"]),
+        )
+
+
+@dataclass(frozen=True)
+class TasksListData:
+    sandbox_active: bool
+    total_count: int
+    matched_count: int
+    returned_count: int
+    tasks: list[ScheduledTaskEntryData]
+    availability_notes: list[AvailabilityNote]
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> TasksListData:
+        items = [ScheduledTaskEntryData.from_dict(x) for x in raw.get("tasks", [])]
+        returned = int(raw.get("returned_count", len(items)))
+        return cls(
+            sandbox_active=bool(raw.get("sandbox_active", False)),
+            total_count=int(raw.get("total_count", returned)),
+            matched_count=int(raw.get("matched_count", returned)),
+            returned_count=returned,
+            tasks=items,
+            availability_notes=[
+                AvailabilityNote.from_dict(n) for n in raw.get("availability_notes", [])
+            ],
+        )
+
+
+@dataclass(frozen=True)
+class InstalledPackageEntryData:
+    package_id: str
+    name: str
+    version: str
+    publisher: str | None
+    architecture: str | None
+    source: str
+    scope: str
+    install_location: str | None
+    install_date: str | None
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> InstalledPackageEntryData:
+        return cls(
+            package_id=str(raw["package_id"]),
+            name=str(raw["name"]),
+            version=str(raw["version"]),
+            publisher=raw.get("publisher"),
+            architecture=raw.get("architecture"),
+            source=str(raw["source"]),
+            scope=str(raw["scope"]),
+            install_location=raw.get("install_location"),
+            install_date=raw.get("install_date"),
+        )
+
+
+@dataclass(frozen=True)
+class PackagesListData:
+    sandbox_active: bool
+    total_count: int
+    matched_count: int
+    returned_count: int
+    packages: list[InstalledPackageEntryData]
+    availability_notes: list[AvailabilityNote]
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> PackagesListData:
+        items = [InstalledPackageEntryData.from_dict(x) for x in raw.get("packages", [])]
+        returned = int(raw.get("returned_count", len(items)))
+        return cls(
+            sandbox_active=bool(raw.get("sandbox_active", False)),
+            total_count=int(raw.get("total_count", returned)),
+            matched_count=int(raw.get("matched_count", returned)),
+            returned_count=returned,
+            packages=items,
+            availability_notes=[
+                AvailabilityNote.from_dict(n) for n in raw.get("availability_notes", [])
+            ],
+        )
+
+
+@dataclass(frozen=True)
+class AntivirusPostureData:
+    provider: str | None = None
+    installed: bool | None = None
+    realtime_protection_enabled: bool | None = None
+    tamper_protection_enabled: bool | None = None
+    engine_version: str | None = None
+    signature_version: str | None = None
+    signatures_updated_epoch_ms: int | None = None
+    signature_age_hours: int | None = None
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> AntivirusPostureData:
+        upd = raw.get("signatures_updated_epoch_ms")
+        age = raw.get("signature_age_hours")
+        return cls(
+            provider=raw.get("provider"),
+            installed=raw.get("installed"),
+            realtime_protection_enabled=raw.get("realtime_protection_enabled"),
+            tamper_protection_enabled=raw.get("tamper_protection_enabled"),
+            engine_version=raw.get("engine_version"),
+            signature_version=raw.get("signature_version"),
+            signatures_updated_epoch_ms=int(upd) if upd is not None else None,
+            signature_age_hours=int(age) if age is not None else None,
+        )
+
+
+@dataclass(frozen=True)
+class MacEnforcementPostureData:
+    framework: str | None = None
+    mode: str | None = None
+    sip_enabled: bool | None = None
+    gatekeeper_enabled: bool | None = None
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> MacEnforcementPostureData:
+        return cls(
+            framework=raw.get("framework"),
+            mode=raw.get("mode"),
+            sip_enabled=raw.get("sip_enabled"),
+            gatekeeper_enabled=raw.get("gatekeeper_enabled"),
+        )
+
+
+@dataclass(frozen=True)
+class DiskEncryptionPostureData:
+    provider: str | None = None
+    status: str = "unknown"
+    protected_volumes: list[str] = field(default_factory=list)
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> DiskEncryptionPostureData:
+        return cls(
+            provider=raw.get("provider"),
+            status=str(raw.get("status", "unknown")),
+            protected_volumes=[str(v) for v in raw.get("protected_volumes", [])],
+        )
+
+
+@dataclass(frozen=True)
+class FirewallPostureData:
+    provider: str | None = None
+    status: str = "unknown"
+    profiles: dict[str, bool] = field(default_factory=dict)
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> FirewallPostureData:
+        prof = raw.get("profiles") or {}
+        return cls(
+            provider=raw.get("provider"),
+            status=str(raw.get("status", "unknown")),
+            profiles={str(k): bool(v) for k, v in prof.items()},
+        )
+
+
+@dataclass(frozen=True)
+class RebootPendingPostureData:
+    reboot_required: bool | None = None
+    reasons: list[str] = field(default_factory=list)
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> RebootPendingPostureData:
+        return cls(
+            reboot_required=raw.get("reboot_required"),
+            reasons=[str(r) for r in raw.get("reasons", [])],
+        )
+
+
+@dataclass(frozen=True)
+class HygieneSummaryData:
+    inspected_targets: int = 0
+    anomaly_count: int = 0
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> HygieneSummaryData:
+        return cls(
+            inspected_targets=int(raw.get("inspected_targets", 0)),
+            anomaly_count=int(raw.get("anomaly_count", 0)),
+        )
+
+
+@dataclass(frozen=True)
+class HygieneCandidateEntryData:
+    candidate_id: str
+    origin_kind: str
+    origin_id: str
+    origin_name: str
+    target_path: str
+    anomalies: list[str]
+    target_exists: bool
+    is_symlink_or_reparse: bool
+    is_world_writable: bool
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> HygieneCandidateEntryData:
+        return cls(
+            candidate_id=str(raw["candidate_id"]),
+            origin_kind=str(raw["origin_kind"]),
+            origin_id=str(raw["origin_id"]),
+            origin_name=str(raw["origin_name"]),
+            target_path=str(raw["target_path"]),
+            anomalies=[str(a) for a in raw.get("anomalies", [])],
+            target_exists=bool(raw["target_exists"]),
+            is_symlink_or_reparse=bool(raw["is_symlink_or_reparse"]),
+            is_world_writable=bool(raw["is_world_writable"]),
+        )
+
+
+@dataclass(frozen=True)
+class SecurityPostureData:
+    sandbox_active: bool
+    antivirus: AntivirusPostureData
+    mac_enforcement: MacEnforcementPostureData
+    disk_encryption: DiskEncryptionPostureData
+    firewall: FirewallPostureData
+    reboot_pending: RebootPendingPostureData
+    hygiene_summary: HygieneSummaryData
+    hygiene_candidates: list[HygieneCandidateEntryData]
+    availability_notes: list[AvailabilityNote]
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> SecurityPostureData:
+        return cls(
+            sandbox_active=bool(raw.get("sandbox_active", False)),
+            antivirus=AntivirusPostureData.from_dict(raw.get("antivirus") or {}),
+            mac_enforcement=MacEnforcementPostureData.from_dict(
+                raw.get("mac_enforcement") or {}
+            ),
+            disk_encryption=DiskEncryptionPostureData.from_dict(
+                raw.get("disk_encryption") or {}
+            ),
+            firewall=FirewallPostureData.from_dict(raw.get("firewall") or {}),
+            reboot_pending=RebootPendingPostureData.from_dict(raw.get("reboot_pending") or {}),
+            hygiene_summary=HygieneSummaryData.from_dict(raw.get("hygiene_summary") or {}),
+            hygiene_candidates=[
+                HygieneCandidateEntryData.from_dict(c) for c in raw.get("hygiene_candidates", [])
+            ],
+            availability_notes=[
+                AvailabilityNote.from_dict(n) for n in raw.get("availability_notes", [])
+            ],
+        )
+
+
+@dataclass(frozen=True)
+class RulesVerifyData:
+    rules_dir: str
+    directory_exists: bool
+    target_kind: str
+    valid: bool
+    yara_x_version: str
+    rule_files_checked: int
+    rules_loaded: int
+    ioc_hashes_loaded: int
+    allowlist_hashes_loaded: int
+    rule_pack_sha256: str | None
+    compile_errors: list[str]
+    availability_notes: list[AvailabilityNote]
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> RulesVerifyData:
+        return cls(
+            rules_dir=str(raw["rules_dir"]),
+            directory_exists=bool(raw["directory_exists"]),
+            target_kind=str(raw.get("target_kind", "directory")),
+            valid=bool(raw["valid"]),
+            yara_x_version=str(raw["yara_x_version"]),
+            rule_files_checked=int(raw["rule_files_checked"]),
+            rules_loaded=int(raw["rules_loaded"]),
+            ioc_hashes_loaded=int(raw.get("ioc_hashes_loaded", 0)),
+            allowlist_hashes_loaded=int(raw.get("allowlist_hashes_loaded", 0)),
+            rule_pack_sha256=raw.get("rule_pack_sha256"),
+            compile_errors=[str(e) for e in raw.get("compile_errors", [])],
+            availability_notes=[
+                AvailabilityNote.from_dict(n) for n in raw.get("availability_notes", [])
+            ],
+        )
+
+
+@dataclass(frozen=True)
+class MatchedYaraRuleData:
+    identifier: str
+    namespace: str
+    tags: list[str]
+    match_count: int
+    match_offsets: list[int]
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> MatchedYaraRuleData:
+        return cls(
+            identifier=str(raw["identifier"]),
+            namespace=str(raw["namespace"]),
+            tags=[str(t) for t in raw.get("tags", [])],
+            match_count=int(raw.get("match_count", 0)),
+            match_offsets=[int(o) for o in raw.get("match_offsets", [])],
+        )
+
+
+@dataclass(frozen=True)
+class MatchedIocEntryData:
+    sha256: str
+    label: str | None = None
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> MatchedIocEntryData:
+        if isinstance(raw, str):
+            return cls(sha256=raw, label=None)
+        return cls(
+            sha256=str(raw["sha256"]),
+            label=raw.get("label"),
+        )
+
+
+@dataclass(frozen=True)
+class ScanFindingData:
+    finding_id: str
+    path: str
+    file_size_bytes: int
+    modified_epoch_ms: int
+    content_sha256: str
+    matched_rules: list[MatchedYaraRuleData]
+    matched_iocs: list[MatchedIocEntryData]
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> ScanFindingData:
+        return cls(
+            finding_id=str(raw["finding_id"]),
+            path=str(raw["path"]),
+            file_size_bytes=int(raw["file_size_bytes"]),
+            modified_epoch_ms=int(raw.get("modified_epoch_ms", 0)),
+            content_sha256=str(raw["content_sha256"]),
+            matched_rules=[
+                MatchedYaraRuleData.from_dict(r) for r in raw.get("matched_rules", [])
+            ],
+            matched_iocs=[MatchedIocEntryData.from_dict(i) for i in raw.get("matched_iocs", [])],
+        )
+
+
+@dataclass(frozen=True)
+class SecurityScanData:
+    scope: str
+    rules_dir: str
+    rule_pack_sha256: str | None
+    rules_loaded: int
+    ioc_hashes_loaded: int
+    allowlist_hashes_loaded: int
+    warm_cache_hit: bool
+    scan_status: str
+    files_discovered: int
+    files_scanned: int
+    files_allowlisted: int
+    files_skipped_oversized: int
+    files_skipped_symlink: int
+    files_skipped_permission_denied: int
+    files_timed_out: int
+    truncated: bool
+    total_bytes_scanned: int
+    finding_count: int
+    findings: list[ScanFindingData]
+    availability_notes: list[AvailabilityNote]
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> SecurityScanData:
+        findings = [ScanFindingData.from_dict(f) for f in raw.get("findings", [])]
+        return cls(
+            scope=str(raw["scope"]),
+            rules_dir=str(raw["rules_dir"]),
+            rule_pack_sha256=raw.get("rule_pack_sha256"),
+            rules_loaded=int(raw["rules_loaded"]),
+            ioc_hashes_loaded=int(raw.get("ioc_hashes_loaded", 0)),
+            allowlist_hashes_loaded=int(raw.get("allowlist_hashes_loaded", 0)),
+            warm_cache_hit=bool(raw.get("warm_cache_hit", False)),
+            scan_status=str(raw["scan_status"]),
+            files_discovered=int(raw.get("files_discovered", 0)),
+            files_scanned=int(raw.get("files_scanned", 0)),
+            files_allowlisted=int(raw.get("files_allowlisted", 0)),
+            files_skipped_oversized=int(raw.get("files_skipped_oversized", 0)),
+            files_skipped_symlink=int(raw.get("files_skipped_symlink", 0)),
+            files_skipped_permission_denied=int(raw.get("files_skipped_permission_denied", 0)),
+            files_timed_out=int(raw.get("files_timed_out", 0)),
+            truncated=bool(raw.get("truncated", False)),
+            total_bytes_scanned=int(raw.get("total_bytes_scanned", 0)),
+            finding_count=int(raw.get("finding_count", len(findings))),
+            findings=findings,
+            availability_notes=[
+                AvailabilityNote.from_dict(n) for n in raw.get("availability_notes", [])
+            ],
+        )
+
+
+@dataclass(frozen=True)
+class QuarantineVaultItemData:
+    quarantine_id: str
+    quarantined_epoch_ms: int
+    original_path: str
+    file_size_bytes: int
+    content_sha256: str
+    finding_id: str | None
+    vault_path: str
+    hmac_valid: bool
+    payload_valid: bool
+    corrupt_reason: str | None
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> QuarantineVaultItemData:
+        return cls(
+            quarantine_id=str(raw["quarantine_id"]),
+            quarantined_epoch_ms=int(raw["quarantined_epoch_ms"]),
+            original_path=str(raw["original_path"]),
+            file_size_bytes=int(raw["file_size_bytes"]),
+            content_sha256=str(raw["content_sha256"]),
+            finding_id=raw.get("finding_id"),
+            vault_path=str(raw["vault_path"]),
+            hmac_valid=bool(raw["hmac_valid"]),
+            payload_valid=bool(raw["payload_valid"]),
+            corrupt_reason=raw.get("corrupt_reason"),
+        )
+
+
+@dataclass(frozen=True)
+class QuarantineListData:
+    quarantine_dir: str
+    total_items: int
+    returned_items: int
+    items: list[QuarantineVaultItemData]
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> QuarantineListData:
+        items = [QuarantineVaultItemData.from_dict(i) for i in raw.get("items", [])]
+        return cls(
+            quarantine_dir=str(raw["quarantine_dir"]),
+            total_items=int(raw.get("total_items", len(items))),
+            returned_items=int(raw.get("returned_items", len(items))),
+            items=items,
+        )
+
+
+@dataclass(frozen=True)
+class QuarantinePreviewData:
+    action: str
+    lock_mode: str
+    lock_mode_allows_apply: bool
+    quarantine_id: str | None
+    target_path: str
+    file_size_bytes: int
+    content_sha256: str
+    finding_id: str | None
+    diff_summary: str
+    approval_token: str
+    token_id: str
+    manifest_sha256: str
+    issued_at_epoch_ms: int
+    expires_at_epoch_ms: int
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> QuarantinePreviewData:
+        return cls(
+            action=str(raw["action"]),
+            lock_mode=str(raw["lock_mode"]),
+            lock_mode_allows_apply=bool(raw["lock_mode_allows_apply"]),
+            quarantine_id=raw.get("quarantine_id"),
+            target_path=str(raw["target_path"]),
+            file_size_bytes=int(raw["file_size_bytes"]),
+            content_sha256=str(raw["content_sha256"]),
+            finding_id=raw.get("finding_id"),
+            diff_summary=str(raw["diff_summary"]),
+            approval_token=str(raw["approval_token"]),
+            token_id=str(raw["token_id"]),
+            manifest_sha256=str(raw["manifest_sha256"]),
+            issued_at_epoch_ms=int(raw["issued_at_epoch_ms"]),
+            expires_at_epoch_ms=int(raw["expires_at_epoch_ms"]),
+        )
+
+
+@dataclass(frozen=True)
+class QuarantineApplyData:
+    action: str
+    lock_mode: str
+    token_id: str
+    manifest_sha256: str
+    quarantine_id: str
+    original_path: str
+    vault_path: str
+    content_sha256: str
+    file_size_bytes: int
+    finding_id: str | None
+    vault_verified: bool
+    post_check_verified: bool
+    status: str
+    audit_sequence: int
+    audit_entry_hash: str
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> QuarantineApplyData:
+        return cls(
+            action=str(raw["action"]),
+            lock_mode=str(raw["lock_mode"]),
+            token_id=str(raw["token_id"]),
+            manifest_sha256=str(raw["manifest_sha256"]),
+            quarantine_id=str(raw["quarantine_id"]),
+            original_path=str(raw["original_path"]),
+            vault_path=str(raw["vault_path"]),
+            content_sha256=str(raw["content_sha256"]),
+            file_size_bytes=int(raw["file_size_bytes"]),
+            finding_id=raw.get("finding_id"),
+            vault_verified=bool(raw["vault_verified"]),
+            post_check_verified=bool(raw["post_check_verified"]),
+            status=str(raw["status"]),
+            audit_sequence=int(raw["audit_sequence"]),
+            audit_entry_hash=str(raw["audit_entry_hash"]),
         )
 
 

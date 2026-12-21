@@ -86,6 +86,9 @@ def build_health_report_from_snapshots(
     audit_list: dict[str, Any],
     diagnostics_analysis: dict[str, Any] | None = None,
     baseline_drift: dict[str, Any] | None = None,
+    services_list: dict[str, Any] | None = None,
+    security_posture: dict[str, Any] | None = None,
+    security_scan: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble a canonical `sysdoc.health_report` dictionary from collected snapshots."""
     entries = list(startup_list.get("entries") or [])
@@ -95,6 +98,16 @@ def build_health_report_from_snapshots(
     enabled_sys = sum(
         1 for e in entries if e.get("scope") == "system" and e.get("state") == "enabled"
     )
+
+    services_hook: dict[str, Any] | None = None
+    if isinstance(services_list, dict):
+        svcs = list(services_list.get("services") or [])
+        services_hook = {
+            "sandbox_active": bool(services_list.get("sandbox_active", False)),
+            "total_count": int(services_list.get("total_count", len(svcs))),
+            "running_count": sum(1 for s in svcs if s.get("state") == "running"),
+            "auto_start_count": sum(1 for s in svcs if s.get("start_mode") == "auto"),
+        }
 
     return {
         "schema_version": REPORT_SCHEMA_VERSION,
@@ -130,9 +143,9 @@ def build_health_report_from_snapshots(
         "diagnostics_analysis": diagnostics_analysis,
         "baseline_drift": baseline_drift,
         "security_hooks": {
-            "services": None,
-            "security_posture": None,
-            "security_scan": None,
+            "services": services_hook,
+            "security_posture": security_posture,
+            "security_scan": security_scan,
         },
     }
 
@@ -190,6 +203,8 @@ def collect_health_report_data(
         grd_env = session.call("guard.status", {})
         aud_ver = session.call("audit.verify", {})
         aud_lst = session.call("audit.list", {"limit": 20})
+        svc_env = session.call("services.list", {"limit": 2000})
+        post_env = session.call("security.posture", {"include_hygiene": True})
 
         assert (
             sys_env.data is not None
@@ -203,6 +218,8 @@ def collect_health_report_data(
             and grd_env.data is not None
             and aud_ver.data is not None
             and aud_lst.data is not None
+            and svc_env.data is not None
+            and post_env.data is not None
         )
 
     gen_ms, gen_iso = _utc_now_ms_and_iso()
@@ -223,6 +240,8 @@ def collect_health_report_data(
         audit_list=dict(aud_lst.data),
         diagnostics_analysis=diag_dict,
         baseline_drift=drift_dict,
+        services_list=dict(svc_env.data),
+        security_posture=dict(post_env.data),
     )
 
 
@@ -449,16 +468,39 @@ def render_health_report_markdown(report: dict[str, Any]) -> str:
 
     # 8. Additive Security & Service Hooks
     hooks = report.get("security_hooks", {})
-    lines.extend(
-        [
-            "## 8. Service & Security Posture Hooks",
-            "",
-            f"- **Services Snapshot:** `{hooks.get('services')}`",
-            f"- **Security Posture:** `{hooks.get('security_posture')}`",
-            f"- **Security Scan:** `{hooks.get('security_scan')}`",
-            "",
-        ]
-    )
+    svc_hook = hooks.get("services")
+    post_hook = hooks.get("security_posture")
+    scan_hook = hooks.get("security_scan")
+    lines.extend(["## 8. Service Inventory & Security Posture", ""])
+    if isinstance(svc_hook, dict):
+        lines.append(
+            f"- **Services Discovered:** `{svc_hook.get('total_count', 0)}` "
+            f"(`{svc_hook.get('running_count', 0)}` running, "
+            f"`{svc_hook.get('auto_start_count', 0)}` auto-start)"
+        )
+    else:
+        lines.append(f"- **Services Snapshot:** `{svc_hook}`")
+    if isinstance(post_hook, dict):
+        av_obj = post_hook.get("antivirus") or {}
+        fw_obj = post_hook.get("firewall") or {}
+        enc_obj = post_hook.get("disk_encryption") or {}
+        hyg_obj = post_hook.get("hygiene_summary") or {}
+        lines.append(
+            f"- **Antivirus / Endpoint Protection:** `{av_obj.get('provider') or 'N/A'}` "
+            f"(installed=`{av_obj.get('installed')}`, realtime=`{av_obj.get('realtime_protection_enabled')}`)"
+        )
+        lines.append(
+            f"- **Firewall & Disk Encryption:** firewall=`{fw_obj.get('status', 'unknown')}`, "
+            f"encryption=`{enc_obj.get('status', 'unknown')}`"
+        )
+        lines.append(
+            f"- **Binary Hygiene Anomalies:** `{hyg_obj.get('anomaly_count', 0)}` "
+            f"across `{hyg_obj.get('inspected_targets', 0)}` startup/task target(s)"
+        )
+    else:
+        lines.append(f"- **Security Posture:** `{post_hook}`")
+    lines.append(f"- **Security Scan:** `{scan_hook}`")
+    lines.append("")
     return "\n".join(lines)
 
 

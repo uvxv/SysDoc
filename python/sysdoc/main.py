@@ -59,10 +59,22 @@ from sysdoc.formatters import (
     format_monitor_tick,
     format_network_connections,
     format_network_interfaces,
+    format_packages_list,
+    format_policy_check,
     format_profile_detail,
     format_profiles_list,
     format_project_create,
+    format_quarantine_apply,
+    format_quarantine_list,
+    format_quarantine_preview,
     format_report_write_receipt,
+    format_rules_status,
+    format_rules_update,
+    format_rules_verify,
+    format_schedule_report,
+    format_security_posture,
+    format_security_scan,
+    format_services_list,
     format_startup_apply,
     format_startup_backups,
     format_startup_list,
@@ -76,6 +88,7 @@ from sysdoc.formatters import (
     format_storage_tree,
     format_system_info,
     format_system_processes,
+    format_tasks_list,
     format_tuning_apply,
     format_tuning_backups,
     format_tuning_list,
@@ -88,6 +101,10 @@ from sysdoc.guard_config import (
     add_user_deny_zone,
     list_user_deny_zones,
     remove_user_deny_zone,
+)
+from sysdoc.policy import (
+    PolicyValidationError,
+    evaluate_policy_file,
 )
 from sysdoc.projects import (
     SUPPORTED_STACKS,
@@ -104,6 +121,23 @@ from sysdoc.reports import (
     collect_health_report_data,
     render_health_report_markdown,
     write_health_report_file,
+)
+from sysdoc.schedule import (
+    ALLOWED_INTERVALS,
+    ALLOWED_SCHEDULE_PRESETS,
+    ScheduleError,
+    get_schedule_status,
+    install_schedule,
+    preview_schedule,
+    remove_schedule,
+)
+from sysdoc.security import (
+    DEFAULT_RULES_REPO,
+    RulesLifecycleError,
+    execute_security_scan,
+    get_managed_rules_status,
+    update_managed_rules,
+    verify_rules_pack,
 )
 from sysdoc.tuning import (
     TuningSetError,
@@ -1096,6 +1130,216 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ss_res.add_argument("--json", action="store_true", dest="as_json")
 
+    # inventory {services, tasks, packages}
+    inv_parser = subparsers.add_parser(
+        "inventory",
+        help="Read-only cross-platform OS services, scheduled tasks, and packages inventory.",
+    )
+    inv_sub = inv_parser.add_subparsers(dest="inventory_command", required=True)
+
+    inv_svc = inv_sub.add_parser("services", help="List OS services read-only.")
+    inv_svc.add_argument("--scope", choices=("user", "system", "all"), default=None)
+    inv_svc.add_argument(
+        "--state", choices=("running", "stopped", "disabled", "unknown", "all"), default=None
+    )
+    inv_svc.add_argument(
+        "--start-mode",
+        choices=("auto", "manual", "disabled", "static", "unknown", "all"),
+        default=None,
+    )
+    inv_svc.add_argument("--name", "--filter", dest="name_contains", default=None)
+    inv_svc.add_argument("--limit", type=int, default=200)
+    inv_svc.add_argument("--json", action="store_true", dest="as_json")
+
+    inv_tsk = inv_sub.add_parser(
+        "tasks", help="List scheduled tasks, systemd timers, launchd jobs, and cron entries."
+    )
+    inv_tsk.add_argument("--scope", choices=("user", "system", "all"), default=None)
+    inv_tsk.add_argument(
+        "--state", choices=("enabled", "disabled", "running", "unknown", "all"), default=None
+    )
+    inv_tsk.add_argument("--name", "--filter", dest="name_contains", default=None)
+    inv_tsk.add_argument("--limit", type=int, default=200)
+    inv_tsk.add_argument("--json", action="store_true", dest="as_json")
+
+    inv_pkg = inv_sub.add_parser("packages", help="List installed software packages read-only.")
+    inv_pkg.add_argument(
+        "--source",
+        choices=(
+            "windows_registry",
+            "dpkg",
+            "rpm",
+            "flatpak",
+            "macos_applications",
+            "homebrew",
+            "sandbox",
+            "all",
+        ),
+        default=None,
+    )
+    inv_pkg.add_argument("--name", "--filter", dest="name_contains", default=None)
+    inv_pkg.add_argument("--limit", type=int, default=500)
+    inv_pkg.add_argument("--json", action="store_true", dest="as_json")
+
+    # security {posture, rules, scan}
+    sec_parser = subparsers.add_parser(
+        "security",
+        help="Read-only Tier 1 OS security posture and Tier 2 YARA-X / IOC scanning.",
+    )
+    sec_sub = sec_parser.add_subparsers(dest="security_command", required=True)
+
+    sec_post = sec_sub.add_parser(
+        "posture", help="Inspect OS AV/MAC/encryption/firewall posture and binary hygiene."
+    )
+    sec_post.add_argument("--no-hygiene", action="store_true")
+    sec_post.add_argument("--json", action="store_true", dest="as_json")
+
+    sec_rules = sec_sub.add_parser(
+        "rules", help="Inspect, verify, or update curated `uvxv/SysDoc-Rules` YARA-X packs."
+    )
+    sec_rules_sub = sec_rules.add_subparsers(dest="security_rules_command", required=True)
+    sr_stat = sec_rules_sub.add_parser("status", help="Inspect local managed rules cache offline.")
+    sr_stat.add_argument("--json", action="store_true", dest="as_json")
+
+    sr_ver = sec_rules_sub.add_parser(
+        "verify", help="Verify and compile a rules directory or standalone `.yar`/`.yara` file."
+    )
+    sr_ver.add_argument("--rules-dir", default=None)
+    sr_ver.add_argument("--json", action="store_true", dest="as_json")
+
+    sr_upd = sec_rules_sub.add_parser(
+        "update", help="Fetch, SHA-256 verify, compile-check, and swap curated `uvxv/SysDoc-Rules`."
+    )
+    sr_upd.add_argument("--repo", default=DEFAULT_RULES_REPO)
+    sr_upd.add_argument("--version", default=None)
+    sr_upd.add_argument("--sha256", dest="expected_sha256", default=None)
+    sr_upd.add_argument("--json", action="store_true", dest="as_json")
+
+    sec_scan = sec_sub.add_parser(
+        "scan",
+        help="Run a bounded read-only YARA-X and SHA-256 IOC scan (managed cache or `--byor`).",
+    )
+    sec_scan.add_argument(
+        "--scope",
+        choices=("startup_targets", "user_downloads", "hygiene_candidates", "explicit_paths"),
+        default=None,
+    )
+    sec_scan.add_argument(
+        "--path",
+        action="append",
+        dest="paths",
+        default=None,
+        help="Explicit file or directory to scan (defaults --scope to explicit_paths).",
+    )
+    sec_scan.add_argument(
+        "--byor",
+        dest="byor_path",
+        default=None,
+        help="Bring-your-own-rules directory or standalone `.yar`/`.yara` file (100%% offline).",
+    )
+    sec_scan.add_argument(
+        "--offline",
+        action="store_true",
+        help="Forbid network fetches even if the managed rules directory is empty.",
+    )
+    sec_scan.add_argument(
+        "--refresh-rules",
+        action="store_true",
+        help="Refresh curated `uvxv/SysDoc-Rules` before scanning (incompatible with --byor).",
+    )
+    sec_scan.add_argument("--max-files", type=int, default=2500)
+    sec_scan.add_argument("--max-file-bytes", type=int, default=33_554_432)
+    sec_scan.add_argument("--per-file-timeout-ms", type=int, default=2000)
+    sec_scan.add_argument("--repo", default=DEFAULT_RULES_REPO)
+    sec_scan.add_argument("--json", action="store_true", dest="as_json")
+
+    # quarantine {list, add, restore, purge}
+    qrn_parser = subparsers.add_parser(
+        "quarantine",
+        help="Manage neutralized HMAC-authenticated `.sdq` quarantine vault items.",
+    )
+    qrn_sub = qrn_parser.add_subparsers(dest="quarantine_command", required=True)
+
+    qrn_list = qrn_sub.add_parser("list", help="List `.sdq` quarantine vault metadata read-only.")
+    qrn_list.add_argument("--limit", type=int, default=50)
+    qrn_list.add_argument("--json", action="store_true", dest="as_json")
+
+    qrn_add = qrn_sub.add_parser(
+        "add", help="Preview or neutralize a file into the `.sdq` quarantine vault."
+    )
+    qrn_add.add_argument("path", help="Regular file path to quarantine.")
+    qrn_add.add_argument("--finding-id", default=None)
+    qrn_add.add_argument("--expected-sha256", default=None)
+    _add_startup_mutation_flags(qrn_add)
+
+    qrn_res = qrn_sub.add_parser(
+        "restore", help="Preview or restore a verified `.sdq` vault item without overwriting."
+    )
+    qrn_res.add_argument("quarantine_id", help="Target quarantine_id from `quarantine list`.")
+    _add_startup_mutation_flags(qrn_res)
+
+    qrn_prg = qrn_sub.add_parser(
+        "purge", help="Preview or permanently delete a verified `.sdq` quarantine container."
+    )
+    qrn_prg.add_argument("quarantine_id", help="Target quarantine_id from `quarantine list`.")
+    _add_startup_mutation_flags(qrn_prg)
+
+    # policy {check}
+    pol_parser = subparsers.add_parser(
+        "policy", help="Evaluate declarative `.toml`/`.json` governance and security policies."
+    )
+    pol_sub = pol_parser.add_subparsers(dest="policy_command", required=True)
+    pol_chk = pol_sub.add_parser(
+        "check", help="Evaluate declarative host posture, guard, scan, and drift rules."
+    )
+    pol_chk.add_argument("policy_path", help="Path to declarative `.toml` or `.json` policy file.")
+    pol_chk.add_argument("--baseline", dest="baseline_path", default=None)
+    pol_chk.add_argument(
+        "--scan-scope",
+        choices=("startup_targets", "user_downloads", "hygiene_candidates"),
+        default="startup_targets",
+    )
+    pol_chk.add_argument("--byor", dest="byor_path", default=None)
+    pol_chk.add_argument("--offline", action="store_true")
+    pol_chk.add_argument("--json", action="store_true", dest="as_json")
+
+    # schedule {status, preview, install, remove}
+    sch_parser = subparsers.add_parser(
+        "schedule", help="Manage opt-in, user-scoped, strictly read-only scheduled checks."
+    )
+    sch_sub = sch_parser.add_subparsers(dest="schedule_command", required=True)
+
+    sch_stat = sch_sub.add_parser("status", help="Inspect installed SysDoc read-only schedules.")
+    sch_stat.add_argument("--json", action="store_true", dest="as_json")
+
+    sch_prev = sch_sub.add_parser(
+        "preview", help="Preview a read-only OS scheduled task/timer/agent definition."
+    )
+    sch_prev.add_argument("--preset", choices=ALLOWED_SCHEDULE_PRESETS, required=True)
+    sch_prev.add_argument("--interval", choices=ALLOWED_INTERVALS, default="daily")
+    sch_prev.add_argument("--at", dest="at_time", default="09:00")
+    sch_prev.add_argument("--output-dir", default=None)
+    sch_prev.add_argument("--baseline", dest="baseline_path", default=None)
+    sch_prev.add_argument("--json", action="store_true", dest="as_json")
+
+    sch_inst = sch_sub.add_parser(
+        "install", help="Install an opt-in user-scoped read-only scheduled check."
+    )
+    sch_inst.add_argument("--preset", choices=ALLOWED_SCHEDULE_PRESETS, required=True)
+    sch_inst.add_argument("--interval", choices=ALLOWED_INTERVALS, default="daily")
+    sch_inst.add_argument("--at", dest="at_time", default="09:00")
+    sch_inst.add_argument("--output-dir", default=None)
+    sch_inst.add_argument("--baseline", dest="baseline_path", default=None)
+    sch_inst.add_argument("--yes", action="store_true")
+    sch_inst.add_argument("--json", action="store_true", dest="as_json")
+
+    sch_rem = sch_sub.add_parser(
+        "remove", help="Remove an installed user-scoped SysDoc scheduled check."
+    )
+    sch_rem.add_argument("--preset", choices=ALLOWED_SCHEDULE_PRESETS, required=True)
+    sch_rem.add_argument("--yes", action="store_true")
+    sch_rem.add_argument("--json", action="store_true", dest="as_json")
+
     return parser
 
 
@@ -1166,6 +1410,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.top_command == "bundle":
             return _handle_bundle(args)
 
+        if args.top_command == "policy":
+            return _handle_policy(args)
+
+        if args.top_command == "schedule":
+            return _handle_schedule(args)
+
+        if args.top_command == "security" and args.security_command in ("rules", "scan"):
+            return _handle_security_lifecycle(args)
+
         if args.top_command == "system" and args.system_command == "monitor":
             return _handle_system_monitor(args)
 
@@ -1216,6 +1469,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.top_command == "tuning":
             return _handle_tuning(client, args)
 
+        if args.top_command == "inventory":
+            return _handle_inventory(client, args)
+
+        if args.top_command == "security":
+            return _handle_security_posture(client, args)
+
+        if args.top_command == "quarantine":
+            return _handle_quarantine(client, args)
+
         parser.error("Unknown command")
         return 2
     except (
@@ -1225,6 +1487,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         BaselineIntegrityError,
         GuardConfigValidationError,
         TuningSetValidationError,
+        PolicyValidationError,
     ) as exc:
         if getattr(args, "as_json", False):
             _print_json_envelope(exc.to_error_envelope())
@@ -1239,6 +1502,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         BundleError,
         GuardConfigError,
         TuningSetError,
+        RulesLifecycleError,
+        ScheduleError,
     ) as exc:
         if getattr(args, "as_json", False):
             _print_json_envelope(exc.to_error_envelope())
@@ -2396,6 +2661,449 @@ def _handle_startup_set(client: EngineClient, args: argparse.Namespace) -> int:
             _print_json_envelope(res.to_dict())
         else:
             print(format_startup_set_restore(res))
+        return 0
+
+    return 2
+
+
+def _handle_inventory(client: EngineClient, args: argparse.Namespace) -> int:
+    sub = args.inventory_command
+    if sub == "services":
+        req: dict[str, object] = {"limit": args.limit}
+        if args.scope is not None:
+            req["scope"] = args.scope
+        if args.state is not None:
+            req["state"] = args.state
+        if args.start_mode is not None:
+            req["start_mode"] = args.start_mode
+        if args.name_contains is not None:
+            req["name_contains"] = args.name_contains
+        if args.as_json:
+            _print_json_envelope(client.call("services.list", req))
+        else:
+            print(
+                format_services_list(
+                    client.list_services(
+                        scope=args.scope,
+                        state=args.state,
+                        start_mode=args.start_mode,
+                        name_contains=args.name_contains,
+                        limit=args.limit,
+                    )
+                )
+            )
+        return 0
+
+    if sub == "tasks":
+        req_t: dict[str, object] = {"limit": args.limit}
+        if args.scope is not None:
+            req_t["scope"] = args.scope
+        if args.state is not None:
+            req_t["state"] = args.state
+        if args.name_contains is not None:
+            req_t["name_contains"] = args.name_contains
+        if args.as_json:
+            _print_json_envelope(client.call("tasks.list", req_t))
+        else:
+            print(
+                format_tasks_list(
+                    client.list_tasks(
+                        scope=args.scope,
+                        state=args.state,
+                        name_contains=args.name_contains,
+                        limit=args.limit,
+                    )
+                )
+            )
+        return 0
+
+    if sub == "packages":
+        req_p: dict[str, object] = {"limit": args.limit}
+        if args.source is not None:
+            req_p["source"] = args.source
+        if args.name_contains is not None:
+            req_p["name_contains"] = args.name_contains
+        if args.as_json:
+            _print_json_envelope(client.call("packages.list", req_p))
+        else:
+            print(
+                format_packages_list(
+                    client.list_packages(
+                        source=args.source,
+                        name_contains=args.name_contains,
+                        limit=args.limit,
+                    )
+                )
+            )
+        return 0
+
+    return 2
+
+
+def _handle_security_posture(client: EngineClient, args: argparse.Namespace) -> int:
+    if args.security_command == "posture":
+        inc_hygiene = not args.no_hygiene
+        if args.as_json:
+            _print_json_envelope(
+                client.call("security.posture", {"include_hygiene": inc_hygiene})
+            )
+        else:
+            print(
+                format_security_posture(
+                    client.get_security_posture(include_hygiene=inc_hygiene)
+                )
+            )
+        return 0
+    return 2
+
+
+def _handle_security_lifecycle(args: argparse.Namespace) -> int:
+    if args.security_command == "rules":
+        rcmd = args.security_rules_command
+        if rcmd == "status":
+            stat_obj = get_managed_rules_status(
+                engine_bin=args.engine_bin,
+                timeout_seconds=args.timeout,
+            )
+            if args.as_json:
+                _print_json_envelope(stat_obj)
+            else:
+                print(format_rules_status(stat_obj))
+            return 0
+
+        if rcmd == "verify":
+            rep = verify_rules_pack(
+                args.rules_dir,
+                engine_bin=args.engine_bin,
+                timeout_seconds=args.timeout,
+            )
+            if args.as_json:
+                _print_json_envelope(
+                    {
+                        "schema_version": 1,
+                        "status": "success" if rep.valid else "error",
+                        "data": rep,
+                    }
+                )
+            else:
+                print(format_rules_verify(rep))
+            return 0 if rep.valid else 1
+
+        if rcmd == "update":
+            upd = update_managed_rules(
+                repo=args.repo,
+                version=args.version,
+                expected_archive_sha256=args.expected_sha256,
+                engine_bin=args.engine_bin,
+                timeout_seconds=max(args.timeout, 25.0),
+            )
+            if args.as_json:
+                _print_json_envelope(upd)
+            else:
+                print(format_rules_update(upd))
+            return 0
+
+    if args.security_command == "scan":
+        scan_rep, upd_receipt = execute_security_scan(
+            scope=args.scope,
+            paths=args.paths,
+            byor_path=args.byor_path,
+            offline=args.offline,
+            refresh_rules=args.refresh_rules,
+            max_files=args.max_files,
+            max_file_bytes=args.max_file_bytes,
+            per_file_timeout_ms=args.per_file_timeout_ms,
+            repo=args.repo,
+            engine_bin=args.engine_bin,
+            timeout_seconds=max(args.timeout, 30.0),
+        )
+        if args.as_json:
+            _print_json_envelope(
+                {
+                    "schema_version": 1,
+                    "status": "success",
+                    "rules_updated": upd_receipt is not None,
+                    "rules_update": upd_receipt,
+                    "data": scan_rep,
+                }
+            )
+        else:
+            if upd_receipt is not None:
+                print(format_rules_update(upd_receipt))
+                print()
+            print(format_security_scan(scan_rep))
+        return 0
+
+    return 2
+
+
+def _handle_quarantine(client: EngineClient, args: argparse.Namespace) -> int:
+    sub = args.quarantine_command
+    if sub == "list":
+        if args.as_json:
+            _print_json_envelope(client.call("quarantine.list", {"limit": args.limit}))
+        else:
+            print(format_quarantine_list(client.list_quarantine(limit=args.limit)))
+        return 0
+
+    if sub in ("add", "restore", "purge"):
+        action = "quarantine" if sub == "add" else sub
+        raw_path = (
+            os.path.abspath(os.path.expanduser(args.path))
+            if sub == "add"
+            else None
+        )
+        finding_id = getattr(args, "finding_id", None)
+        expected_sha = getattr(args, "expected_sha256", None)
+        quarantine_id = getattr(args, "quarantine_id", None)
+
+        if args.dry_run:
+            p_args: dict[str, object] = {
+                "action": action,
+                "ttl_seconds": args.ttl_seconds,
+            }
+            if raw_path is not None:
+                p_args["path"] = raw_path
+            if finding_id is not None:
+                p_args["finding_id"] = finding_id
+            if expected_sha is not None:
+                p_args["expected_sha256"] = expected_sha
+            if quarantine_id is not None:
+                p_args["quarantine_id"] = quarantine_id
+            if args.as_json:
+                _print_json_envelope(client.call("quarantine.preview", p_args))
+            else:
+                preview = client.preview_quarantine(
+                    action=action,
+                    path=raw_path,
+                    finding_id=finding_id,
+                    expected_sha256=expected_sha,
+                    quarantine_id=quarantine_id,
+                    ttl_seconds=args.ttl_seconds,
+                )
+                print(format_quarantine_preview(preview))
+            return 0
+
+        if args.apply:
+            return _handle_quarantine_apply(
+                client,
+                args,
+                action=action,
+                path=raw_path,
+                finding_id=finding_id,
+                expected_sha256=expected_sha,
+                quarantine_id=quarantine_id,
+            )
+
+    return 2
+
+
+def _handle_quarantine_apply(
+    client: EngineClient,
+    args: argparse.Namespace,
+    *,
+    action: str,
+    path: str | None,
+    finding_id: str | None,
+    expected_sha256: str | None,
+    quarantine_id: str | None,
+) -> int:
+    if args.approval_token is not None:
+        if not args.manifest_sha256:
+            print(
+                "sysdoc error: --manifest-sha256 is required when --approval-token is passed.",
+                file=sys.stderr,
+            )
+            return 2
+        if not args.yes:
+            if not sys.stdin.isatty():
+                print(
+                    "sysdoc error: non-interactive --apply requires --yes alongside "
+                    "--approval-token and --manifest-sha256.",
+                    file=sys.stderr,
+                )
+                return 2
+            reply = _prompt_confirmation(
+                f"Type 'yes' to apply quarantine {action} manifest {args.manifest_sha256}: "
+            )
+            if reply != "yes":
+                print("Quarantine action aborted; no changes were applied.")
+                return 1
+
+        if args.as_json:
+            _print_json_envelope(
+                client.call(
+                    "quarantine.apply",
+                    {
+                        "approval_token": args.approval_token,
+                        "manifest_sha256": args.manifest_sha256,
+                        "confirm": True,
+                    },
+                )
+            )
+        else:
+            applied = client.apply_quarantine(
+                approval_token=args.approval_token,
+                manifest_sha256=args.manifest_sha256,
+                confirm=True,
+            )
+            print(format_quarantine_apply(applied))
+        return 0
+
+    if not sys.stdin.isatty():
+        print(
+            "sysdoc error: --apply in non-interactive mode requires --approval-token, "
+            "--manifest-sha256, and --yes (run --dry-run first to inspect changes).",
+            file=sys.stderr,
+        )
+        return 2
+
+    preview = client.preview_quarantine(
+        action=action,
+        path=path,
+        finding_id=finding_id,
+        expected_sha256=expected_sha256,
+        quarantine_id=quarantine_id,
+        ttl_seconds=args.ttl_seconds,
+    )
+    if not preview.lock_mode_allows_apply:
+        print(
+            f"sysdoc error: lock mode '{preview.lock_mode}' blocks quarantine operations "
+            "(elevated_maintenance required).",
+            file=sys.stderr,
+        )
+        return int(ExitCode.POLICY_DENIED)
+
+    print(format_quarantine_preview(preview))
+    print()
+    reply = _prompt_confirmation(
+        f"Type 'yes' to execute quarantine '{action}' on '{preview.target_path}': "
+    )
+    if reply != "yes":
+        print("Quarantine action aborted; no changes were applied.")
+        return 1
+
+    if args.as_json:
+        _print_json_envelope(
+            client.call(
+                "quarantine.apply",
+                {
+                    "approval_token": preview.approval_token,
+                    "manifest_sha256": preview.manifest_sha256,
+                    "confirm": True,
+                },
+            )
+        )
+    else:
+        applied = client.apply_quarantine(
+            approval_token=preview.approval_token,
+            manifest_sha256=preview.manifest_sha256,
+            confirm=True,
+        )
+        print(format_quarantine_apply(applied))
+    return 0
+
+
+def _handle_policy(args: argparse.Namespace) -> int:
+    if args.policy_command == "check":
+        report = evaluate_policy_file(
+            args.policy_path,
+            baseline_path=args.baseline_path,
+            scan_scope=args.scan_scope,
+            byor_path=args.byor_path,
+            offline=args.offline,
+            engine_bin=args.engine_bin,
+            timeout_seconds=max(args.timeout, 25.0),
+        )
+        if args.as_json:
+            _print_json_envelope(report.to_dict())
+        else:
+            print(format_policy_check(report))
+        return 0 if report.compliant else 1
+    return 2
+
+
+def _handle_schedule(args: argparse.Namespace) -> int:
+    sub = args.schedule_command
+    if sub == "status":
+        rep = get_schedule_status()
+        if args.as_json:
+            _print_json_envelope(rep)
+        else:
+            print(format_schedule_report(rep))
+        return 0
+
+    if sub == "preview":
+        rep = preview_schedule(
+            args.preset,
+            interval=args.interval,
+            at_time=args.at_time,
+            output_dir=args.output_dir,
+            baseline_path=args.baseline_path,
+        )
+        if args.as_json:
+            _print_json_envelope(rep)
+        else:
+            print(format_schedule_report(rep))
+        return 0
+
+    if sub == "install":
+        prev = preview_schedule(
+            args.preset,
+            interval=args.interval,
+            at_time=args.at_time,
+            output_dir=args.output_dir,
+            baseline_path=args.baseline_path,
+        )
+        if not args.yes:
+            if not sys.stdin.isatty():
+                print(
+                    "sysdoc error: non-interactive `schedule install` requires --yes.",
+                    file=sys.stderr,
+                )
+                return 2
+            print(format_schedule_report(prev))
+            print()
+            reply = _prompt_confirmation(
+                f"Type 'yes' to install read-only schedule '{args.preset}' ({args.interval} @ {args.at_time}): "
+            )
+            if reply != "yes":
+                print("Schedule installation aborted.")
+                return 1
+
+        rep = install_schedule(
+            args.preset,
+            interval=args.interval,
+            at_time=args.at_time,
+            output_dir=args.output_dir,
+            baseline_path=args.baseline_path,
+        )
+        if args.as_json:
+            _print_json_envelope(rep)
+        else:
+            print(format_schedule_report(rep))
+        return 0
+
+    if sub == "remove":
+        if not args.yes:
+            if not sys.stdin.isatty():
+                print(
+                    "sysdoc error: non-interactive `schedule remove` requires --yes.",
+                    file=sys.stderr,
+                )
+                return 2
+            reply = _prompt_confirmation(
+                f"Type 'yes' to remove scheduled SysDoc check '{args.preset}': "
+            )
+            if reply != "yes":
+                print("Schedule removal aborted.")
+                return 1
+
+        rep = remove_schedule(args.preset)
+        if args.as_json:
+            _print_json_envelope(rep)
+        else:
+            print(format_schedule_report(rep))
         return 0
 
     return 2

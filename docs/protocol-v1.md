@@ -1,6 +1,6 @@
-# SysDoc Protocol v1 Specification
+# SysDoc Protocol v1 Specification (Frozen 34-Command Contract)
 
-SysDoc splits its runtime into a **headless Rust system engine (`sysdoc-cli`)** and a **Python orchestration/CLI layer (`sysdoc`)**. All communication between Python and Rust uses **Protocol v1** JSON over `stdin`/`stdout` subprocess pipes (`shell=False`).
+SysDoc splits its runtime into a **headless 6-crate Rust system engine (`sysdoc-cli`)** and a **stdlib-only Python orchestration/CLI layer (`sysdoc`)**. All communication between Python and Rust uses **Protocol v1** JSON over `stdin`/`stdout` subprocess pipes (`shell=False`). Protocol v1 is frozen at **34 commands** with strict backward compatibility.
 
 ---
 
@@ -25,11 +25,11 @@ SysDoc splits its runtime into a **headless Rust system engine (`sysdoc-cli`)** 
 
 All invocation modes normalize into a canonical `RequestEnvelope` and execute through the same dispatcher (`dispatch::handle_raw_bytes`), supporting both stateless one-shot execution and a warm session-scoped `serve` worker loop over NDJSON pipes.
 
-1. **Session-scoped NDJSON worker mode (`WarmTelemetrySession` / `sysdoc-cli serve`):**
+1. **Session-scoped NDJSON worker mode (`WarmTelemetrySession` + `ScannerSession` / `sysdoc-cli serve`):**
    ```text
    sysdoc-cli serve
    ```
-   - Keeps `sysinfo::System` warm in memory across requests so consecutive `system.info` / `system.processes` polls avoid repeated ~200 ms cold-start CPU sampling sleeps.
+   - Keeps `sysinfo::System` and `WarmRuleCache` (compiled YARA-X rules + IOC/allowlist tables keyed by `rule_pack_sha256`) warm in memory across requests so consecutive polls avoid repeated ~200 ms cold-start CPU sampling sleeps and repeated YARA compilation.
    - Reads `\n` / `\r\n`-delimited NDJSON frames up to `MAX_REQUEST_BYTES` (`1_048_576` bytes) per line; oversized or malformed lines return structured errors and drain cleanly without crashing the session.
    - Flushes one compact NDJSON `ResponseEnvelope` line per request and exits `0` cleanly on `session.shutdown` or `stdin` EOF. (`--pretty` is rejected in `serve` mode with exit code `2`.)
 2. **Pipe NDJSON one-shot mode:**
@@ -66,6 +66,15 @@ All invocation modes normalize into a canonical `RequestEnvelope` and execute th
    - `sysdoc-cli tuning-preview --action <apply|restore> [--lever-id <ID>] [--target-value-id <VAL>] [--backup-id <ID>] [--ttl-seconds <S>] [--request-id <ID>]`
    - `sysdoc-cli tuning-apply --approval-token <TOK> --manifest-sha256 <HASH> [--confirm] [--request-id <ID>]`
    - `sysdoc-cli tuning-backups [--limit <N>] [--lever-id <ID>] [--request-id <ID>]`
+   - `sysdoc-cli services-list [--scope <user|system|all>] [--state <running|stopped|disabled|unknown|all>] [--start-mode <auto|manual|disabled|static|unknown|all>] [--name-contains <STR>] [--limit <N>] [--request-id <ID>]`
+   - `sysdoc-cli tasks-list [--scope <user|system|all>] [--state <enabled|disabled|running|unknown|all>] [--name-contains <STR>] [--limit <N>] [--request-id <ID>]`
+   - `sysdoc-cli packages-list [--source <SRC>] [--name-contains <STR>] [--limit <N>] [--request-id <ID>]`
+   - `sysdoc-cli security-posture [--no-hygiene] [--request-id <ID>]`
+   - `sysdoc-cli security-rules-verify [--rules-dir <DIR_OR_YAR_FILE>] [--request-id <ID>]`
+   - `sysdoc-cli security-scan --scope <startup_targets|user_downloads|hygiene_candidates|explicit_paths> [--path <P>] [--rules-dir <DIR_OR_YAR_FILE>] [--max-files <N>] [--max-file-bytes <BYTES>] [--per-file-timeout-ms <MS>] [--request-id <ID>]`
+   - `sysdoc-cli quarantine-list [--limit <N>] [--request-id <ID>]`
+   - `sysdoc-cli quarantine-preview --action <quarantine|restore|purge> [--path <FILE>] [--finding-id <ID>] [--expected-sha256 <HEX>] [--quarantine-id <ID>] [--ttl-seconds <S>] [--request-id <ID>]`
+   - `sysdoc-cli quarantine-apply --approval-token <TOK> --manifest-sha256 <HASH> [--confirm] [--request-id <ID>]`
 5. **Debugging flags (manual one-shot inspection only):**
    - `--pretty`: Pretty-prints JSON output on `stdout` (Python clients must not use `--pretty`).
    - `--log-level <error|warn|info|debug|trace>` (or `SYSDOC_LOG`): Controls `stderr` logging verbosity.
@@ -85,7 +94,7 @@ All invocation modes normalize into a canonical `RequestEnvelope` and execute th
 ```
 - `protocol_version` (`u32`, required): Must be `1`.
 - `request_id` (`string`, required): Non-empty correlation ID, max 128 Unicode scalar characters.
-- `command` (`string`, required): One of the 25 supported Protocol v1 commands (`"capabilities"`, `"system.info"`, `"system.processes"`, `"session.shutdown"`, `"guard.status"`, `"audit.verify"`, `"audit.list"`, `"storage.analyze"`, `"storage.preview"`, `"storage.apply"`, `"storage.tree"`, `"startup.list"`, `"startup.preview"`, `"startup.apply"`, `"startup.backups"`, `"hardware.inventory"`, `"hardware.sensors"`, `"hardware.power_state"`, `"network.interfaces"`, `"network.connections"`, `"logs.recent"`, `"tuning.list"`, `"tuning.preview"`, `"tuning.apply"`, or `"tuning.backups"`).
+- `command` (`string`, required): One of the **34 frozen Protocol v1 commands** (`"capabilities"`, `"system.info"`, `"system.processes"`, `"session.shutdown"`, `"guard.status"`, `"audit.verify"`, `"audit.list"`, `"storage.analyze"`, `"storage.preview"`, `"storage.apply"`, `"storage.tree"`, `"startup.list"`, `"startup.preview"`, `"startup.apply"`, `"startup.backups"`, `"hardware.inventory"`, `"hardware.sensors"`, `"hardware.power_state"`, `"network.interfaces"`, `"network.connections"`, `"logs.recent"`, `"tuning.list"`, `"tuning.preview"`, `"tuning.apply"`, `"tuning.backups"`, `"services.list"`, `"tasks.list"`, `"packages.list"`, `"security.posture"`, `"security.rules.verify"`, `"security.scan"`, `"quarantine.list"`, `"quarantine.preview"`, or `"quarantine.apply"`).
 - `arguments` (`object`, optional, defaults to `{}`): Command-specific parameters.
 
 ### Success Response Envelope
@@ -167,7 +176,16 @@ Every Protocol v1 response uses `"status": "success" | "error"` as its canonical
     "tuning.list",
     "tuning.preview",
     "tuning.apply",
-    "tuning.backups"
+    "tuning.backups",
+    "services.list",
+    "tasks.list",
+    "packages.list",
+    "security.posture",
+    "security.rules.verify",
+    "security.scan",
+    "quarantine.list",
+    "quarantine.preview",
+    "quarantine.apply"
   ],
   "feature_flags": {
     "system_info": true,
@@ -185,7 +203,11 @@ Every Protocol v1 response uses `"status": "success" | "error"` as its canonical
     "logs_inspection": true,
     "user_deny_zones": true,
     "dev_bloat_cleanup": true,
-    "tuning_management": true
+    "tuning_management": true,
+    "inventory_inspection": true,
+    "security_posture": true,
+    "yara_scan": true,
+    "quarantine_management": true
   },
   "requires_elevation": false
 }
@@ -308,7 +330,7 @@ Defined identically in `crates/sysdoc-protocol/src/exit_codes.rs` and `python/sy
 | `4` | `UNSUPPORTED_VERSION` | `UNSUPPORTED_PROTOCOL_VERSION` | `protocol_version` is not `1`. |
 | `5` | `UNKNOWN_COMMAND` | `UNKNOWN_COMMAND` | `command` is not a recognized Protocol v1 command. |
 | `6` | `INVALID_ARGUMENTS` | `INVALID_ARGUMENTS` | Command `arguments` violate type, unknown-field, or range constraints. |
-| `7` | `EXECUTION_ERROR` | `PROVIDER_ERROR`, `INTERNAL_ERROR` | Runtime inspection failure inside the platform provider or I/O transport. |
+| `7` | `EXECUTION_ERROR` | `PROVIDER_ERROR`, `INTERNAL_ERROR`, `UNSUPPORTED_FEATURE` | Runtime inspection failure inside the platform provider, I/O transport error, or invoking `security.rules.verify` / `security.scan` when `sysdoc-cli` was compiled with `--no-default-features` (`yara_scan: false`). |
 | `8` | `POLICY_DENIED` | `LOCK_MODE_BLOCKED`, `POLICY_DENIED`, `DENY_ZONE_VIOLATION`, `UNSAFE_TARGET`, `CONFIRMATION_REQUIRED` | Guard blocked operation due to lock mode, non-user/read-only startup scope, deny-zone boundary, symlink/reparse target, TOCTOU/backup integrity failure, or missing confirmation. |
 | `9` | `TOKEN_INVALID` | `TOKEN_MALFORMED`, `TOKEN_SIGNATURE_INVALID`, `TOKEN_EXPIRED`, `TOKEN_REPLAYED`, `MANIFEST_MISMATCH` | Approval token failed structure, constant-time HMAC-SHA256, TTL, single-use replay, or manifest digest verification. |
 | `10` | `AUDIT_ERROR` | `AUDIT_CHAIN_CORRUPTED`, `AUDIT_WRITE_FAILED` | Hash-chained JSONL audit log failed integrity verification or atomic append. |
@@ -439,3 +461,67 @@ All `sysdoc-platform` hardware telemetry, `storage.tree` explorer, and network v
 ### D. `tuning.backups`
 - **Arguments:** `{ "limit"?: 1..=200 (default 50), "lever_id"?: string }` (`deny_unknown_fields`)
 - **Returns:** `{ backups_dir, total_backups, returned_backups, backups }` (newest first), verifying both `snapshot_hmac_sha256` and `payload_sha256` on every snapshot (`checksum_valid: bool`, `corrupt_reason: string | null`).
+
+---
+
+## 10. Cross-OS Read-Only Inventory Commands (`sysdoc-platform`)
+
+All inventory commands are 100% read-only and unprivileged, and honor `SYSDOC_CUSTOM_INVENTORY_DIR` (`services.json`, `tasks.json`, `packages.json`) for deterministic cross-OS verification.
+
+### A. `services.list`
+- **Arguments:** `{ "scope"?: "user" | "system" | "all", "state"?: "running" | "stopped" | "disabled" | "unknown" | "all", "start_mode"?: "auto" | "manual" | "disabled" | "static" | "unknown" | "all", "name_contains"?: string (max 256 chars), "limit"?: 1..=2000 (default 200) }` (`deny_unknown_fields`)
+- **Returns:** `{ sandbox_active, total_count, matched_count, returned_count, services: ServiceEntry[], availability_notes: AvailabilityNote[] }`.
+- Each `ServiceEntry` exposes `{ service_id ("svc-<16_hex>"), name, display_name, scope, state, start_mode, binary_path, raw_command, account, pid, source }`.
+
+### B. `tasks.list`
+- **Arguments:** `{ "scope"?: "user" | "system" | "all", "state"?: "enabled" | "disabled" | "running" | "unknown" | "all", "name_contains"?: string (max 256 chars), "limit"?: 1..=2000 (default 200) }` (`deny_unknown_fields`)
+- **Returns:** `{ sandbox_active, total_count, matched_count, returned_count, tasks: ScheduledTaskEntry[], availability_notes: AvailabilityNote[] }`.
+- Each `ScheduledTaskEntry` exposes `{ task_id ("tsk-<16_hex>"), name, scope, state, schedule_summary, command, target_binary_path, location, run_as, source }`.
+
+### C. `packages.list`
+- **Arguments:** `{ "source"?: "windows_registry" | "dpkg" | "rpm" | "flatpak" | "macos_applications" | "homebrew" | "sandbox" | "all", "name_contains"?: string (max 256 chars), "limit"?: 1..=5000 (default 500) }` (`deny_unknown_fields`)
+- **Returns:** `{ sandbox_active, total_count, matched_count, returned_count, packages: InstalledPackageEntry[], availability_notes: AvailabilityNote[] }`.
+- Each `InstalledPackageEntry` exposes `{ package_id ("pkg-<16_hex>"), name, version, publisher, architecture, source, scope, install_location, install_date }`.
+
+---
+
+## 11. Security Posture & Offline YARA-X / IOC Scanning Commands (`sysdoc-platform` & `sysdoc-scanner`)
+
+### A. `security.posture`
+- **Arguments:** `{ "include_hygiene"?: bool (default true) }` (`deny_unknown_fields`)
+- **Returns:** `{ sandbox_active, antivirus, mac_enforcement, disk_encryption, firewall, reboot_pending, hygiene_summary, hygiene_candidates: HygieneCandidateEntry[], availability_notes: AvailabilityNote[] }`.
+  - `antivirus`: `{ provider, installed, realtime_protection_enabled, tamper_protection_enabled, engine_version, signature_version, signatures_updated_epoch_ms, signature_age_hours }` (returns `installed: null` + `"clamav_not_installed"` note on Linux without ClamAV — never scareware).
+  - `mac_enforcement`: `{ framework, mode, sip_enabled, gatekeeper_enabled }`.
+  - `disk_encryption`: `{ provider, status ("enabled" | "disabled" | "unknown"), protected_volumes }`.
+  - `firewall`: `{ provider, status ("enabled" | "disabled" | "unknown"), profiles }`.
+  - `reboot_pending`: `{ reboot_required, reasons }`.
+  - `hygiene_candidates[]`: `{ candidate_id ("hyg-<16_hex>"), origin_kind ("startup_entry" | "scheduled_task"), origin_id, origin_name, target_path, anomalies ("runs_from_temp" | "runs_from_downloads" | "dangling_target_path" | "symlink_or_reparse_binary" | "world_writable_binary"), target_exists, is_symlink_or_reparse, is_world_writable }`.
+
+### B. `security.rules.verify`
+- **Arguments:** `{ "rules_dir"?: string }` (`deny_unknown_fields`; defaults to `<guard_dir>/rules` and accepts **either a rules directory OR a standalone `.yar`/`.yara` regular file** validated via `PathSafetyProbe`).
+- **Returns:** `{ rules_dir, directory_exists, target_kind ("directory" | "single_file" | "missing"), valid, yara_x_version ("1.25.0"), rule_files_checked, rules_loaded, ioc_hashes_loaded, allowlist_hashes_loaded, rule_pack_sha256, compile_errors, availability_notes }`.
+- `rule_pack_sha256` is computed deterministically over sorted pack files as `SHA256(<posix_rel_path>\0<byte_length_ascii>\0<raw_file_bytes>...)` (using `<basename>` when `rules_dir` points to a single `.yar`/`.yara` file). When `rules_loaded == 0 && ioc_hashes_loaded == 0`, emits `AvailabilityNote` `"no_rules_configured"`.
+
+### C. `security.scan`
+- **Arguments:** `{ "scope": "startup_targets" | "user_downloads" | "hygiene_candidates" | "explicit_paths", "paths"?: string[] (required for explicit_paths; accepts regular files and/or directories), "rules_dir"?: string (directory or standalone .yar/.yara file), "max_files"?: 1..=50000 (default 2500), "max_file_bytes"?: 1024..=268435456 (default 33554432), "per_file_timeout_ms"?: 100..=30000 (default 2000) }` (`deny_unknown_fields`)
+- **Behavior:** 100% read-only, 100% offline bounded scan (`follow_links(false)` + `PathSafetyProbe` symlink/NTFS reparse rejection). Reuses `WarmRuleCache` in `sysdoc-cli serve` when `rule_pack_sha256` matches (`warm_cache_hit: true`), suppresses SHA-256 digests listed in `allowlist_sha256.txt` (`files_allowlisted`), matches `hashes.txt` (`<64-hex> [label]`) and compiled `yara-x` rules, and **never** includes raw matched file bytes in stdout JSON (`MatchedYaraRule` exposes `identifier`, `namespace`, `tags`, `match_count`, and bounded `match_offsets` only).
+- **Returns:** `{ scope, rules_dir, rule_pack_sha256, rules_loaded, ioc_hashes_loaded, allowlist_hashes_loaded, warm_cache_hit, scan_status ("completed" | "no_rules_configured"), files_discovered, files_scanned, files_allowlisted, files_skipped_oversized, files_skipped_symlink, files_skipped_permission_denied, files_timed_out, truncated, total_bytes_scanned, finding_count, findings: ScanFinding[], availability_notes }`.
+
+---
+
+## 12. Guarded `.sdq` Quarantine Vault Commands (`sysdoc-guard` & `sysdoc-platform`)
+
+### A. `quarantine.list`
+- **Arguments:** `{ "limit"?: 1..=500 (default 50) }` (`deny_unknown_fields`)
+- **Returns:** `{ quarantine_dir, total_items, returned_items, items: QuarantineVaultItem[] }` (newest first), verifying `hmac_valid` and `payload_valid` on every `<quarantine_id>.sdq` container without exposing neutralized payload bytes.
+
+### B. `quarantine.preview`
+- **Arguments:** `{ "action": "quarantine" | "restore" | "purge", "path"?: string, "finding_id"?: string, "expected_sha256"?: string, "quarantine_id"?: string, "ttl_seconds"?: 1..=3600 (default 300) }` (`deny_unknown_fields`)
+- **Behavior:** Read-only. Enforces `DenyZonePolicy::validate_quarantine_target` (rejecting symlinks/reparse points, directories, system roots, `$HOME`, `<guard_dir>`, Keychains/Credentials, `PROTECTED_PATH_SEGMENTS`, `Documents`/`Desktop`/`Pictures`/`Music`/`Videos`, and user-defined `deny_zones.toml` / `SYSDOC_USER_DENY_ZONES`, while permitting single regular files inside `~/Downloads`), verifies `.sdq` HMAC + payload SHA-256 and non-collision on `restore`, and mints a single-use `sd2.` HMAC-SHA256 token bound to `QuarantineMutationManifest`.
+
+### C. `quarantine.apply`
+- **Arguments:** `{ "approval_token": string, "manifest_sha256": string, "confirm"?: bool (default true) }` (`deny_unknown_fields`)
+- **Behavior:** Requires `LockMode::ElevatedMaintenance` (`Locked` and `Standard` fail closed with `LOCK_MODE_BLOCKED`, exit `8`), verifies `audit.jsonl` integrity chain before mutating (exit `10`), verifies constant-time `sd2.` HMAC-SHA256 + TTL + single-use replay marker (exit `9`), and consumes a move-only `VerifiedExecutionToken`:
+  - **`quarantine`:** Re-verifies non-symlink target + TOCTOU `content_sha256`, writes `<guard_dir>/quarantine/<quarantine_id>.sdq` (`SDQVLT01` magic + HMAC-SHA256 header + per-32-byte-block SHA-256-CTR neutralized payload, `0600` mode on Unix), reads back and verifies `.sdq` integrity **before** calling `fs::remove_file`, immediately deletes the new `.sdq` container if unlinking the source file fails (zero split-brain duplicates), and appends `audit.jsonl`.
+  - **`restore`:** Verifies `.sdq` HMAC + payload SHA-256, refuses to overwrite any existing destination file (using kernel-atomic `fs::hard_link` placement), verifies restored SHA-256 before unlinking `.sdq`, and appends `audit.jsonl`.
+  - **`purge`:** Verifies `.sdq` HMAC, permanently deletes `<quarantine_id>.sdq`, post-verifies removal, and appends `audit.jsonl`.

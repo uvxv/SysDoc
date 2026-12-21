@@ -4,6 +4,7 @@ members = [
     "crates/sysdoc-core",
     "crates/sysdoc-guard",
     "crates/sysdoc-platform",
+    "crates/sysdoc-scanner",
     "crates/sysdoc-protocol",
     "crates/sysdoc-cli",
 ]
@@ -38,9 +39,11 @@ plist = { version = "1.10.5", default-features = false }
 winreg = "0.56.0"
 starship-battery = "0.12.0"
 netstat2 = "0.11.2"
+yara-x = "=1.25.0"
 
 # Allow flexible dependencies to be used in the workspace without requiring each crate to declare it as a dependency.
 sysdoc-core = { path = "crates/sysdoc-core" }
 sysdoc-guard = { path = "crates/sysdoc-guard" }
 sysdoc-platform = { path = "crates/sysdoc-platform" }
+sysdoc-scanner = { path = "crates/sysdoc-scanner" }
 sysdoc-protocol = { path = "crates/sysdoc-protocol" }

@@ -18,7 +18,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -29,7 +29,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
@@ -43,6 +43,63 @@ jobs:
 
       - name: Run Clippy lints
         run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Verify clean yara-scan optional feature degradation
+        run: cargo check -p sysdoc-cli --no-default-features
+
+      - name: Audit 6-crate architecture and public documentation boundaries
+        shell: python
+        run: |
+          import re, sys, tomllib
+          from pathlib import Path
+
+          repo = Path.cwd()
+
+          # 1. #[cfg(target_os = ...)] ONLY in crates/sysdoc-platform/src/lib.rs
+          cfg_hits = []
+          meta_hits = []
+          allow_unsafe_hits = []
+          for rs in sorted((repo / "crates").rglob("*.rs")):
+              rel = rs.relative_to(repo).as_posix()
+              txt = rs.read_text(encoding="utf-8")
+              if "#[cfg(target_os" in txt:
+                  cfg_hits.append(rel)
+              if "MetadataExt" in txt:
+                  meta_hits.append(rel)
+              if "allow(unsafe_code)" in txt:
+                  allow_unsafe_hits.append(rel)
+
+          assert cfg_hits == ["crates/sysdoc-platform/src/lib.rs"], f"Unexpected #[cfg(target_os)] hits: {cfg_hits}"
+          for h in meta_hits:
+              assert h.startswith((
+                  "crates/sysdoc-platform/src/windows/",
+                  "crates/sysdoc-platform/src/linux/",
+                  "crates/sysdoc-platform/src/macos/",
+              )), f"MetadataExt leaked outside OS module: {h}"
+          assert not allow_unsafe_hits, f"allow(unsafe_code) forbidden: {allow_unsafe_hits}"
+
+          # 2. Root Cargo.toml forbids unsafe_code and lists all 6 crates
+          root_toml = tomllib.loads((repo / "Cargo.toml").read_text(encoding="utf-8"))
+          assert root_toml["workspace"]["lints"]["rust"]["unsafe_code"] == "forbid"
+          assert len(root_toml["workspace"]["members"]) == 6
+
+          # 3. sysdoc-scanner depends ONLY on sysdoc-core internally (zero guard/platform/network)
+          scanner_toml = tomllib.loads((repo / "crates/sysdoc-scanner/Cargo.toml").read_text(encoding="utf-8"))
+          deps = set(scanner_toml.get("dependencies", {}).keys())
+          internal_deps = {d for d in deps if d.startswith("sysdoc-")}
+          assert internal_deps == {"sysdoc-core"}, f"sysdoc-scanner internal deps violated: {internal_deps}"
+          forbidden_net = {"reqwest", "ureq", "hyper", "curl", "attohttpc", "isahc", "tokio"}
+          assert not (deps & forbidden_net), f"sysdoc-scanner must remain 100% offline: {deps & forbidden_net}"
+
+          # 4. Zero build-tracking phase labels in docs/*.md
+          phase_re = re.compile(r"\bPhase\s+[1-6][A-Z]?\b", re.IGNORECASE)
+          doc_hits = []
+          for md in sorted((repo / "docs").glob("*.md")):
+              for lineno, line in enumerate(md.read_text(encoding="utf-8").splitlines(), start=1):
+                  if phase_re.search(line):
+                      doc_hits.append(f"{md.relative_to(repo).as_posix()}:{lineno}: {line.strip()}")
+          assert not doc_hits, "Build-tracking phase labels found in docs/*.md:\n" + "\n".join(doc_hits)
+          print("6-crate architecture and documentation hygiene audit passed.")
 
       - name: Run Rust workspace tests
         run: cargo test --workspace
@@ -61,7 +118,7 @@ jobs:
       - name: Smoke-test CLI end-to-end
         shell: python
         run: |
-          import os, subprocess, sys, tempfile
+          import json, os, subprocess, sys, tempfile
           from pathlib import Path
 
           def run(cmd, env):
@@ -96,7 +153,7 @@ jobs:
               run(["sysdoc", "startup", "list"], env)
               run(["sysdoc", "startup", "backups"], env)
 
-              # Phase 4 Developer Environment Manager smoke checks (read-only + isolated tempdir)
+              # Developer Environment Manager smoke checks (read-only + isolated tempdir)
               proj_sandbox = root / "projects_sandbox"
               proj_sandbox.mkdir()
               run(["sysdoc", "env", "check", "--json"], env)
@@ -133,7 +190,7 @@ jobs:
               )
               assert (proj_sandbox / "ci-cpp-demo" / "CMakeLists.txt").is_file()
 
-              # Phase 5A Read-Only Hardware Telemetry, Storage Tree & Network Visibility smoke checks
+              # Read-Only Hardware Telemetry, Storage Tree & Network Visibility smoke checks
               tree_sandbox = root / "tree_sandbox"
               (tree_sandbox / "sub").mkdir(parents=True)
               dup_bytes = b"sysdoc-ci-dup-" * 256
@@ -252,3 +309,47 @@ jobs:
               run(["sysdoc", "tuning", "list", "--json"], env)
               run(["sysdoc", "tuning", "power", "set", "performance", "--dry-run", "--json"], env)
               run(["sysdoc", "tuning", "backups", "--json"], env)
+
+              # Inventory, Security Posture, YARA-X Scanner, Quarantine Vault, Policy & Schedule smoke checks
+              inv_sandbox = root / "inventory_sandbox"
+              sched_sandbox = root / "schedule_sandbox"
+              inv_sandbox.mkdir()
+              sched_sandbox.mkdir()
+              (inv_sandbox / "posture.json").write_text(
+                  json.dumps({
+                      "antivirus": {"provider": "CISandboxAV", "installed": True, "realtime_protection_enabled": True},
+                      "firewall": {"provider": "CISandboxFW", "status": "enabled", "profiles": {}},
+                      "disk_encryption": {"provider": "FDE", "status": "enabled", "protected_volumes": ["/"]},
+                      "reboot_pending": {"reboot_required": False, "reasons": []},
+                  }),
+                  encoding="utf-8",
+              )
+              env["SYSDOC_CUSTOM_INVENTORY_DIR"] = str(inv_sandbox)
+              env["SYSDOC_CUSTOM_SCHEDULE_DIR"] = str(sched_sandbox)
+
+              ci_rule = root / "ci_synthetic.yar"
+              ci_target = root / "ci_clean_sample.txt"
+              ci_policy = root / "ci_policy.toml"
+              ci_rule.write_text(
+                  'rule CI_Benign_Check { strings: $a = "SYSDOC_CI_SYNTHETIC_ONLY" condition: $a }\n',
+                  encoding="utf-8",
+              )
+              ci_target.write_text("benign ci payload\n", encoding="utf-8")
+              ci_policy.write_text(
+                  'version = 1\nname = "ci-smoke"\n[security]\nrequire_antivirus_enabled = true\nrequire_firewall_enabled = true\nmax_scan_findings = 0\n[guard]\nrequire_audit_chain_valid = true\n',
+                  encoding="utf-8",
+              )
+
+              run(["sysdoc", "inventory", "services", "--json"], env)
+              run(["sysdoc", "inventory", "tasks", "--json"], env)
+              run(["sysdoc", "inventory", "packages", "--json"], env)
+              run(["sysdoc", "security", "posture", "--json"], env)
+              run(["sysdoc", "security", "rules", "status", "--json"], env)
+              run(["sysdoc", "security", "rules", "verify", "--rules-dir", str(ci_rule), "--json"], env)
+              run(["sysdoc", "security", "scan", "--byor", str(ci_rule), "--path", str(ci_target), "--json"], env)
+              run(["sysdoc", "quarantine", "list", "--json"], env)
+              run(["sysdoc", "policy", "check", str(ci_policy), "--byor", str(ci_rule), "--json"], env)
+              run(["sysdoc", "schedule", "status", "--json"], env)
+              run(["sysdoc", "schedule", "preview", "--preset", "health-report", "--json"], env)
+              run(["sysdoc", "schedule", "install", "--preset", "health-report", "--yes", "--json"], env)
+              run(["sysdoc", "schedule", "remove", "--preset", "health-report", "--yes", "--json"], env)

@@ -2,9 +2,11 @@
 
 use crate::error::CoreError;
 use crate::models::{
-    BloatProfile, LogsRecentQuery, NetworkConnectionsQuery, ProcessQuery, StartupAction,
-    StartupBackupsQuery, StartupPreviewQuery, StorageAnalyzeQuery, StoragePreviewQuery,
-    StorageTreeQuery, TuningAction, TuningBackupsQuery, TuningPreviewQuery,
+    BloatProfile, LogsRecentQuery, NetworkConnectionsQuery, PackagesListQuery, ProcessQuery,
+    QuarantineAction, QuarantineListQuery, QuarantinePreviewQuery, RulesVerifyQuery, ScanScope,
+    SecurityScanQuery, ServicesListQuery, StartupAction, StartupBackupsQuery, StartupPreviewQuery,
+    StorageAnalyzeQuery, StoragePreviewQuery, StorageTreeQuery, TasksListQuery, TuningAction,
+    TuningBackupsQuery, TuningPreviewQuery,
 };
 
 /// Default number of process records returned when `limit` is omitted.
@@ -114,6 +116,49 @@ pub const DEFAULT_TUNING_BACKUPS_LIMIT: u32 = 50;
 pub const MIN_TUNING_BACKUPS_LIMIT: u32 = 1;
 pub const MAX_TUNING_BACKUPS_LIMIT: u32 = 200;
 pub const MAX_TUNING_ID_CHARS: usize = 128;
+
+/// Defaults and bounds for read-only inventory (`services.list`, `tasks.list`, `packages.list`).
+pub const MIN_INVENTORY_LIMIT: u32 = 1;
+pub const DEFAULT_SERVICES_LIMIT: u32 = 200;
+pub const MAX_SERVICES_LIMIT: u32 = 2000;
+pub const DEFAULT_TASKS_LIMIT: u32 = 200;
+pub const MAX_TASKS_LIMIT: u32 = 2000;
+pub const DEFAULT_PACKAGES_LIMIT: u32 = 500;
+pub const MAX_PACKAGES_LIMIT: u32 = 5000;
+pub const ALLOWED_INVENTORY_SCOPES: &[&str] = &["user", "system", "all"];
+pub const ALLOWED_SERVICE_STATES: &[&str] = &["running", "stopped", "disabled", "unknown", "all"];
+pub const ALLOWED_SERVICE_START_MODES: &[&str] =
+    &["auto", "manual", "disabled", "static", "unknown", "all"];
+pub const ALLOWED_TASK_STATES: &[&str] = &["enabled", "disabled", "running", "unknown", "all"];
+pub const ALLOWED_PACKAGE_SOURCES: &[&str] = &[
+    "windows_registry",
+    "dpkg",
+    "rpm",
+    "flatpak",
+    "macos_applications",
+    "homebrew",
+    "sandbox",
+    "all",
+];
+
+/// Defaults and bounds for `security.scan`.
+pub const DEFAULT_SCAN_MAX_FILES: u32 = 2500;
+pub const MIN_SCAN_MAX_FILES: u32 = 1;
+pub const MAX_SCAN_MAX_FILES: u32 = 25_000;
+pub const DEFAULT_SCAN_MAX_FILE_BYTES: u64 = 33_554_432;
+pub const MIN_SCAN_MAX_FILE_BYTES: u64 = 1024;
+pub const MAX_SCAN_MAX_FILE_BYTES: u64 = 134_217_728;
+pub const DEFAULT_SCAN_PER_FILE_TIMEOUT_MS: u64 = 2000;
+pub const MIN_SCAN_PER_FILE_TIMEOUT_MS: u64 = 50;
+pub const MAX_SCAN_PER_FILE_TIMEOUT_MS: u64 = 30_000;
+pub const MAX_EXPLICIT_SCAN_PATHS: usize = 128;
+
+/// Defaults and bounds for `quarantine.list` and `quarantine.preview`.
+pub const DEFAULT_QUARANTINE_LIST_LIMIT: u32 = 50;
+pub const MIN_QUARANTINE_LIST_LIMIT: u32 = 1;
+pub const MAX_QUARANTINE_LIST_LIMIT: u32 = 500;
+pub const MAX_QUARANTINE_ID_CHARS: usize = 128;
+pub const MAX_FINDING_ID_CHARS: usize = 128;
 
 /// Validates a `ProcessQuery` against Phase 1 + Phase 3A safety and resource bounds.
 pub fn validate_process_query(query: &ProcessQuery) -> Result<(), CoreError> {
@@ -510,6 +555,251 @@ fn validate_required_identifier(raw: Option<&str>, field_name: &str) -> Result<(
             "{field_name} must be at most {MAX_STARTUP_ID_CHARS} characters, got {count}"
         )));
     }
+    Ok(())
+}
+
+fn validate_optional_name_filter(filter: Option<&str>) -> Result<(), CoreError> {
+    if let Some(f) = filter {
+        if f.contains('\0') {
+            return Err(CoreError::InvalidQuery(
+                "name_contains must not contain null bytes".to_string(),
+            ));
+        }
+        let count = f.chars().count();
+        if count > MAX_NAME_FILTER_CHARS {
+            return Err(CoreError::InvalidQuery(format!(
+                "name_contains must be at most {MAX_NAME_FILTER_CHARS} characters, got {count}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_optional_enum_str(
+    raw: Option<&str>,
+    field_name: &str,
+    allowed: &[&str],
+) -> Result<(), CoreError> {
+    if let Some(v) = raw {
+        let norm = v.trim().to_ascii_lowercase();
+        if norm.is_empty() || !allowed.contains(&norm.as_str()) {
+            return Err(CoreError::InvalidQuery(format!(
+                "unsupported {field_name} '{v}'; allowed: {}",
+                allowed.join(", ")
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validates bounds for `services.list`.
+pub fn validate_services_list_query(query: &ServicesListQuery) -> Result<(), CoreError> {
+    if !(MIN_INVENTORY_LIMIT..=MAX_SERVICES_LIMIT).contains(&query.limit) {
+        return Err(CoreError::InvalidQuery(format!(
+            "limit must be between {MIN_INVENTORY_LIMIT} and {MAX_SERVICES_LIMIT}, got {}",
+            query.limit
+        )));
+    }
+    validate_optional_enum_str(query.scope.as_deref(), "scope", ALLOWED_INVENTORY_SCOPES)?;
+    validate_optional_enum_str(query.state.as_deref(), "state", ALLOWED_SERVICE_STATES)?;
+    validate_optional_enum_str(
+        query.start_mode.as_deref(),
+        "start_mode",
+        ALLOWED_SERVICE_START_MODES,
+    )?;
+    validate_optional_name_filter(query.name_contains.as_deref())?;
+    Ok(())
+}
+
+/// Validates bounds for `tasks.list`.
+pub fn validate_tasks_list_query(query: &TasksListQuery) -> Result<(), CoreError> {
+    if !(MIN_INVENTORY_LIMIT..=MAX_TASKS_LIMIT).contains(&query.limit) {
+        return Err(CoreError::InvalidQuery(format!(
+            "limit must be between {MIN_INVENTORY_LIMIT} and {MAX_TASKS_LIMIT}, got {}",
+            query.limit
+        )));
+    }
+    validate_optional_enum_str(query.scope.as_deref(), "scope", ALLOWED_INVENTORY_SCOPES)?;
+    validate_optional_enum_str(query.state.as_deref(), "state", ALLOWED_TASK_STATES)?;
+    validate_optional_name_filter(query.name_contains.as_deref())?;
+    Ok(())
+}
+
+/// Validates bounds for `packages.list`.
+pub fn validate_packages_list_query(query: &PackagesListQuery) -> Result<(), CoreError> {
+    if !(MIN_INVENTORY_LIMIT..=MAX_PACKAGES_LIMIT).contains(&query.limit) {
+        return Err(CoreError::InvalidQuery(format!(
+            "limit must be between {MIN_INVENTORY_LIMIT} and {MAX_PACKAGES_LIMIT}, got {}",
+            query.limit
+        )));
+    }
+    validate_optional_enum_str(query.source.as_deref(), "source", ALLOWED_PACKAGE_SOURCES)?;
+    validate_optional_name_filter(query.name_contains.as_deref())?;
+    Ok(())
+}
+
+/// Validates arguments for `security.rules.verify`.
+pub fn validate_rules_verify_query(query: &RulesVerifyQuery) -> Result<(), CoreError> {
+    if let Some(p) = &query.rules_dir {
+        if p.trim().is_empty() || p.contains('\0') {
+            return Err(CoreError::InvalidQuery(
+                "rules_dir must be a non-empty string without null bytes".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validates bounds and scope/path rules for `security.scan`.
+pub fn validate_security_scan_query(query: &SecurityScanQuery) -> Result<(), CoreError> {
+    if !(MIN_SCAN_MAX_FILES..=MAX_SCAN_MAX_FILES).contains(&query.max_files) {
+        return Err(CoreError::InvalidQuery(format!(
+            "max_files must be between {MIN_SCAN_MAX_FILES} and {MAX_SCAN_MAX_FILES}, got {}",
+            query.max_files
+        )));
+    }
+    if !(MIN_SCAN_MAX_FILE_BYTES..=MAX_SCAN_MAX_FILE_BYTES).contains(&query.max_file_bytes) {
+        return Err(CoreError::InvalidQuery(format!(
+            "max_file_bytes must be between {MIN_SCAN_MAX_FILE_BYTES} and {MAX_SCAN_MAX_FILE_BYTES}, got {}",
+            query.max_file_bytes
+        )));
+    }
+    if !(MIN_SCAN_PER_FILE_TIMEOUT_MS..=MAX_SCAN_PER_FILE_TIMEOUT_MS)
+        .contains(&query.per_file_timeout_ms)
+    {
+        return Err(CoreError::InvalidQuery(format!(
+            "per_file_timeout_ms must be between {MIN_SCAN_PER_FILE_TIMEOUT_MS} and {MAX_SCAN_PER_FILE_TIMEOUT_MS}, got {}",
+            query.per_file_timeout_ms
+        )));
+    }
+    if let Some(rd) = &query.rules_dir {
+        if rd.trim().is_empty() || rd.contains('\0') {
+            return Err(CoreError::InvalidQuery(
+                "rules_dir must be a non-empty string without null bytes".to_string(),
+            ));
+        }
+    }
+
+    match query.scope {
+        ScanScope::ExplicitPaths => {
+            let Some(paths) = &query.paths else {
+                return Err(CoreError::InvalidQuery(
+                    "paths is required and must be non-empty when scope is 'explicit_paths'"
+                        .to_string(),
+                ));
+            };
+            if paths.is_empty() || paths.len() > MAX_EXPLICIT_SCAN_PATHS {
+                return Err(CoreError::InvalidQuery(format!(
+                    "paths must contain between 1 and {MAX_EXPLICIT_SCAN_PATHS} entries, got {}",
+                    paths.len()
+                )));
+            }
+            for item in paths {
+                if item.trim().is_empty() || item.contains('\0') {
+                    return Err(CoreError::InvalidQuery(
+                        "each path in paths must be a non-empty string without null bytes"
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+        ScanScope::StartupTargets | ScanScope::UserDownloads | ScanScope::HygieneCandidates => {
+            if query.paths.as_ref().is_some_and(|p| !p.is_empty()) {
+                return Err(CoreError::InvalidQuery(format!(
+                    "paths must not be specified when scope is '{}'",
+                    query.scope.as_str()
+                )));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Validates bounds for `quarantine.list`.
+pub fn validate_quarantine_list_query(query: &QuarantineListQuery) -> Result<(), CoreError> {
+    if !(MIN_QUARANTINE_LIST_LIMIT..=MAX_QUARANTINE_LIST_LIMIT).contains(&query.limit) {
+        return Err(CoreError::InvalidQuery(format!(
+            "limit must be between {MIN_QUARANTINE_LIST_LIMIT} and {MAX_QUARANTINE_LIST_LIMIT}, got {}",
+            query.limit
+        )));
+    }
+    Ok(())
+}
+
+/// Validates arguments for `quarantine.preview`.
+pub fn validate_quarantine_preview_query(query: &QuarantinePreviewQuery) -> Result<(), CoreError> {
+    if !(1..=900).contains(&query.ttl_seconds) {
+        return Err(CoreError::InvalidQuery(format!(
+            "ttl_seconds must be between 1 and 900, got {}",
+            query.ttl_seconds
+        )));
+    }
+
+    match query.action {
+        QuarantineAction::Quarantine => {
+            if query.quarantine_id.is_some() {
+                return Err(CoreError::InvalidQuery(
+                    "quarantine_id must not be set when action is 'quarantine'".to_string(),
+                ));
+            }
+            let Some(p) = &query.path else {
+                return Err(CoreError::InvalidQuery(
+                    "path is required when action is 'quarantine'".to_string(),
+                ));
+            };
+            if p.trim().is_empty() || p.contains('\0') {
+                return Err(CoreError::InvalidQuery(
+                    "path must be a non-empty string without null bytes".to_string(),
+                ));
+            }
+            if let Some(fid) = &query.finding_id {
+                let trimmed = fid.trim();
+                if trimmed.is_empty()
+                    || trimmed.contains('\0')
+                    || trimmed.chars().count() > MAX_FINDING_ID_CHARS
+                {
+                    return Err(CoreError::InvalidQuery(format!(
+                        "finding_id must be a non-empty string of at most {MAX_FINDING_ID_CHARS} characters"
+                    )));
+                }
+            }
+            if let Some(sha) = &query.expected_sha256 {
+                let trimmed = sha.trim();
+                if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(CoreError::InvalidQuery(
+                        "expected_sha256 must be a 64-character hexadecimal SHA-256 digest"
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+        QuarantineAction::Restore | QuarantineAction::Purge => {
+            if query.path.is_some() || query.finding_id.is_some() || query.expected_sha256.is_some()
+            {
+                return Err(CoreError::InvalidQuery(format!(
+                    "path, finding_id, and expected_sha256 must not be set when action is '{}'",
+                    query.action.as_str()
+                )));
+            }
+            let Some(qid) = &query.quarantine_id else {
+                return Err(CoreError::InvalidQuery(format!(
+                    "quarantine_id is required when action is '{}'",
+                    query.action.as_str()
+                )));
+            };
+            let trimmed = qid.trim();
+            if trimmed.is_empty()
+                || trimmed.contains('\0')
+                || trimmed.chars().count() > MAX_QUARANTINE_ID_CHARS
+            {
+                return Err(CoreError::InvalidQuery(format!(
+                    "quarantine_id must be a non-empty string of at most {MAX_QUARANTINE_ID_CHARS} characters"
+                )));
+            }
+        }
+    }
+
     Ok(())
 }
 

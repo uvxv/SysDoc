@@ -1,8 +1,10 @@
 //! Windows platform adapter (no elevated privileges required).
 
 mod hardware;
+mod inventory;
 mod logs;
 mod network;
+mod posture;
 mod startup;
 mod tuning;
 
@@ -14,11 +16,13 @@ use std::path::{Path, PathBuf};
 use sysdoc_core::{
     AvailabilityNote, CapabilitiesReport, CoreError, EnvironmentHints, HardwareInspectionProvider,
     HardwareInventoryReport, HardwarePowerStateReport, HardwareSensorsReport,
-    LogsInspectionProvider, LogsRecentQuery, LogsRecentReport, NetworkConnectionsQuery,
-    NetworkConnectionsReport, NetworkInspectionProvider, NetworkInterfacesReport,
-    PlatformDescriptor, ProcessQuery, ProcessSnapshotReport, StartupKind, StartupListQuery,
-    StartupListReport, SystemInfoQuery, SystemInfoReport, SystemInspectionProvider,
-    TuningListReport,
+    InventoryInspectionProvider, LogsInspectionProvider, LogsRecentQuery, LogsRecentReport,
+    NetworkConnectionsQuery, NetworkConnectionsReport, NetworkInspectionProvider,
+    NetworkInterfacesReport, PackagesListQuery, PackagesListReport, PlatformDescriptor,
+    ProcessQuery, ProcessSnapshotReport, SecurityPostureProvider, SecurityPostureQuery,
+    SecurityPostureReport, ServicesListQuery, ServicesListReport, StartupKind, StartupListQuery,
+    StartupListReport, SystemInfoQuery, SystemInfoReport, SystemInspectionProvider, TasksListQuery,
+    TasksListReport, TuningListReport,
 };
 use sysdoc_guard::{
     AllowlistedRoot, BackupReceipt, DenyZonePolicy, GuardEngine, GuardError, PlatformGuardContext,
@@ -327,5 +331,28 @@ impl PlatformTuningOps for WindowsPlatformProvider {
 
     fn host_tuning_mutator(&self) -> Box<dyn SafeTuningMutator + '_> {
         Box::new(tuning::WindowsTuningMutator)
+    }
+}
+
+impl InventoryInspectionProvider for WindowsPlatformProvider {
+    fn list_services(&self, query: &ServicesListQuery) -> Result<ServicesListReport, CoreError> {
+        inventory::collect_windows_services(self, query)
+    }
+
+    fn list_tasks(&self, query: &TasksListQuery) -> Result<TasksListReport, CoreError> {
+        inventory::collect_windows_tasks(self, query)
+    }
+
+    fn list_packages(&self, query: &PackagesListQuery) -> Result<PackagesListReport, CoreError> {
+        inventory::collect_windows_packages(self, query)
+    }
+}
+
+impl SecurityPostureProvider for WindowsPlatformProvider {
+    fn security_posture(
+        &self,
+        query: &SecurityPostureQuery,
+    ) -> Result<SecurityPostureReport, CoreError> {
+        posture::collect_windows_security_posture(self, query)
     }
 }

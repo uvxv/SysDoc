@@ -3,8 +3,10 @@
 //! All `#[cfg(target_os = "...")]` branching is strictly isolated to this module.
 
 mod common;
+mod inventory_common;
 mod keystore_fs;
 mod logs_common;
+mod posture_common;
 mod startup_common;
 mod startup_sandbox;
 mod storage_analyze;
@@ -24,27 +26,51 @@ mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
 
+use std::collections::BTreeSet;
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
+
 use sysdoc_core::{
+    validate_quarantine_list_query, validate_quarantine_preview_query, validate_security_scan_query,
     validate_startup_backups_query, validate_startup_preview_query, validate_tuning_backups_query,
-    validate_tuning_preview_query, CoreError, HardwareInspectionProvider, LogsInspectionProvider,
-    NetworkInspectionProvider, StartupAction, StartupBackupsQuery, StartupBackupsReport,
-    StartupInspectionProvider, StartupKind, StartupListQuery, StartupListReport,
-    StartupPreviewQuery, StartupPreviewReport, StorageAnalysisProvider, StorageAnalyzeQuery,
-    StorageAnalyzeReport, StoragePreviewQuery, StoragePreviewReport, StorageTreeProvider,
-    StorageTreeQuery, StorageTreeReport, SystemInspectionProvider, TuningAction, TuningBackend,
-    TuningBackupsQuery, TuningBackupsReport, TuningInspectionProvider, TuningListReport,
-    TuningPreviewQuery, TuningPreviewReport,
+    validate_tuning_preview_query, AvailabilityNote, CoreError, HardwareInspectionProvider,
+    InventoryInspectionProvider, LogsInspectionProvider, NetworkInspectionProvider,
+    PathSafetyProbe, QuarantineAction, QuarantineListQuery, QuarantineListReport,
+    QuarantinePreviewQuery, QuarantinePreviewReport, ScanScope, SecurityPostureProvider,
+    SecurityPostureQuery, SecurityScanQuery, StartupAction, StartupBackupsQuery,
+    StartupBackupsReport, StartupInspectionProvider, StartupKind, StartupListQuery,
+    StartupListReport, StartupPreviewQuery, StartupPreviewReport, StartupState,
+    StorageAnalysisProvider, StorageAnalyzeQuery, StorageAnalyzeReport, StoragePreviewQuery,
+    StoragePreviewReport, StorageTreeProvider, StorageTreeQuery, StorageTreeReport,
+    SystemInspectionProvider, TasksListQuery, TuningAction, TuningBackend, TuningBackupsQuery,
+    TuningBackupsReport, TuningInspectionProvider, TuningListReport, TuningPreviewQuery,
+    TuningPreviewReport,
 };
 use sysdoc_guard::{
-    inspect_lock_mode, resolve_custom_startup_dir, resolve_custom_tuning_dir, BackupReceipt,
-    DenyZonePolicy, GuardEngine, GuardError, PlatformGuardContext, SafeStartupMutator,
-    SafeStorageMutator, SafeTuningMutator, SigningKeyProvider, StartupMutationExecution,
-    StartupMutationManifest, TuningBackupReceipt, TuningMutationExecution, TuningMutationManifest,
-    VerifiedExecutionToken,
+    inspect_lock_mode, normalize_policy_path, resolve_custom_startup_dir, resolve_custom_tuning_dir,
+    BackupReceipt, DenyZonePolicy, GuardEngine, GuardError, PlatformGuardContext,
+    QuarantineMutationExecution, QuarantineMutationManifest, SafeQuarantineMutator,
+    SafeStartupMutator, SafeStorageMutator, SafeTuningMutator, SigningKeyProvider,
+    StartupMutationExecution, StartupMutationManifest, TuningBackupReceipt,
+    TuningMutationExecution, TuningMutationManifest, VerifiedExecutionToken,
 };
 
 pub use common::{OsHardwareEnrichment, OsInterfaceHint, OsNetworkEnrichment};
+pub use inventory_common::{
+    compute_package_id, compute_service_id, compute_task_id, extract_executable_path_from_command,
+    parse_linux_crontab_lines, parse_linux_dpkg_status, parse_linux_flatpak_metadata,
+    parse_linux_rpm_qa_lines, parse_linux_systemctl_list_units, parse_linux_systemd_service_unit,
+    parse_linux_systemd_timer_unit, parse_macos_app_info_plist, parse_macos_launchctl_list,
+    parse_macos_launchd_service_and_task, parse_windows_sc_queryex, parse_windows_task_xml,
+    run_fixed_command_bounded, scan_homebrew_cellar_dir,
+};
 pub use keystore_fs::{FsSigningKeyStore, PlatformFsOps};
+pub use posture_common::{
+    evaluate_hygiene_candidates, inspect_clamav_db_dir, parse_clamav_cvd_header,
+    parse_linux_lsm_posture, parse_linux_luks_posture, parse_macos_alf_plist,
+    parse_macos_csrutil_status, parse_macos_fdesetup_status, parse_macos_spctl_status,
+    parse_macos_xprotect_plist, windows_filetime_bytes_to_epoch_ms, PlatformPostureFsOps,
+};
 pub use logs_common::{
     build_crash_dump_metadata_entry, compute_cutoff_epoch_ms, current_unix_epoch_ms,
     metadata_modified_epoch_ms, read_bounded_utf8_prefix, try_collect_sandbox_logs,
@@ -135,7 +161,7 @@ pub trait PlatformTuningOps: PlatformFsOps {
     fn host_tuning_mutator(&self) -> Box<dyn SafeTuningMutator + '_>;
 }
 
-/// Composite OS runtime bundle exposing inspection, guard, storage, startup, hardware, network, logs, and tuning providers.
+/// Composite OS runtime bundle exposing inspection, guard, storage, startup, hardware, network, logs, tuning, inventory, posture, and safety probe traits.
 pub trait PlatformRuntime:
     SystemInspectionProvider
     + StorageAnalysisProvider
@@ -147,6 +173,9 @@ pub trait PlatformRuntime:
     + LogsInspectionProvider
     + TuningInspectionProvider
     + PlatformTuningOps
+    + InventoryInspectionProvider
+    + SecurityPostureProvider
+    + PathSafetyProbe
 {
 }
 
@@ -161,6 +190,9 @@ impl<T> PlatformRuntime for T where
         + LogsInspectionProvider
         + TuningInspectionProvider
         + PlatformTuningOps
+        + InventoryInspectionProvider
+        + SecurityPostureProvider
+        + PathSafetyProbe
 {
 }
 
@@ -281,6 +313,80 @@ impl TuningInspectionProvider for MacosPlatformProvider {
             TuningOperationError::Core(c) => c,
             TuningOperationError::Guard(g) => CoreError::from(g),
         })
+    }
+}
+
+fn validate_path_safety_with_guard_ctx(
+    ctx: &dyn PlatformGuardContext,
+    path: &Path,
+) -> Result<PathBuf, CoreError> {
+    let lossy = path.to_string_lossy();
+    if lossy.trim().is_empty() || lossy.contains('\0') {
+        return Err(CoreError::InvalidQuery(
+            "path must be non-empty and contain no null bytes".to_string(),
+        ));
+    }
+    if !path.is_absolute() {
+        return Err(CoreError::InvalidQuery(format!(
+            "relative path '{}' is not permitted; provide an absolute path",
+            path.display()
+        )));
+    }
+    for comp in path.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(CoreError::UnsafePath(format!(
+                "parent traversal ('..') in '{}' is forbidden",
+                path.display()
+            )));
+        }
+    }
+    match ctx.is_symlink_or_reparse_point(path) {
+        Ok(true) => Err(CoreError::UnsafePath(format!(
+            "path '{}' must not be a symlink or reparse point",
+            path.display()
+        ))),
+        Ok(false) => Ok(normalize_policy_path(path)),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(normalize_policy_path(path)),
+        Err(err) if err.kind() == ErrorKind::PermissionDenied => Err(CoreError::UnsafePath(
+            format!("permission denied inspecting '{}': {err}", path.display()),
+        )),
+        Err(err) => Err(CoreError::ProviderFailure(format!(
+            "failed inspecting path '{}': {err}",
+            path.display()
+        ))),
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl PathSafetyProbe for WindowsPlatformProvider {
+    fn is_symlink_or_reparse_point(&self, path: &Path) -> Result<bool, std::io::Error> {
+        PlatformGuardContext::is_symlink_or_reparse_point(self, path)
+    }
+
+    fn validate_safe_input_path(&self, path: &Path) -> Result<PathBuf, CoreError> {
+        validate_path_safety_with_guard_ctx(self, path)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl PathSafetyProbe for LinuxPlatformProvider {
+    fn is_symlink_or_reparse_point(&self, path: &Path) -> Result<bool, std::io::Error> {
+        PlatformGuardContext::is_symlink_or_reparse_point(self, path)
+    }
+
+    fn validate_safe_input_path(&self, path: &Path) -> Result<PathBuf, CoreError> {
+        validate_path_safety_with_guard_ctx(self, path)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl PathSafetyProbe for MacosPlatformProvider {
+    fn is_symlink_or_reparse_point(&self, path: &Path) -> Result<bool, std::io::Error> {
+        PlatformGuardContext::is_symlink_or_reparse_point(self, path)
+    }
+
+    fn validate_safe_input_path(&self, path: &Path) -> Result<PathBuf, CoreError> {
+        validate_path_safety_with_guard_ctx(self, path)
     }
 }
 
@@ -920,6 +1026,367 @@ pub fn run_tuning_backups(
         returned_backups,
         backups,
     })
+}
+
+/// Error type shared by quarantine list, preview, and apply helpers.
+pub type QuarantineOperationError = StartupOperationError;
+
+/// Token-gated `.sdq` quarantine vault OS mutator consuming `VerifiedExecutionToken` by value.
+pub struct PlatformQuarantineMutator<'a> {
+    ctx: &'a dyn PlatformGuardContext,
+    keystore: &'a dyn SigningKeyProvider,
+}
+
+impl<'a> PlatformQuarantineMutator<'a> {
+    pub fn new(
+        ctx: &'a dyn PlatformGuardContext,
+        keystore: &'a dyn SigningKeyProvider,
+    ) -> Self {
+        Self { ctx, keystore }
+    }
+}
+
+impl SafeQuarantineMutator for PlatformQuarantineMutator<'_> {
+    fn apply_quarantine_mutation(
+        &self,
+        token: VerifiedExecutionToken,
+    ) -> Result<QuarantineMutationExecution, GuardError> {
+        let manifest = token.quarantine_manifest()?;
+        let mgr = sysdoc_guard::QuarantineVaultManager::new(self.ctx, self.keystore);
+        match manifest.action {
+            QuarantineAction::Quarantine => mgr.execute_quarantine(manifest),
+            QuarantineAction::Restore => mgr.execute_restore(manifest),
+            QuarantineAction::Purge => mgr.execute_purge(manifest),
+        }
+    }
+}
+
+/// Executes read-only `quarantine.list` with live `.sdq` HMAC + CTR-unmasked SHA-256 verification.
+pub fn run_quarantine_list(
+    engine: &GuardEngine<'_>,
+    query: &QuarantineListQuery,
+) -> Result<QuarantineListReport, QuarantineOperationError> {
+    validate_quarantine_list_query(query)?;
+    let mgr = engine.quarantine_manager();
+    let quarantine_dir = mgr.quarantine_dir().to_string_lossy().into_owned();
+    let (total_items, items) = mgr.list_items(query.limit)?;
+    let returned_items = items.len() as u32;
+    Ok(QuarantineListReport {
+        quarantine_dir,
+        total_items,
+        returned_items,
+        items,
+    })
+}
+
+/// Executes `quarantine.preview`, validating `DenyZonePolicy` / `.sdq` HMAC+SHA-256 and minting an `sd2.` token.
+pub fn run_quarantine_preview(
+    engine: &GuardEngine<'_>,
+    query: &QuarantinePreviewQuery,
+) -> Result<QuarantinePreviewReport, QuarantineOperationError> {
+    validate_quarantine_preview_query(query)?;
+    let policy = engine.deny_zone_policy_strict()?;
+    let mgr = engine.quarantine_manager();
+
+    match query.action {
+        QuarantineAction::Quarantine => {
+            let raw_path_str = query.path.as_deref().map(str::trim).unwrap_or_default();
+            let raw_path = Path::new(raw_path_str);
+            let (validated_path, file_size_bytes, content_sha256) = mgr
+                .inspect_candidate_file_for_preview(
+                    &policy,
+                    raw_path,
+                    query.expected_sha256.as_deref(),
+                )?;
+            let target_path = validated_path.to_string_lossy().into_owned();
+            let finding_id = query
+                .finding_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+
+            let manifest = QuarantineMutationManifest::build_quarantine(
+                target_path.clone(),
+                content_sha256.clone(),
+                file_size_bytes,
+                finding_id.clone(),
+            )?;
+            let diff_summary = format!(
+                "Will neutralize '{}' ({} bytes, sha256={}) into an HMAC-authenticated .sdq vault container before removing the original file.",
+                target_path, file_size_bytes, content_sha256
+            );
+            let minted = engine.mint_quarantine_preview_token(manifest, query.ttl_seconds)?;
+            Ok(QuarantinePreviewReport {
+                action: QuarantineAction::Quarantine,
+                lock_mode: minted.lock_mode.as_str().to_string(),
+                lock_mode_allows_apply: minted.lock_mode.allows_quarantine_apply(),
+                quarantine_id: None,
+                target_path,
+                file_size_bytes,
+                content_sha256,
+                finding_id,
+                diff_summary,
+                approval_token: minted.approval_token,
+                token_id: minted.token_id,
+                manifest_sha256: minted.manifest_sha256,
+                issued_at_epoch_ms: minted.issued_at_epoch_ms,
+                expires_at_epoch_ms: minted.expires_at_epoch_ms,
+            })
+        }
+        QuarantineAction::Restore => {
+            let qid = query
+                .quarantine_id
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or_default();
+            let verified = mgr.load_and_verify_item(qid)?;
+            let hdr = verified.header().clone();
+            let validated_dest = policy.validate_quarantine_target(Path::new(&hdr.original_path))?;
+            if std::fs::symlink_metadata(&validated_dest).is_ok() {
+                return Err(GuardError::PolicyDenied(format!(
+                    "cannot preview restore for '{}': destination '{}' already exists",
+                    hdr.quarantine_id,
+                    validated_dest.display()
+                ))
+                .into());
+            }
+
+            let manifest = QuarantineMutationManifest::build_restore(&verified)?;
+            let target_path = validated_dest.to_string_lossy().into_owned();
+            let diff_summary = format!(
+                "Will verify .sdq container '{}' and atomically restore {} bytes (sha256={}) to '{}' without overwriting any existing file.",
+                hdr.quarantine_id, hdr.file_size_bytes, hdr.content_sha256, target_path
+            );
+            let minted = engine.mint_quarantine_preview_token(manifest, query.ttl_seconds)?;
+            Ok(QuarantinePreviewReport {
+                action: QuarantineAction::Restore,
+                lock_mode: minted.lock_mode.as_str().to_string(),
+                lock_mode_allows_apply: minted.lock_mode.allows_quarantine_apply(),
+                quarantine_id: Some(hdr.quarantine_id),
+                target_path,
+                file_size_bytes: hdr.file_size_bytes,
+                content_sha256: hdr.content_sha256,
+                finding_id: hdr.finding_id,
+                diff_summary,
+                approval_token: minted.approval_token,
+                token_id: minted.token_id,
+                manifest_sha256: minted.manifest_sha256,
+                issued_at_epoch_ms: minted.issued_at_epoch_ms,
+                expires_at_epoch_ms: minted.expires_at_epoch_ms,
+            })
+        }
+        QuarantineAction::Purge => {
+            let qid = query
+                .quarantine_id
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or_default();
+            let verified = mgr.load_and_verify_header(qid)?;
+            let hdr = verified.header().clone();
+            let manifest = QuarantineMutationManifest::build_purge(&verified)?;
+            let diff_summary = format!(
+                "Will permanently delete verified .sdq quarantine container '{}' (originally '{}', {} bytes).",
+                hdr.quarantine_id, hdr.original_path, hdr.file_size_bytes
+            );
+            let minted = engine.mint_quarantine_preview_token(manifest, query.ttl_seconds)?;
+            Ok(QuarantinePreviewReport {
+                action: QuarantineAction::Purge,
+                lock_mode: minted.lock_mode.as_str().to_string(),
+                lock_mode_allows_apply: minted.lock_mode.allows_quarantine_apply(),
+                quarantine_id: Some(hdr.quarantine_id),
+                target_path: hdr.original_path,
+                file_size_bytes: hdr.file_size_bytes,
+                content_sha256: hdr.content_sha256,
+                finding_id: hdr.finding_id,
+                diff_summary,
+                approval_token: minted.approval_token,
+                token_id: minted.token_id,
+                manifest_sha256: minted.manifest_sha256,
+                issued_at_epoch_ms: minted.issued_at_epoch_ms,
+                expires_at_epoch_ms: minted.expires_at_epoch_ms,
+            })
+        }
+    }
+}
+
+/// Executes `quarantine.apply` consuming a move-only `VerifiedExecutionToken` via `SafeQuarantineMutator`.
+pub fn run_quarantine_apply_with_verified_token(
+    runtime: &dyn PlatformGuardContext,
+    keystore: &dyn SigningKeyProvider,
+    token: VerifiedExecutionToken,
+) -> Result<QuarantineMutationExecution, GuardError> {
+    let mutator = PlatformQuarantineMutator::new(runtime, keystore);
+    mutator.apply_quarantine_mutation(token)
+}
+
+/// Resolves validated target files and/or directories for Tier 2 `security.scan` scopes.
+pub fn resolve_scan_scope_targets(
+    runtime: &dyn PlatformRuntime,
+    query: &SecurityScanQuery,
+) -> Result<(Vec<PathBuf>, Vec<AvailabilityNote>), CoreError> {
+    validate_security_scan_query(query)?;
+    let mut notes = Vec::new();
+    let mut targets: Vec<PathBuf> = Vec::new();
+    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+
+    match query.scope {
+        ScanScope::StartupTargets => {
+            if let Ok(st_rep) = runtime.list_startup_entries(&StartupListQuery::default()) {
+                for entry in st_rep.entries {
+                    if entry.state == StartupState::Disabled {
+                        continue;
+                    }
+                    if let Some(cmd) = entry.command.as_deref() {
+                        if let Some(bin) = extract_executable_path_from_command(cmd) {
+                            let p = PathBuf::from(&bin);
+                            if p.is_absolute()
+                                && p.is_file()
+                                && !PathSafetyProbe::is_symlink_or_reparse_point(runtime, &p)
+                                    .unwrap_or(true)
+                            {
+                                let norm = normalize_policy_path(&p);
+                                if seen.insert(norm.clone()) {
+                                    targets.push(norm);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Ok(tk_rep) = runtime.list_tasks(&TasksListQuery {
+                limit: 500,
+                ..TasksListQuery::default()
+            }) {
+                for task in tk_rep.tasks {
+                    if task.state.eq_ignore_ascii_case("disabled") {
+                        continue;
+                    }
+                    let bin_opt = task.target_binary_path.or_else(|| {
+                        task.command
+                            .as_deref()
+                            .and_then(extract_executable_path_from_command)
+                    });
+                    if let Some(bin) = bin_opt {
+                        let p = PathBuf::from(&bin);
+                        if p.is_absolute()
+                            && p.is_file()
+                            && !PathSafetyProbe::is_symlink_or_reparse_point(runtime, &p)
+                                .unwrap_or(true)
+                        {
+                            let norm = normalize_policy_path(&p);
+                            if seen.insert(norm.clone()) {
+                                targets.push(norm);
+                            }
+                        }
+                    }
+                }
+            }
+            if targets.is_empty() {
+                notes.push(AvailabilityNote {
+                    field: "scope.startup_targets".to_string(),
+                    reason: "no_existing_startup_or_task_binaries_resolved".to_string(),
+                });
+            }
+        }
+        ScanScope::UserDownloads => {
+            if let Some(home) = runtime.user_home_dir() {
+                let dl = home.join("Downloads");
+                match std::fs::symlink_metadata(&dl) {
+                    Ok(meta) => {
+                        let is_link = meta.file_type().is_symlink()
+                            || PathSafetyProbe::is_symlink_or_reparse_point(runtime, &dl)
+                                .unwrap_or(true);
+                        if is_link {
+                            return Err(CoreError::UnsafePath(format!(
+                                "user Downloads directory '{}' must not be a symlink or reparse point",
+                                dl.display()
+                            )));
+                        }
+                        if meta.is_dir() {
+                            targets.push(normalize_policy_path(&dl));
+                        } else {
+                            notes.push(AvailabilityNote {
+                                field: "scope.user_downloads".to_string(),
+                                reason: "downloads_path_is_not_directory".to_string(),
+                            });
+                        }
+                    }
+                    Err(err) if err.kind() == ErrorKind::NotFound => {
+                        notes.push(AvailabilityNote {
+                            field: "scope.user_downloads".to_string(),
+                            reason: "downloads_directory_not_found".to_string(),
+                        });
+                    }
+                    Err(err) => {
+                        return Err(CoreError::ProviderFailure(format!(
+                            "failed inspecting Downloads directory '{}': {err}",
+                            dl.display()
+                        )));
+                    }
+                }
+            } else {
+                notes.push(AvailabilityNote {
+                    field: "scope.user_downloads".to_string(),
+                    reason: "user_home_dir_unavailable".to_string(),
+                });
+            }
+        }
+        ScanScope::HygieneCandidates => {
+            let posture =
+                runtime.security_posture(&SecurityPostureQuery { include_hygiene: true })?;
+            for cand in posture.hygiene_candidates {
+                if !cand.target_exists || cand.is_symlink_or_reparse {
+                    continue;
+                }
+                let p = PathBuf::from(&cand.target_path);
+                if p.is_absolute() && p.is_file() {
+                    let norm = normalize_policy_path(&p);
+                    if seen.insert(norm.clone()) {
+                        targets.push(norm);
+                    }
+                }
+            }
+            if targets.is_empty() {
+                notes.push(AvailabilityNote {
+                    field: "scope.hygiene_candidates".to_string(),
+                    reason: "no_scannable_hygiene_candidate_files".to_string(),
+                });
+            }
+        }
+        ScanScope::ExplicitPaths => {
+            let raw_paths = query.paths.as_deref().unwrap_or(&[]);
+            for raw in raw_paths {
+                let raw_path = Path::new(raw.trim());
+                let safe_path = runtime.validate_safe_input_path(raw_path)?;
+                let meta = std::fs::symlink_metadata(raw_path).map_err(|err| match err.kind() {
+                    ErrorKind::NotFound => CoreError::InvalidQuery(format!(
+                        "explicit scan target '{}' does not exist",
+                        raw_path.display()
+                    )),
+                    ErrorKind::PermissionDenied => CoreError::UnsafePath(format!(
+                        "permission denied accessing scan target '{}': {err}",
+                        raw_path.display()
+                    )),
+                    _ => CoreError::ProviderFailure(format!(
+                        "failed inspecting scan target '{}': {err}",
+                        raw_path.display()
+                    )),
+                })?;
+                if !meta.is_file() && !meta.is_dir() {
+                    return Err(CoreError::InvalidQuery(format!(
+                        "explicit scan target '{}' must be a regular file or directory",
+                        raw_path.display()
+                    )));
+                }
+                if seen.insert(safe_path.clone()) {
+                    targets.push(safe_path);
+                }
+            }
+        }
+    }
+
+    Ok((targets, notes))
 }
 
 #[cfg(test)]

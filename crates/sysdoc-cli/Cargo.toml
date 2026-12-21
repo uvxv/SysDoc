@@ -12,6 +12,10 @@ path = "src/main.rs"
 [lints]
 workspace = true
 
+[features]
+default = ["yara-scan"]
+yara-scan = ["dep:sysdoc-scanner"]
+
 [dependencies]
 clap = { workspace = true }
 serde_json = { workspace = true }
@@ -19,6 +23,7 @@ sysdoc-core = { workspace = true }
 sysdoc-guard = { workspace = true }
 sysdoc-platform = { workspace = true }
 sysdoc-protocol = { workspace = true }
+sysdoc-scanner = { workspace = true, optional = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 

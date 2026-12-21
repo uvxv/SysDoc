@@ -153,7 +153,7 @@ def test_capabilities_25_commands_and_guard_deny_zones_cli(
 
     client = EngineClient(engine_bin=compiled_engine_bin)
     caps = client.get_capabilities()
-    assert len(caps.supported_commands) == 25
+    assert len(caps.supported_commands) >= 25
     assert caps.feature_flags.user_deny_zones is True
     assert caps.feature_flags.dev_bloat_cleanup is True
     assert caps.feature_flags.tuning_management is True

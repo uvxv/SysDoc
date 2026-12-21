@@ -2,20 +2,24 @@
 
 use serde::{Deserialize, Serialize};
 use sysdoc_core::{
-    LogSeverityFilter, LogsRecentQuery, NetworkConnectionsQuery, ProcessQuery, ProcessSortField,
+    LogSeverityFilter, LogsRecentQuery, NetworkConnectionsQuery, PackagesListQuery, ProcessQuery,
+    ProcessSortField, QuarantineAction, QuarantineListQuery, QuarantinePreviewQuery,
+    RulesVerifyQuery, ScanScope, SecurityPostureQuery, SecurityScanQuery, ServicesListQuery,
     StartupAction, StartupBackupsQuery, StartupListQuery, StartupPreviewQuery, StorageAnalyzeQuery,
-    StoragePreviewQuery, StorageTreeQuery, SystemInfoQuery, TuningAction, TuningBackupsQuery,
-    TuningPreviewQuery, DEFAULT_ANALYZE_MAX_DEPTH, DEFAULT_ANALYZE_MAX_ENTRIES,
+    StoragePreviewQuery, StorageTreeQuery, SystemInfoQuery, TasksListQuery, TuningAction,
+    TuningBackupsQuery, TuningPreviewQuery, DEFAULT_ANALYZE_MAX_DEPTH, DEFAULT_ANALYZE_MAX_ENTRIES,
     DEFAULT_ANALYZE_TOP_N, DEFAULT_AUDIT_LIST_LIMIT, DEFAULT_CONNECTIONS_LIMIT,
     DEFAULT_LOGS_RECENT_LIMIT, DEFAULT_LOGS_SINCE_HOURS, DEFAULT_MAX_DUPLICATE_GROUPS,
-    DEFAULT_MIN_DUPLICATE_BYTES, DEFAULT_PREVIEW_MAX_CANDIDATES, DEFAULT_PREVIEW_MIN_AGE_SECONDS,
-    DEFAULT_PROCESS_LIMIT, DEFAULT_STARTUP_BACKUPS_LIMIT, DEFAULT_TREE_MAX_DEPTH,
-    DEFAULT_TREE_MAX_ENTRIES, DEFAULT_TREE_TOP_DIRS, DEFAULT_TREE_TOP_FILES,
-    DEFAULT_TUNING_BACKUPS_LIMIT,
+    DEFAULT_MIN_DUPLICATE_BYTES, DEFAULT_PACKAGES_LIMIT, DEFAULT_PREVIEW_MAX_CANDIDATES,
+    DEFAULT_PREVIEW_MIN_AGE_SECONDS, DEFAULT_PROCESS_LIMIT, DEFAULT_QUARANTINE_LIST_LIMIT,
+    DEFAULT_SCAN_MAX_FILES, DEFAULT_SCAN_MAX_FILE_BYTES, DEFAULT_SCAN_PER_FILE_TIMEOUT_MS,
+    DEFAULT_SERVICES_LIMIT, DEFAULT_STARTUP_BACKUPS_LIMIT, DEFAULT_TASKS_LIMIT,
+    DEFAULT_TREE_MAX_DEPTH, DEFAULT_TREE_MAX_ENTRIES, DEFAULT_TREE_TOP_DIRS,
+    DEFAULT_TREE_TOP_FILES, DEFAULT_TUNING_BACKUPS_LIMIT,
 };
 use sysdoc_guard::{ManifestTarget, DEFAULT_TOKEN_TTL_SECONDS};
 
-/// Canonical list of all Protocol v1 commands supported by the engine (25 commands).
+/// Canonical list of all Protocol v1 commands supported by the engine (frozen 34-command contract).
 pub const ALL_SUPPORTED_COMMANDS: &[&str] = &[
     "capabilities",
     "system.info",
@@ -42,6 +46,15 @@ pub const ALL_SUPPORTED_COMMANDS: &[&str] = &[
     "tuning.preview",
     "tuning.apply",
     "tuning.backups",
+    "services.list",
+    "tasks.list",
+    "packages.list",
+    "security.posture",
+    "security.rules.verify",
+    "security.scan",
+    "quarantine.list",
+    "quarantine.preview",
+    "quarantine.apply",
 ];
 
 /// Arguments for the `capabilities` command (`{}`).
@@ -516,6 +529,246 @@ impl From<TuningBackupsArgs> for TuningBackupsQuery {
     }
 }
 
+/// Arguments for `services.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServicesListArgs {
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub start_mode: Option<String>,
+    #[serde(default)]
+    pub name_contains: Option<String>,
+    #[serde(default = "default_services_limit")]
+    pub limit: u32,
+}
+
+impl Default for ServicesListArgs {
+    fn default() -> Self {
+        Self {
+            scope: None,
+            state: None,
+            start_mode: None,
+            name_contains: None,
+            limit: DEFAULT_SERVICES_LIMIT,
+        }
+    }
+}
+
+impl From<ServicesListArgs> for ServicesListQuery {
+    fn from(args: ServicesListArgs) -> Self {
+        Self {
+            scope: args.scope,
+            state: args.state,
+            start_mode: args.start_mode,
+            name_contains: args.name_contains,
+            limit: args.limit,
+        }
+    }
+}
+
+/// Arguments for `tasks.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TasksListArgs {
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub name_contains: Option<String>,
+    #[serde(default = "default_tasks_limit")]
+    pub limit: u32,
+}
+
+impl Default for TasksListArgs {
+    fn default() -> Self {
+        Self {
+            scope: None,
+            state: None,
+            name_contains: None,
+            limit: DEFAULT_TASKS_LIMIT,
+        }
+    }
+}
+
+impl From<TasksListArgs> for TasksListQuery {
+    fn from(args: TasksListArgs) -> Self {
+        Self {
+            scope: args.scope,
+            state: args.state,
+            name_contains: args.name_contains,
+            limit: args.limit,
+        }
+    }
+}
+
+/// Arguments for `packages.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PackagesListArgs {
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub name_contains: Option<String>,
+    #[serde(default = "default_packages_limit")]
+    pub limit: u32,
+}
+
+impl Default for PackagesListArgs {
+    fn default() -> Self {
+        Self {
+            source: None,
+            name_contains: None,
+            limit: DEFAULT_PACKAGES_LIMIT,
+        }
+    }
+}
+
+impl From<PackagesListArgs> for PackagesListQuery {
+    fn from(args: PackagesListArgs) -> Self {
+        Self {
+            source: args.source,
+            name_contains: args.name_contains,
+            limit: args.limit,
+        }
+    }
+}
+
+/// Arguments for `security.posture`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecurityPostureArgs {
+    #[serde(default = "default_true")]
+    pub include_hygiene: bool,
+}
+
+impl Default for SecurityPostureArgs {
+    fn default() -> Self {
+        Self {
+            include_hygiene: true,
+        }
+    }
+}
+
+impl From<SecurityPostureArgs> for SecurityPostureQuery {
+    fn from(args: SecurityPostureArgs) -> Self {
+        Self {
+            include_hygiene: args.include_hygiene,
+        }
+    }
+}
+
+/// Arguments for `security.rules.verify`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecurityRulesVerifyArgs {
+    #[serde(default)]
+    pub rules_dir: Option<String>,
+}
+
+impl From<SecurityRulesVerifyArgs> for RulesVerifyQuery {
+    fn from(args: SecurityRulesVerifyArgs) -> Self {
+        Self {
+            rules_dir: args.rules_dir,
+        }
+    }
+}
+
+/// Arguments for `security.scan`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecurityScanArgs {
+    pub scope: ScanScope,
+    #[serde(default)]
+    pub paths: Option<Vec<String>>,
+    #[serde(default)]
+    pub rules_dir: Option<String>,
+    #[serde(default = "default_scan_max_files")]
+    pub max_files: u32,
+    #[serde(default = "default_scan_max_file_bytes")]
+    pub max_file_bytes: u64,
+    #[serde(default = "default_scan_per_file_timeout_ms")]
+    pub per_file_timeout_ms: u64,
+}
+
+impl From<SecurityScanArgs> for SecurityScanQuery {
+    fn from(args: SecurityScanArgs) -> Self {
+        Self {
+            scope: args.scope,
+            paths: args.paths,
+            rules_dir: args.rules_dir,
+            max_files: args.max_files,
+            max_file_bytes: args.max_file_bytes,
+            per_file_timeout_ms: args.per_file_timeout_ms,
+        }
+    }
+}
+
+/// Arguments for `quarantine.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuarantineListArgs {
+    #[serde(default = "default_quarantine_list_limit")]
+    pub limit: u32,
+}
+
+impl Default for QuarantineListArgs {
+    fn default() -> Self {
+        Self {
+            limit: DEFAULT_QUARANTINE_LIST_LIMIT,
+        }
+    }
+}
+
+impl From<QuarantineListArgs> for QuarantineListQuery {
+    fn from(args: QuarantineListArgs) -> Self {
+        Self { limit: args.limit }
+    }
+}
+
+/// Arguments for `quarantine.preview`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuarantinePreviewArgs {
+    pub action: QuarantineAction,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub finding_id: Option<String>,
+    #[serde(default)]
+    pub expected_sha256: Option<String>,
+    #[serde(default)]
+    pub quarantine_id: Option<String>,
+    #[serde(default = "default_ttl_seconds")]
+    pub ttl_seconds: u64,
+}
+
+impl From<QuarantinePreviewArgs> for QuarantinePreviewQuery {
+    fn from(args: QuarantinePreviewArgs) -> Self {
+        Self {
+            action: args.action,
+            path: args.path,
+            finding_id: args.finding_id,
+            expected_sha256: args.expected_sha256,
+            quarantine_id: args.quarantine_id,
+            ttl_seconds: args.ttl_seconds,
+        }
+    }
+}
+
+/// Arguments for `quarantine.apply`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuarantineApplyArgs {
+    pub approval_token: String,
+    pub manifest_sha256: String,
+    #[serde(default = "default_true")]
+    pub confirm: bool,
+}
+
 /// Validated Protocol v1 command ready for execution.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ValidatedCommand {
@@ -544,6 +797,15 @@ pub enum ValidatedCommand {
     TuningPreview(TuningPreviewQuery),
     TuningApply(TuningApplyArgs),
     TuningBackups(TuningBackupsQuery),
+    ServicesList(ServicesListQuery),
+    TasksList(TasksListQuery),
+    PackagesList(PackagesListQuery),
+    SecurityPosture(SecurityPostureQuery),
+    SecurityRulesVerify(RulesVerifyQuery),
+    SecurityScan(SecurityScanQuery),
+    QuarantineList(QuarantineListQuery),
+    QuarantinePreview(QuarantinePreviewQuery),
+    QuarantineApply(QuarantineApplyArgs),
 }
 
 /// Validated request carrying correlation metadata and typed command query.
@@ -631,4 +893,32 @@ const fn default_logs_since_hours() -> u32 {
 
 const fn default_tuning_backups_limit() -> u32 {
     DEFAULT_TUNING_BACKUPS_LIMIT
+}
+
+const fn default_services_limit() -> u32 {
+    DEFAULT_SERVICES_LIMIT
+}
+
+const fn default_tasks_limit() -> u32 {
+    DEFAULT_TASKS_LIMIT
+}
+
+const fn default_packages_limit() -> u32 {
+    DEFAULT_PACKAGES_LIMIT
+}
+
+const fn default_scan_max_files() -> u32 {
+    DEFAULT_SCAN_MAX_FILES
+}
+
+const fn default_scan_max_file_bytes() -> u64 {
+    DEFAULT_SCAN_MAX_FILE_BYTES
+}
+
+const fn default_scan_per_file_timeout_ms() -> u64 {
+    DEFAULT_SCAN_PER_FILE_TIMEOUT_MS
+}
+
+const fn default_quarantine_list_limit() -> u32 {
+    DEFAULT_QUARANTINE_LIST_LIMIT
 }

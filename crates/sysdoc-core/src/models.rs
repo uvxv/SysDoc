@@ -51,6 +51,14 @@ pub struct FeatureFlags {
     pub dev_bloat_cleanup: bool,
     #[serde(default)]
     pub tuning_management: bool,
+    #[serde(default)]
+    pub inventory_inspection: bool,
+    #[serde(default)]
+    pub security_posture: bool,
+    #[serde(default)]
+    pub yara_scan: bool,
+    #[serde(default)]
+    pub quarantine_management: bool,
 }
 
 /// Response payload for the `capabilities` command.
@@ -1716,4 +1724,678 @@ pub struct TuningBackupsReport {
     pub total_backups: u32,
     pub returned_backups: u32,
     pub backups: Vec<TuningBackupItem>,
+}
+
+// --- Cross-OS Read-Only Inventory Models (`services.list`, `tasks.list`, `packages.list`) ---
+
+/// Query options for `services.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServicesListQuery {
+    pub scope: Option<String>,
+    pub state: Option<String>,
+    pub start_mode: Option<String>,
+    pub name_contains: Option<String>,
+    pub limit: u32,
+}
+
+impl Default for ServicesListQuery {
+    fn default() -> Self {
+        use crate::policy::DEFAULT_SERVICES_LIMIT;
+        Self {
+            scope: None,
+            state: None,
+            start_mode: None,
+            name_contains: None,
+            limit: DEFAULT_SERVICES_LIMIT,
+        }
+    }
+}
+
+/// Platform-independent read-only OS service descriptor (`services.list`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceEntry {
+    pub service_id: String,
+    pub name: String,
+    pub display_name: Option<String>,
+    pub scope: StartupScope,
+    pub state: String,
+    pub start_mode: String,
+    pub binary_path: Option<String>,
+    pub raw_command: Option<String>,
+    pub account: Option<String>,
+    pub pid: Option<u32>,
+    pub source: String,
+}
+
+/// Response payload for `services.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServicesListReport {
+    pub sandbox_active: bool,
+    pub total_count: u32,
+    pub matched_count: u32,
+    pub returned_count: u32,
+    pub services: Vec<ServiceEntry>,
+    pub availability_notes: Vec<AvailabilityNote>,
+}
+
+/// Filters, sorts deterministically by `(name_lower, service_id)`, and truncates `ServiceEntry` items.
+pub fn filter_sort_and_count_services(
+    entries: Vec<ServiceEntry>,
+    query: &ServicesListQuery,
+) -> (Vec<ServiceEntry>, u32) {
+    let scope_filter = query
+        .scope
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s != "all" && !s.is_empty());
+    let state_filter = query
+        .state
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s != "all" && !s.is_empty());
+    let mode_filter = query
+        .start_mode
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s != "all" && !s.is_empty());
+    let needle = query
+        .name_contains
+        .as_deref()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let mut filtered: Vec<ServiceEntry> = entries
+        .into_iter()
+        .filter(|item| {
+            if let Some(sc) = &scope_filter {
+                if item.scope.as_str() != sc {
+                    return false;
+                }
+            }
+            if let Some(st) = &state_filter {
+                if item.state.to_ascii_lowercase() != *st {
+                    return false;
+                }
+            }
+            if let Some(md) = &mode_filter {
+                if item.start_mode.to_ascii_lowercase() != *md {
+                    return false;
+                }
+            }
+            if let Some(n) = &needle {
+                let name_hit = item.name.to_lowercase().contains(n);
+                let disp_hit = item
+                    .display_name
+                    .as_deref()
+                    .is_some_and(|d| d.to_lowercase().contains(n));
+                if !name_hit && !disp_hit {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+
+    filtered.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.service_id.cmp(&b.service_id))
+    });
+    let matched_count = filtered.len() as u32;
+    filtered.truncate(query.limit as usize);
+    (filtered, matched_count)
+}
+
+/// Query options for `tasks.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TasksListQuery {
+    pub scope: Option<String>,
+    pub state: Option<String>,
+    pub name_contains: Option<String>,
+    pub limit: u32,
+}
+
+impl Default for TasksListQuery {
+    fn default() -> Self {
+        use crate::policy::DEFAULT_TASKS_LIMIT;
+        Self {
+            scope: None,
+            state: None,
+            name_contains: None,
+            limit: DEFAULT_TASKS_LIMIT,
+        }
+    }
+}
+
+/// Platform-independent read-only scheduled job descriptor (`tasks.list`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduledTaskEntry {
+    pub task_id: String,
+    pub name: String,
+    pub scope: StartupScope,
+    pub state: String,
+    pub schedule_summary: Option<String>,
+    pub command: Option<String>,
+    pub target_binary_path: Option<String>,
+    pub location: String,
+    pub run_as: Option<String>,
+    pub source: String,
+}
+
+/// Response payload for `tasks.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TasksListReport {
+    pub sandbox_active: bool,
+    pub total_count: u32,
+    pub matched_count: u32,
+    pub returned_count: u32,
+    pub tasks: Vec<ScheduledTaskEntry>,
+    pub availability_notes: Vec<AvailabilityNote>,
+}
+
+/// Filters, sorts deterministically by `(name_lower, task_id)`, and truncates `ScheduledTaskEntry` items.
+pub fn filter_sort_and_count_tasks(
+    entries: Vec<ScheduledTaskEntry>,
+    query: &TasksListQuery,
+) -> (Vec<ScheduledTaskEntry>, u32) {
+    let scope_filter = query
+        .scope
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s != "all" && !s.is_empty());
+    let state_filter = query
+        .state
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s != "all" && !s.is_empty());
+    let needle = query
+        .name_contains
+        .as_deref()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let mut filtered: Vec<ScheduledTaskEntry> = entries
+        .into_iter()
+        .filter(|item| {
+            if let Some(sc) = &scope_filter {
+                if item.scope.as_str() != sc {
+                    return false;
+                }
+            }
+            if let Some(st) = &state_filter {
+                if item.state.to_ascii_lowercase() != *st {
+                    return false;
+                }
+            }
+            if let Some(n) = &needle {
+                if !item.name.to_lowercase().contains(n) {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+
+    filtered.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.task_id.cmp(&b.task_id))
+    });
+    let matched_count = filtered.len() as u32;
+    filtered.truncate(query.limit as usize);
+    (filtered, matched_count)
+}
+
+/// Query options for `packages.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackagesListQuery {
+    pub source: Option<String>,
+    pub name_contains: Option<String>,
+    pub limit: u32,
+}
+
+impl Default for PackagesListQuery {
+    fn default() -> Self {
+        use crate::policy::DEFAULT_PACKAGES_LIMIT;
+        Self {
+            source: None,
+            name_contains: None,
+            limit: DEFAULT_PACKAGES_LIMIT,
+        }
+    }
+}
+
+/// Platform-independent read-only installed software package descriptor (`packages.list`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstalledPackageEntry {
+    pub package_id: String,
+    pub name: String,
+    pub version: String,
+    pub publisher: Option<String>,
+    pub architecture: Option<String>,
+    pub source: String,
+    pub scope: StartupScope,
+    pub install_location: Option<String>,
+    pub install_date: Option<String>,
+}
+
+/// Response payload for `packages.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackagesListReport {
+    pub sandbox_active: bool,
+    pub total_count: u32,
+    pub matched_count: u32,
+    pub returned_count: u32,
+    pub packages: Vec<InstalledPackageEntry>,
+    pub availability_notes: Vec<AvailabilityNote>,
+}
+
+/// Filters, sorts deterministically by `(name_lower, version, package_id)`, and truncates `InstalledPackageEntry` items.
+pub fn filter_sort_and_count_packages(
+    entries: Vec<InstalledPackageEntry>,
+    query: &PackagesListQuery,
+) -> (Vec<InstalledPackageEntry>, u32) {
+    let source_filter = query
+        .source
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s != "all" && !s.is_empty());
+    let needle = query
+        .name_contains
+        .as_deref()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let mut filtered: Vec<InstalledPackageEntry> = entries
+        .into_iter()
+        .filter(|item| {
+            if let Some(src) = &source_filter {
+                if item.source.to_ascii_lowercase() != *src {
+                    return false;
+                }
+            }
+            if let Some(n) = &needle {
+                if !item.name.to_lowercase().contains(n) {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+
+    filtered.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.version.cmp(&b.version))
+            .then_with(|| a.package_id.cmp(&b.package_id))
+    });
+    let matched_count = filtered.len() as u32;
+    filtered.truncate(query.limit as usize);
+    (filtered, matched_count)
+}
+
+// --- Tier 1 Native AV Posture & Binary Hygiene Models (`security.posture`) ---
+
+/// Query options for `security.posture`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecurityPostureQuery {
+    pub include_hygiene: bool,
+}
+
+impl Default for SecurityPostureQuery {
+    fn default() -> Self {
+        Self {
+            include_hygiene: true,
+        }
+    }
+}
+
+/// Read-only native antivirus / endpoint protection status (`security.posture`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AntivirusPosture {
+    pub provider: Option<String>,
+    pub installed: Option<bool>,
+    pub realtime_protection_enabled: Option<bool>,
+    pub tamper_protection_enabled: Option<bool>,
+    pub engine_version: Option<String>,
+    pub signature_version: Option<String>,
+    pub signatures_updated_epoch_ms: Option<u64>,
+    pub signature_age_hours: Option<u64>,
+}
+
+/// Read-only mandatory access control & platform integrity status (`security.posture`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MacEnforcementPosture {
+    pub framework: Option<String>,
+    pub mode: Option<String>,
+    pub sip_enabled: Option<bool>,
+    pub gatekeeper_enabled: Option<bool>,
+}
+
+/// Read-only full-disk encryption status (`security.posture`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskEncryptionPosture {
+    pub provider: Option<String>,
+    pub status: String,
+    pub protected_volumes: Vec<String>,
+}
+
+impl Default for DiskEncryptionPosture {
+    fn default() -> Self {
+        Self {
+            provider: None,
+            status: "unknown".to_string(),
+            protected_volumes: Vec::new(),
+        }
+    }
+}
+
+/// Read-only host firewall status (`security.posture`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirewallPosture {
+    pub provider: Option<String>,
+    pub status: String,
+    pub profiles: std::collections::BTreeMap<String, bool>,
+}
+
+impl Default for FirewallPosture {
+    fn default() -> Self {
+        Self {
+            provider: None,
+            status: "unknown".to_string(),
+            profiles: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
+/// Read-only pending reboot detection (`security.posture`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RebootPendingPosture {
+    pub reboot_required: Option<bool>,
+    pub reasons: Vec<String>,
+}
+
+/// Summary counts for startup/task binary hygiene inspection (`security.posture`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HygieneSummary {
+    pub inspected_targets: u32,
+    pub anomaly_count: u32,
+}
+
+/// Objective binary hygiene anomaly detected on a startup or scheduled task executable (`security.posture`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HygieneCandidateEntry {
+    pub candidate_id: String,
+    pub origin_kind: String,
+    pub origin_id: String,
+    pub origin_name: String,
+    pub target_path: String,
+    pub anomalies: Vec<String>,
+    pub target_exists: bool,
+    pub is_symlink_or_reparse: bool,
+    pub is_world_writable: bool,
+}
+
+/// Response payload for `security.posture`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecurityPostureReport {
+    pub sandbox_active: bool,
+    pub antivirus: AntivirusPosture,
+    pub mac_enforcement: MacEnforcementPosture,
+    pub disk_encryption: DiskEncryptionPosture,
+    pub firewall: FirewallPosture,
+    pub reboot_pending: RebootPendingPosture,
+    pub hygiene_summary: HygieneSummary,
+    pub hygiene_candidates: Vec<HygieneCandidateEntry>,
+    pub availability_notes: Vec<AvailabilityNote>,
+}
+
+// --- Tier 2 YARA-X & SHA-256 IOC Scanner Models (`security.rules.verify`, `security.scan`) ---
+
+/// Query options for `security.rules.verify` (`rules_dir` accepts a directory OR a single `.yar`/`.yara` file).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RulesVerifyQuery {
+    pub rules_dir: Option<String>,
+}
+
+/// Response payload for `security.rules.verify`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RulesVerifyReport {
+    pub rules_dir: String,
+    pub directory_exists: bool,
+    #[serde(default)]
+    pub target_kind: String,
+    pub valid: bool,
+    pub yara_x_version: String,
+    pub rule_files_checked: u32,
+    pub rules_loaded: u32,
+    pub ioc_hashes_loaded: u32,
+    pub allowlist_hashes_loaded: u32,
+    pub rule_pack_sha256: Option<String>,
+    pub compile_errors: Vec<String>,
+    pub availability_notes: Vec<AvailabilityNote>,
+}
+
+/// Target scope accepted by `security.scan`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanScope {
+    StartupTargets,
+    UserDownloads,
+    HygieneCandidates,
+    ExplicitPaths,
+}
+
+impl ScanScope {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::StartupTargets => "startup_targets",
+            Self::UserDownloads => "user_downloads",
+            Self::HygieneCandidates => "hygiene_candidates",
+            Self::ExplicitPaths => "explicit_paths",
+        }
+    }
+}
+
+/// Query options for `security.scan`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecurityScanQuery {
+    pub scope: ScanScope,
+    pub paths: Option<Vec<String>>,
+    pub rules_dir: Option<String>,
+    pub max_files: u32,
+    pub max_file_bytes: u64,
+    pub per_file_timeout_ms: u64,
+}
+
+impl Default for SecurityScanQuery {
+    fn default() -> Self {
+        use crate::policy::{
+            DEFAULT_SCAN_MAX_FILES, DEFAULT_SCAN_MAX_FILE_BYTES, DEFAULT_SCAN_PER_FILE_TIMEOUT_MS,
+        };
+        Self {
+            scope: ScanScope::StartupTargets,
+            paths: None,
+            rules_dir: None,
+            max_files: DEFAULT_SCAN_MAX_FILES,
+            max_file_bytes: DEFAULT_SCAN_MAX_FILE_BYTES,
+            per_file_timeout_ms: DEFAULT_SCAN_PER_FILE_TIMEOUT_MS,
+        }
+    }
+}
+
+/// Metadata-only YARA-X rule match evidence (never includes raw matched file bytes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatchedYaraRule {
+    pub identifier: String,
+    pub namespace: String,
+    pub tags: Vec<String>,
+    pub match_count: u32,
+    pub match_offsets: Vec<u64>,
+}
+
+/// Matched SHA-256 IOC digest and optional `hashes.txt` label.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatchedIocEntry {
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// Immutable read-only scan finding emitted by `security.scan`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanFinding {
+    pub finding_id: String,
+    pub path: String,
+    pub file_size_bytes: u64,
+    pub modified_epoch_ms: u64,
+    pub content_sha256: String,
+    pub matched_rules: Vec<MatchedYaraRule>,
+    pub matched_iocs: Vec<MatchedIocEntry>,
+}
+
+/// Response payload for `security.scan`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecurityScanReport {
+    pub scope: ScanScope,
+    pub rules_dir: String,
+    pub rule_pack_sha256: Option<String>,
+    pub rules_loaded: u32,
+    pub ioc_hashes_loaded: u32,
+    pub allowlist_hashes_loaded: u32,
+    pub warm_cache_hit: bool,
+    pub scan_status: String,
+    pub files_discovered: u32,
+    pub files_scanned: u32,
+    pub files_allowlisted: u32,
+    pub files_skipped_oversized: u32,
+    pub files_skipped_symlink: u32,
+    pub files_skipped_permission_denied: u32,
+    pub files_timed_out: u32,
+    pub truncated: bool,
+    pub total_bytes_scanned: u64,
+    pub finding_count: u32,
+    pub findings: Vec<ScanFinding>,
+    pub availability_notes: Vec<AvailabilityNote>,
+}
+
+// --- Tier 3 Guarded `.sdq` Quarantine Vault Models (`quarantine.*`) ---
+
+/// Supported guarded `.sdq` quarantine vault actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuarantineAction {
+    Quarantine,
+    Restore,
+    Purge,
+}
+
+impl QuarantineAction {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Quarantine => "quarantine",
+            Self::Restore => "restore",
+            Self::Purge => "purge",
+        }
+    }
+
+    pub const fn operation_name(self) -> &'static str {
+        match self {
+            Self::Quarantine => "quarantine.quarantine",
+            Self::Restore => "quarantine.restore",
+            Self::Purge => "quarantine.purge",
+        }
+    }
+}
+
+/// Query options for `quarantine.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuarantineListQuery {
+    pub limit: u32,
+}
+
+impl Default for QuarantineListQuery {
+    fn default() -> Self {
+        use crate::policy::DEFAULT_QUARANTINE_LIST_LIMIT;
+        Self {
+            limit: DEFAULT_QUARANTINE_LIST_LIMIT,
+        }
+    }
+}
+
+/// Metadata-only `.sdq` quarantine item returned by `quarantine.list` (zero raw payload bytes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuarantineVaultItem {
+    pub quarantine_id: String,
+    pub quarantined_epoch_ms: u64,
+    pub original_path: String,
+    pub file_size_bytes: u64,
+    pub content_sha256: String,
+    pub finding_id: Option<String>,
+    pub vault_path: String,
+    pub hmac_valid: bool,
+    pub payload_valid: bool,
+    pub corrupt_reason: Option<String>,
+}
+
+/// Response payload for `quarantine.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuarantineListReport {
+    pub quarantine_dir: String,
+    pub total_items: u32,
+    pub returned_items: u32,
+    pub items: Vec<QuarantineVaultItem>,
+}
+
+/// Query options for `quarantine.preview`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuarantinePreviewQuery {
+    pub action: QuarantineAction,
+    pub path: Option<String>,
+    pub finding_id: Option<String>,
+    pub expected_sha256: Option<String>,
+    pub quarantine_id: Option<String>,
+    pub ttl_seconds: u64,
+}
+
+/// Response payload for `quarantine.preview`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuarantinePreviewReport {
+    pub action: QuarantineAction,
+    pub lock_mode: String,
+    pub lock_mode_allows_apply: bool,
+    pub quarantine_id: Option<String>,
+    pub target_path: String,
+    pub file_size_bytes: u64,
+    pub content_sha256: String,
+    pub finding_id: Option<String>,
+    pub diff_summary: String,
+    pub approval_token: String,
+    pub token_id: String,
+    pub manifest_sha256: String,
+    pub issued_at_epoch_ms: u64,
+    pub expires_at_epoch_ms: u64,
+}
+
+/// Response payload for `quarantine.apply`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuarantineApplyReport {
+    pub action: QuarantineAction,
+    pub lock_mode: String,
+    pub token_id: String,
+    pub manifest_sha256: String,
+    pub quarantine_id: String,
+    pub original_path: String,
+    pub vault_path: String,
+    pub content_sha256: String,
+    pub file_size_bytes: u64,
+    pub finding_id: Option<String>,
+    pub vault_verified: bool,
+    pub post_check_verified: bool,
+    pub status: String,
+    pub audit_sequence: u64,
+    pub audit_entry_hash: String,
 }

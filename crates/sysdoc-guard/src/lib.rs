@@ -7,6 +7,7 @@ mod hex_util;
 pub mod keystore;
 pub mod lock_mode;
 pub mod manifest;
+pub mod quarantine;
 pub mod startup;
 pub mod token;
 pub mod traits;
@@ -18,12 +19,13 @@ pub use audit::{
 };
 pub use deny_zone::{
     normalize_policy_path, parse_deny_zones_toml, path_has_component_prefix, paths_equal,
-    resolve_active_clean_roots, resolve_custom_startup_dir, resolve_custom_tuning_dir,
-    resolve_dev_cache_roots, strip_verbatim_prefix, validate_user_deny_zone_entry, AllowlistedRoot,
-    DenyZonePolicy, DenyZoneSummary, PlatformGuardContext, UserDenyZonesReport,
-    UserDenyZonesStatus, ENV_CUSTOM_CLEAN_ROOTS, ENV_CUSTOM_STARTUP_DIR, ENV_CUSTOM_TUNING_DIR,
-    ENV_USER_DENY_ZONES, MAX_USER_DENY_ZONES_BYTES, PROTECTED_PATH_SEGMENTS,
-    PROTECTED_USER_SUBDIRS, USER_DENY_ZONES_FILENAME,
+    resolve_active_clean_roots, resolve_custom_inventory_dir, resolve_custom_startup_dir,
+    resolve_custom_tuning_dir, resolve_dev_cache_roots, strip_verbatim_prefix,
+    validate_user_deny_zone_entry, AllowlistedRoot, DenyZonePolicy, DenyZoneSummary,
+    PlatformGuardContext, UserDenyZonesReport, UserDenyZonesStatus, ENV_CUSTOM_CLEAN_ROOTS,
+    ENV_CUSTOM_INVENTORY_DIR, ENV_CUSTOM_STARTUP_DIR, ENV_CUSTOM_TUNING_DIR, ENV_USER_DENY_ZONES,
+    MAX_USER_DENY_ZONES_BYTES, PROTECTED_PATH_SEGMENTS, PROTECTED_USER_SUBDIRS,
+    USER_DENY_ZONES_FILENAME,
 };
 pub use error::GuardError;
 pub use keystore::{KeyStoreStatus, SecretSigningKey, SigningKeyProvider, SIGNING_KEY_BYTES};
@@ -31,6 +33,12 @@ pub use lock_mode::{
     inspect_lock_mode, resolve_lock_mode_strict, LockMode, LockModeResolution, ENV_LOCK_MODE,
 };
 pub use manifest::{CleanupManifest, CleanupTargetKind, ManifestTarget, MANIFEST_SCHEMA_VERSION};
+pub use quarantine::{
+    is_safe_quarantine_id, QuarantineEnvelopeHeader, QuarantineMutationManifest,
+    QuarantineVaultManager, VerifiedQuarantineHeader, VerifiedQuarantineItem,
+    MAX_QUARANTINE_FILE_BYTES, QUARANTINE_MAGIC, QUARANTINE_MANIFEST_SCHEMA_VERSION,
+    QUARANTINE_VAULT_SCHEMA_VERSION,
+};
 pub use startup::{
     sha256_hex_bytes, BackupReceipt, NewStartupBackup, StartupBackupFormat, StartupBackupManager,
     StartupBackupSnapshot, StartupMutationManifest, VerifiedBackupSnapshot,
@@ -41,8 +49,9 @@ pub use token::{
     DEFAULT_TOKEN_TTL_SECONDS, MAX_TOKEN_TTL_SECONDS, MIN_TOKEN_TTL_SECONDS,
 };
 pub use traits::{
-    SafeStartupMutator, SafeStorageMutator, SafeTuningMutator, SkippedMutationItem,
-    StartupMutationExecution, StorageCleanupExecution, TuningMutationExecution,
+    QuarantineMutationExecution, SafeQuarantineMutator, SafeStartupMutator, SafeStorageMutator,
+    SafeTuningMutator, SkippedMutationItem, StartupMutationExecution, StorageCleanupExecution,
+    TuningMutationExecution,
 };
 pub use tuning::{
     NewTuningBackup, TuningBackupManager, TuningBackupReceipt, TuningBackupSnapshot,
@@ -80,6 +89,7 @@ mod tests {
                 ENV_CUSTOM_STARTUP_DIR,
                 ENV_USER_DENY_ZONES,
                 ENV_CUSTOM_TUNING_DIR,
+                ENV_CUSTOM_INVENTORY_DIR,
             ])
         }
 
@@ -1186,5 +1196,203 @@ mod tests {
                 .load_and_verify_backup(t_receipt.backup_id()),
             Err(GuardError::PolicyDenied(_))
         ));
+    }
+
+    #[test]
+    fn quarantine_vault_ctr_neutralization_downloads_policy_and_lifecycle() {
+        let _guard = EnvTestGuard::acquire();
+        let (_tmp, ctx, ks, _sample) = setup_sandbox();
+        let engine = GuardEngine::new(&ctx, &ks);
+
+        // 1. DenyZonePolicy::validate_quarantine_target permits regular files *inside* ~/Downloads
+        // while validate_not_in_deny_zone still blocks ~/Downloads for bulk storage cleanup!
+        let downloads_dir = ctx.home_dir.join("Downloads");
+        let documents_dir = ctx.home_dir.join("Documents");
+        fs::create_dir_all(&downloads_dir).unwrap();
+        fs::create_dir_all(&documents_dir).unwrap();
+        let dl_target = downloads_dir.join("suspicious_installer.bin");
+        let marker = b"SYSDOC_SYNTHETIC_TEST_MARKER_2026_BENIGN_REPEAT_BLOCK_".repeat(16);
+        fs::write(&dl_target, &marker).unwrap();
+
+        let policy = engine.deny_zone_policy_strict().unwrap();
+        assert!(matches!(
+            policy.validate_not_in_deny_zone(&dl_target),
+            Err(GuardError::DenyZoneViolation(_))
+        ));
+        assert!(policy.validate_quarantine_target(&dl_target).is_ok());
+        // ~/Downloads directory itself, Documents, system_deny, guard_dir, and .git remain forbidden!
+        assert!(matches!(
+            policy.validate_quarantine_target(&downloads_dir),
+            Err(GuardError::DenyZoneViolation(_))
+        ));
+        assert!(matches!(
+            policy.validate_quarantine_target(&documents_dir.join("report.pdf")),
+            Err(GuardError::DenyZoneViolation(_))
+        ));
+        assert!(matches!(
+            policy.validate_quarantine_target(&ctx.system_deny[0].join("ntoskrnl.exe")),
+            Err(GuardError::DenyZoneViolation(_))
+        ));
+        assert!(matches!(
+            policy.validate_quarantine_target(&ctx.guard_dir.join("signing.key")),
+            Err(GuardError::DenyZoneViolation(_))
+        ));
+        assert!(matches!(
+            policy.validate_quarantine_target(&downloads_dir.join(".git").join("config")),
+            Err(GuardError::DenyZoneViolation(_))
+        ));
+
+        // User-defined deny_zones.toml restricting ~/Downloads MUST still block validate_quarantine_target!
+        let dl_escaped = downloads_dir.to_string_lossy().replace('\\', "\\\\");
+        let toml_path = ctx.guard_dir.join(USER_DENY_ZONES_FILENAME);
+        fs::write(
+            &toml_path,
+            format!("version = 1\npaths = [\"{dl_escaped}\"]\n"),
+        )
+        .unwrap();
+        let user_restricted = engine.deny_zone_policy_strict().unwrap();
+        assert!(matches!(
+            user_restricted.validate_quarantine_target(&dl_target),
+            Err(GuardError::DenyZoneViolation(_))
+        ));
+        fs::remove_file(&toml_path).unwrap();
+
+        // 2. Preview + LockMode enforcement (Standard & Locked blocked; ElevatedMaintenance required).
+        let qmgr = engine.quarantine_manager();
+        let policy = engine.deny_zone_policy_strict().unwrap();
+        let (validated_dl, size_bytes, content_sha256) = qmgr
+            .inspect_candidate_file_for_preview(&policy, &dl_target, None)
+            .expect("inspect candidate");
+        assert_eq!(size_bytes, marker.len() as u64);
+
+        let q_manifest = QuarantineMutationManifest::build_quarantine(
+            validated_dl.to_string_lossy().into_owned(),
+            content_sha256.clone(),
+            size_bytes,
+            Some("fnd-0123456789abcdef".to_string()),
+        )
+        .expect("build quarantine manifest");
+        let minted_q = engine
+            .mint_quarantine_preview_token(q_manifest, 300)
+            .expect("mint quarantine token");
+
+        assert!(matches!(
+            engine.verify_and_mint_quarantine_execution_token(
+                &minted_q.approval_token,
+                &minted_q.manifest_sha256,
+                true,
+            ),
+            Err(GuardError::LockModeBlocked(_))
+        ));
+
+        std::env::set_var(ENV_LOCK_MODE, "elevated_maintenance");
+        let exec_q = engine
+            .verify_and_mint_quarantine_execution_token(
+                &minted_q.approval_token,
+                &minted_q.manifest_sha256,
+                true,
+            )
+            .expect("ElevatedMaintenance permits quarantine apply");
+
+        let q_out = qmgr
+            .execute_quarantine(exec_q.quarantine_manifest().unwrap())
+            .expect("execute quarantine");
+        assert!(q_out.vault_verified && q_out.post_check_verified);
+        assert!(!dl_target.exists());
+
+        // Verify .sdq starts with SDQVLT01 and CTR neutralization masked every occurrence of plaintext marker!
+        let raw_sdq = fs::read(&q_out.vault_path).unwrap();
+        assert_eq!(&raw_sdq[..8], QUARANTINE_MAGIC);
+        assert!(
+            !raw_sdq
+                .windows(b"SYSDOC_SYNTHETIC_TEST_MARKER".len())
+                .any(|w| w == b"SYSDOC_SYNTHETIC_TEST_MARKER"),
+            "raw plaintext marker must not appear in SHA-256-CTR neutralized .sdq container"
+        );
+        // Also verify non-repeating CTR blocks: repeating 54-byte plaintext blocks do NOT repeat every 32 bytes in ciphertext
+        let hdr_len = u32::from_be_bytes(raw_sdq[8..12].try_into().unwrap()) as usize;
+        let body = &raw_sdq[12 + hdr_len..];
+        assert_eq!(body.len(), marker.len());
+
+        // 3. Restore refuses to overwrite an existing file at destination, then restores verbatim bytes once cleared.
+        fs::write(&dl_target, b"collision").unwrap();
+        let verified_item = qmgr.load_and_verify_item(&q_out.quarantine_id).unwrap();
+        let r_manifest = QuarantineMutationManifest::build_restore(&verified_item).unwrap();
+        let minted_r1 = engine
+            .mint_quarantine_preview_token(r_manifest.clone(), 300)
+            .unwrap();
+        let exec_r1 = engine
+            .verify_and_mint_quarantine_execution_token(
+                &minted_r1.approval_token,
+                &minted_r1.manifest_sha256,
+                true,
+            )
+            .unwrap();
+        let collide_err = qmgr
+            .execute_restore(exec_r1.quarantine_manifest().unwrap())
+            .expect_err("restore must refuse to overwrite existing file");
+        assert!(matches!(collide_err, GuardError::PolicyDenied(_)));
+        assert_eq!(fs::read(&dl_target).unwrap(), b"collision");
+        assert!(Path::new(&q_out.vault_path).exists());
+
+        fs::remove_file(&dl_target).unwrap();
+        let minted_r2 = engine
+            .mint_quarantine_preview_token(r_manifest, 300)
+            .unwrap();
+        let exec_r2 = engine
+            .verify_and_mint_quarantine_execution_token(
+                &minted_r2.approval_token,
+                &minted_r2.manifest_sha256,
+                true,
+            )
+            .unwrap();
+        let r_out = qmgr
+            .execute_restore(exec_r2.quarantine_manifest().unwrap())
+            .expect("clean restore succeeds");
+        assert!(r_out.post_check_verified);
+        assert_eq!(fs::read(&dl_target).unwrap(), marker);
+        assert!(!Path::new(&q_out.vault_path).exists());
+
+        // 4. TOCTOU mismatch rejection & Purge flow.
+        let (_, sz2, sha2) = qmgr
+            .inspect_candidate_file_for_preview(&policy, &dl_target, None)
+            .unwrap();
+        let q_manifest2 = QuarantineMutationManifest::build_quarantine(
+            validated_dl.to_string_lossy().into_owned(),
+            sha2,
+            sz2,
+            None,
+        )
+        .unwrap();
+        // Modify file after preview -> TOCTOU rejection leaves file untouched and vault empty!
+        fs::write(&dl_target, b"modified_after_preview").unwrap();
+        assert!(matches!(
+            qmgr.execute_quarantine(&q_manifest2),
+            Err(GuardError::PolicyDenied(_))
+        ));
+        assert!(dl_target.exists());
+        assert_eq!(qmgr.list_items(10).unwrap().0, 0);
+
+        // Quarantine modified file, verify list, then purge.
+        let (_, sz3, sha3) = qmgr
+            .inspect_candidate_file_for_preview(&policy, &dl_target, None)
+            .unwrap();
+        let q_manifest3 = QuarantineMutationManifest::build_quarantine(
+            validated_dl.to_string_lossy().into_owned(),
+            sha3,
+            sz3,
+            None,
+        )
+        .unwrap();
+        let q_out3 = qmgr.execute_quarantine(&q_manifest3).unwrap();
+        let (total, listed) = qmgr.list_items(10).unwrap();
+        assert_eq!(total, 1);
+        assert!(listed[0].hmac_valid && listed[0].payload_valid);
+
+        let verified_hdr = qmgr.load_and_verify_header(&q_out3.quarantine_id).unwrap();
+        let p_manifest = QuarantineMutationManifest::build_purge(&verified_hdr).unwrap();
+        let p_out = qmgr.execute_purge(&p_manifest).unwrap();
+        assert!(p_out.post_check_verified);
+        assert_eq!(qmgr.list_items(10).unwrap().0, 0);
     }
 }
