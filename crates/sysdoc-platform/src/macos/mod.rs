@@ -1,6 +1,12 @@
 //! macOS platform adapter (no elevated privileges required).
 
+mod hardware;
+mod inventory;
+mod logs;
+mod network;
+mod posture;
 mod startup;
+mod tuning;
 
 use std::fs::{self, DirBuilder, Metadata, OpenOptions};
 use std::io::{ErrorKind, Write};
@@ -8,18 +14,24 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::path::{Path, PathBuf};
 
 use sysdoc_core::{
-    CapabilitiesReport, CoreError, EnvironmentHints, PlatformDescriptor, ProcessQuery,
-    ProcessSnapshotReport, StartupKind, StartupListQuery, StartupListReport, SystemInfoQuery,
-    SystemInfoReport, SystemInspectionProvider,
+    CapabilitiesReport, CoreError, EnvironmentHints, HardwareInspectionProvider,
+    HardwareInventoryReport, HardwarePowerStateReport, HardwareSensorsReport,
+    InventoryInspectionProvider, LogsInspectionProvider, LogsRecentQuery, LogsRecentReport,
+    NetworkConnectionsQuery, NetworkConnectionsReport, NetworkInspectionProvider,
+    NetworkInterfacesReport, PackagesListQuery, PackagesListReport, PlatformDescriptor,
+    ProcessQuery, ProcessSnapshotReport, SecurityPostureProvider, SecurityPostureQuery,
+    SecurityPostureReport, ServicesListQuery, ServicesListReport, StartupKind, StartupListQuery,
+    StartupListReport, SystemInfoQuery, SystemInfoReport, SystemInspectionProvider, TasksListQuery,
+    TasksListReport, TuningListReport,
 };
 use sysdoc_guard::{
     AllowlistedRoot, BackupReceipt, DenyZonePolicy, GuardEngine, GuardError, PlatformGuardContext,
-    SafeStartupMutator, VerifiedExecutionToken,
+    SafeStartupMutator, SafeTuningMutator, TuningBackupReceipt, VerifiedExecutionToken,
 };
 
 use crate::common::{build_capabilities, WarmTelemetrySession};
 use crate::keystore_fs::{env_guard_data_dir_override, PlatformFsOps};
-use crate::PlatformStartupOps;
+use crate::{PlatformStartupOps, PlatformTuningOps};
 
 /// macOS implementation of `SystemInspectionProvider`, `PlatformGuardContext`, `PlatformFsOps`, and `PlatformStartupOps`.
 #[derive(Debug, Default)]
@@ -117,12 +129,51 @@ impl PlatformGuardContext for MacosPlatformProvider {
         roots
     }
 
+    fn default_dev_cache_allowlist_roots(&self) -> Vec<AllowlistedRoot> {
+        let mut roots = Vec::new();
+        if let Some(home) = self.user_home_dir() {
+            let caches = home.join("Library").join("Caches");
+            for sub in ["pip", "npm", "Yarn", "uv", "ruff", "mypy"] {
+                roots.push(AllowlistedRoot {
+                    category: "dev_cache".to_string(),
+                    path: caches.join(sub),
+                });
+            }
+            let code_base = home
+                .join("Library")
+                .join("Application Support")
+                .join("Code");
+            for sub in ["Cache", "CachedData"] {
+                roots.push(AllowlistedRoot {
+                    category: "dev_cache".to_string(),
+                    path: code_base.join(sub),
+                });
+            }
+        }
+        roots
+    }
+
     fn case_insensitive_paths(&self) -> bool {
         true
     }
 
     fn is_symlink_or_reparse_point(&self, path: &Path) -> Result<bool, std::io::Error> {
         Ok(fs::symlink_metadata(path)?.file_type().is_symlink())
+    }
+
+    fn ensure_private_vault_dir(&self, dir: &Path) -> Result<(), std::io::Error> {
+        if !dir.exists() {
+            DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        }
+        Ok(())
+    }
+
+    fn create_private_vault_file(&self, path: &Path) -> Result<fs::File, std::io::Error> {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
     }
 }
 
@@ -226,5 +277,87 @@ impl PlatformStartupOps for MacosPlatformProvider {
 
     fn host_startup_mutator(&self) -> Box<dyn SafeStartupMutator + '_> {
         Box::new(startup::MacosStartupMutator::new(self))
+    }
+}
+
+impl HardwareInspectionProvider for MacosPlatformProvider {
+    fn hardware_inventory(&self) -> Result<HardwareInventoryReport, CoreError> {
+        hardware::collect_macos_hardware_inventory()
+    }
+
+    fn hardware_sensors(&self) -> Result<HardwareSensorsReport, CoreError> {
+        hardware::collect_macos_hardware_sensors()
+    }
+
+    fn hardware_power_state(&self) -> Result<HardwarePowerStateReport, CoreError> {
+        hardware::collect_macos_power_state()
+    }
+}
+
+impl NetworkInspectionProvider for MacosPlatformProvider {
+    fn network_interfaces(&self) -> Result<NetworkInterfacesReport, CoreError> {
+        let enrichment = network::collect_macos_network_enrichment();
+        self.session.collect_network_interfaces(enrichment)
+    }
+
+    fn network_connections(
+        &self,
+        query: &NetworkConnectionsQuery,
+    ) -> Result<NetworkConnectionsReport, CoreError> {
+        network::collect_macos_network_connections(query)
+    }
+}
+
+impl LogsInspectionProvider for MacosPlatformProvider {
+    fn logs_recent(&self, query: &LogsRecentQuery) -> Result<LogsRecentReport, CoreError> {
+        logs::collect_macos_logs_recent(self, query)
+    }
+}
+
+impl PlatformTuningOps for MacosPlatformProvider {
+    fn discover_host_tuning_levers(
+        &self,
+        lock_mode: &str,
+        lock_mode_allows_apply: bool,
+    ) -> Result<TuningListReport, CoreError> {
+        Ok(tuning::discover_macos_tuning_levers(
+            lock_mode,
+            lock_mode_allows_apply,
+        ))
+    }
+
+    fn prepare_host_tuning_backup(
+        &self,
+        engine: &GuardEngine<'_>,
+        token: &VerifiedExecutionToken,
+    ) -> Result<TuningBackupReceipt, GuardError> {
+        tuning::prepare_macos_tuning_backup(engine, token)
+    }
+
+    fn host_tuning_mutator(&self) -> Box<dyn SafeTuningMutator + '_> {
+        Box::new(tuning::MacosTuningMutator)
+    }
+}
+
+impl InventoryInspectionProvider for MacosPlatformProvider {
+    fn list_services(&self, query: &ServicesListQuery) -> Result<ServicesListReport, CoreError> {
+        inventory::collect_macos_services(self, query)
+    }
+
+    fn list_tasks(&self, query: &TasksListQuery) -> Result<TasksListReport, CoreError> {
+        inventory::collect_macos_tasks(self, query)
+    }
+
+    fn list_packages(&self, query: &PackagesListQuery) -> Result<PackagesListReport, CoreError> {
+        inventory::collect_macos_packages(self, query)
+    }
+}
+
+impl SecurityPostureProvider for MacosPlatformProvider {
+    fn security_posture(
+        &self,
+        query: &SecurityPostureQuery,
+    ) -> Result<SecurityPostureReport, CoreError> {
+        posture::collect_macos_security_posture(self, query)
     }
 }

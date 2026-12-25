@@ -207,7 +207,7 @@ pub fn prepare_sandbox_toggle_backup(
     token: &VerifiedExecutionToken,
 ) -> Result<BackupReceipt, GuardError> {
     let manifest = token.startup_manifest()?;
-    let policy = engine.deny_zone_policy();
+    let policy = engine.deny_zone_policy_strict()?;
     let target_path =
         validate_sandbox_restore_location(fs_ops, &policy, sandbox_root, &manifest.location)?;
 
@@ -268,7 +268,7 @@ impl SafeStartupMutator for SandboxStartupMutator<'_> {
         backup_receipt: BackupReceipt,
     ) -> Result<StartupMutationExecution, GuardError> {
         let manifest = token.startup_manifest()?;
-        let policy = DenyZonePolicy::from_context(self.fs_ops);
+        let policy = DenyZonePolicy::from_context_strict(self.fs_ops)?;
         let target_path = validate_sandbox_restore_location(
             self.fs_ops,
             &policy,
@@ -367,7 +367,7 @@ impl SafeStartupMutator for SandboxStartupMutator<'_> {
             ));
         }
 
-        let policy = DenyZonePolicy::from_context(self.fs_ops);
+        let policy = DenyZonePolicy::from_context_strict(self.fs_ops)?;
         let target_path = validate_sandbox_restore_location(
             self.fs_ops,
             &policy,

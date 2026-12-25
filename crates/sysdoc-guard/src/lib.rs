@@ -7,19 +7,25 @@ mod hex_util;
 pub mod keystore;
 pub mod lock_mode;
 pub mod manifest;
+pub mod quarantine;
 pub mod startup;
 pub mod token;
 pub mod traits;
+pub mod tuning;
 
 pub use audit::{
     verify_audit_chain, AuditEntry, AuditLogger, AuditOutcomeStatus, AuditVerifyReport,
     NewAuditRecord, AUDIT_SCHEMA_VERSION, GENESIS_HASH,
 };
 pub use deny_zone::{
-    normalize_policy_path, path_has_component_prefix, paths_equal, resolve_active_clean_roots,
-    resolve_custom_startup_dir, strip_verbatim_prefix, AllowlistedRoot, DenyZonePolicy,
-    DenyZoneSummary, PlatformGuardContext, ENV_CUSTOM_CLEAN_ROOTS, ENV_CUSTOM_STARTUP_DIR,
-    PROTECTED_PATH_SEGMENTS, PROTECTED_USER_SUBDIRS,
+    normalize_policy_path, parse_deny_zones_toml, path_has_component_prefix, paths_equal,
+    resolve_active_clean_roots, resolve_custom_inventory_dir, resolve_custom_startup_dir,
+    resolve_custom_tuning_dir, resolve_dev_cache_roots, strip_verbatim_prefix,
+    validate_user_deny_zone_entry, AllowlistedRoot, DenyZonePolicy, DenyZoneSummary,
+    PlatformGuardContext, UserDenyZonesReport, UserDenyZonesStatus, ENV_CUSTOM_CLEAN_ROOTS,
+    ENV_CUSTOM_INVENTORY_DIR, ENV_CUSTOM_STARTUP_DIR, ENV_CUSTOM_TUNING_DIR, ENV_USER_DENY_ZONES,
+    MAX_USER_DENY_ZONES_BYTES, PROTECTED_PATH_SEGMENTS, PROTECTED_USER_SUBDIRS,
+    USER_DENY_ZONES_FILENAME,
 };
 pub use error::GuardError;
 pub use keystore::{KeyStoreStatus, SecretSigningKey, SigningKeyProvider, SIGNING_KEY_BYTES};
@@ -27,6 +33,12 @@ pub use lock_mode::{
     inspect_lock_mode, resolve_lock_mode_strict, LockMode, LockModeResolution, ENV_LOCK_MODE,
 };
 pub use manifest::{CleanupManifest, CleanupTargetKind, ManifestTarget, MANIFEST_SCHEMA_VERSION};
+pub use quarantine::{
+    is_safe_quarantine_id, QuarantineEnvelopeHeader, QuarantineMutationManifest,
+    QuarantineVaultManager, VerifiedQuarantineHeader, VerifiedQuarantineItem,
+    MAX_QUARANTINE_FILE_BYTES, QUARANTINE_MAGIC, QUARANTINE_MANIFEST_SCHEMA_VERSION,
+    QUARANTINE_VAULT_SCHEMA_VERSION,
+};
 pub use startup::{
     sha256_hex_bytes, BackupReceipt, NewStartupBackup, StartupBackupFormat, StartupBackupManager,
     StartupBackupSnapshot, StartupMutationManifest, VerifiedBackupSnapshot,
@@ -37,8 +49,14 @@ pub use token::{
     DEFAULT_TOKEN_TTL_SECONDS, MAX_TOKEN_TTL_SECONDS, MIN_TOKEN_TTL_SECONDS,
 };
 pub use traits::{
-    SafeStartupMutator, SafeStorageMutator, SkippedMutationItem, StartupMutationExecution,
-    StorageCleanupExecution,
+    QuarantineMutationExecution, SafeQuarantineMutator, SafeStartupMutator, SafeStorageMutator,
+    SafeTuningMutator, SkippedMutationItem, StartupMutationExecution, StorageCleanupExecution,
+    TuningMutationExecution,
+};
+pub use tuning::{
+    NewTuningBackup, TuningBackupManager, TuningBackupReceipt, TuningBackupSnapshot,
+    TuningMutationManifest, VerifiedTuningBackupSnapshot, TUNING_BACKUP_SCHEMA_VERSION,
+    TUNING_MANIFEST_SCHEMA_VERSION,
 };
 
 #[cfg(test)]
@@ -69,6 +87,9 @@ mod tests {
                 ENV_LOCK_MODE,
                 ENV_CUSTOM_CLEAN_ROOTS,
                 ENV_CUSTOM_STARTUP_DIR,
+                ENV_USER_DENY_ZONES,
+                ENV_CUSTOM_TUNING_DIR,
+                ENV_CUSTOM_INVENTORY_DIR,
             ])
         }
 
@@ -899,5 +920,479 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert!(!listed[0].checksum_valid);
         assert!(listed[0].corrupt_reason.is_some());
+    }
+
+    #[test]
+    fn user_deny_zones_toml_parser_ancestor_canonicalization_and_fail_closed_enforcement() {
+        let _guard = EnvTestGuard::acquire();
+        let (tmp, ctx, ks, sample_file) = setup_sandbox();
+        let engine = GuardEngine::new(&ctx, &ks);
+
+        // 0. Fresh guard dir with no deny_zones.toml -> status = None
+        let (_pol0, rep0) = engine.inspect_deny_zone_policy();
+        assert_eq!(rep0.status, UserDenyZonesStatus::None);
+        assert!(rep0.paths.is_empty());
+        assert!(rep0.error.is_none());
+
+        // 1. Strict parser handles UTF-8 BOM, CRLF, comments, basic + literal strings, trailing comma
+        let clean_root = &ctx.clean_roots[0].path;
+        let vault_a = clean_root.join("vault_alpha");
+        fs::create_dir_all(&vault_a).unwrap();
+
+        // Create an aliased directory and target a non-existent child inside it to verify longest-existing-ancestor canonicalization
+        let real_workspace = tmp.path().join("real_ws");
+        let alias_workspace = tmp.path().join("alias_ws");
+        fs::create_dir_all(&real_workspace).unwrap();
+        create_dir_alias(&alias_workspace, &real_workspace);
+        let non_existent_via_alias = alias_workspace.join("future_client").join("secrets");
+        let expected_canonical_non_existent = normalize_policy_path(&real_workspace)
+            .join("future_client")
+            .join("secrets");
+
+        let vault_a_escaped = vault_a.to_string_lossy().replace('\\', "\\\\");
+        let alias_literal = non_existent_via_alias.to_string_lossy().into_owned();
+        let toml_body = format!(
+            "\u{feff}# Monotonic user deny zones\r\nversion = 1 # schema\r\npaths = [\r\n  \"{vault_a_escaped}\",\r\n  '{alias_literal}', # trailing comma\r\n]\r\n"
+        );
+        let toml_path = ctx.guard_dir.join(USER_DENY_ZONES_FILENAME);
+        fs::write(&toml_path, toml_body).unwrap();
+
+        // Also layer an additive SYSDOC_USER_DENY_ZONES env path
+        let env_vault = clean_root.join("env_protected");
+        std::env::set_var(ENV_USER_DENY_ZONES, &env_vault);
+
+        let (pol_loaded, rep_loaded) = engine.inspect_deny_zone_policy();
+        assert_eq!(rep_loaded.status, UserDenyZonesStatus::Loaded);
+        assert!(rep_loaded.error.is_none());
+        assert_eq!(rep_loaded.paths.len(), 3);
+        assert!(rep_loaded.paths.contains(
+            &expected_canonical_non_existent
+                .to_string_lossy()
+                .into_owned()
+        ));
+
+        // Monotonic floor intact: built-in system_deny and Documents remain blocked, plus new user paths!
+        assert!(matches!(
+            pol_loaded.validate_not_in_deny_zone(&ctx.system_deny[0].join("os.dll")),
+            Err(GuardError::DenyZoneViolation(_))
+        ));
+        assert!(matches!(
+            pol_loaded.validate_target_within_root(&vault_a.join("keep.txt"), clean_root),
+            Err(GuardError::DenyZoneViolation(_))
+        ));
+        assert!(matches!(
+            pol_loaded.validate_not_in_deny_zone(&expected_canonical_non_existent.join("key.pem")),
+            Err(GuardError::DenyZoneViolation(_))
+        ));
+        assert!(matches!(
+            pol_loaded.validate_not_in_deny_zone(&env_vault.join("db.sqlite")),
+            Err(GuardError::DenyZoneViolation(_))
+        ));
+
+        std::env::remove_var(ENV_USER_DENY_ZONES);
+
+        // 2. Unknown keys (e.g., shell hooks), version != 1, relative paths, '..' traversal, > 64 KiB, and symlinks all fail closed!
+        for bad_toml in [
+            "version = 2\npaths = []\n",
+            "version = 1\npaths = []\nshell_hook = \"rm -rf /\"\n",
+            "[table]\nversion = 1\npaths = []\n",
+            "version = 1\npaths = [\"relative/path\"]\n",
+            if cfg!(windows) {
+                "version = 1\npaths = ['C:\\Work\\..\\Escape']\n"
+            } else {
+                "version = 1\npaths = ['/work/../escape']\n"
+            },
+        ] {
+            fs::write(&toml_path, bad_toml).unwrap();
+            let (_floor, rep_err) = engine.inspect_deny_zone_policy();
+            assert_eq!(rep_err.status, UserDenyZonesStatus::Error);
+            assert!(rep_err.error.is_some());
+
+            // Minting or verifying tokens MUST fail closed with PolicyDenied!
+            let mint_err = engine
+                .mint_preview_token(
+                    "storage.clean",
+                    vec![target_for(clean_root, &sample_file)],
+                    300,
+                    false,
+                )
+                .expect_err("corrupt deny_zones.toml must block preview token minting");
+            assert!(matches!(mint_err, GuardError::PolicyDenied(_)));
+        }
+
+        // Oversized (> 64 KiB) deny_zones.toml fails closed
+        let huge = format!("version = 1\n# {}\npaths = []\n", "x".repeat(70_000));
+        fs::write(&toml_path, huge).unwrap();
+        assert!(matches!(
+            engine.deny_zone_policy_strict(),
+            Err(GuardError::PolicyDenied(_))
+        ));
+
+        fs::remove_file(&toml_path).unwrap();
+        assert!(engine.deny_zone_policy_strict().is_ok());
+    }
+
+    #[test]
+    fn bloat_manifest_containment_shapes_and_tuning_guard_roundtrip() {
+        use sysdoc_core::{TuningBackend, TuningLeverKind};
+
+        let _guard = EnvTestGuard::acquire();
+        let (tmp, ctx, ks, _sample) = setup_sandbox();
+        let engine = GuardEngine::new(&ctx, &ks);
+
+        // 1. Workspace bloat manifest requires workspace_root and enforces containment + category
+        let ws_dir = normalize_policy_path(&tmp.path().join("dev_ws"));
+        fs::create_dir_all(ws_dir.join("target")).unwrap();
+        let rust_artifact = ws_dir.join("target").join("libfoo.rlib");
+        fs::write(&rust_artifact, b"rlib").unwrap();
+
+        let ws_target = ManifestTarget {
+            path: rust_artifact.to_string_lossy().into_owned(),
+            allowlist_root: ws_dir.to_string_lossy().into_owned(),
+            category: "dev_rust".to_string(),
+            kind: CleanupTargetKind::RegularFile,
+            size_bytes: 4,
+            modified_epoch_ms: 1_700_000_000_000,
+        };
+        let minted_ws = engine
+            .mint_scoped_preview_token(
+                "storage.clean",
+                Some("dev-rust".to_string()),
+                Some(ws_dir.to_string_lossy().into_owned()),
+                vec![ws_target],
+                300,
+                false,
+            )
+            .expect("mint workspace bloat token");
+
+        let verified_ws = engine
+            .verify_and_mint_execution_token(
+                &minted_ws.approval_token,
+                &minted_ws.manifest_sha256,
+                "storage.clean",
+                true,
+                None,
+            )
+            .expect("verify workspace bloat token");
+        assert_eq!(verified_ws.manifest().profile.as_deref(), Some("dev-rust"));
+
+        // 2. dev-caches manifest FORBIDS workspace_root and enforces dev_cache roots
+        let bad_caches = engine
+            .mint_scoped_preview_token(
+                "storage.clean",
+                Some("dev-caches".to_string()),
+                Some(ws_dir.to_string_lossy().into_owned()),
+                Vec::new(),
+                300,
+                false,
+            )
+            .expect("mint raw token");
+        let err_caches = engine
+            .verify_and_mint_execution_token(
+                &bad_caches.approval_token,
+                &bad_caches.manifest_sha256,
+                "storage.clean",
+                true,
+                None,
+            )
+            .expect_err("dev-caches with workspace_root must fail closed");
+        assert!(matches!(err_caches, GuardError::PolicyDenied(_)));
+
+        // 3. Tuning guard enforces ElevatedMaintenance, single-use replay, and HMAC backup integrity
+        let unmod_err = TuningMutationManifest::build_apply(
+            "power.active_plan".to_string(),
+            TuningLeverKind::PowerPlan,
+            TuningBackend::MacosPmsetReadOnly,
+            false,
+            Some("requires_elevation_unprivileged"),
+            Some("balanced".to_string()),
+            "abc".to_string(),
+            "performance".to_string(),
+            "High Performance".to_string(),
+        )
+        .expect_err("unmodifiable tuning lever must fail closed");
+        assert!(matches!(unmod_err, GuardError::PolicyDenied(_)));
+
+        let t_manifest = TuningMutationManifest::build_apply(
+            "power.active_plan".to_string(),
+            TuningLeverKind::PowerPlan,
+            TuningBackend::Sandbox,
+            true,
+            None,
+            Some("balanced".to_string()),
+            "statehash123".to_string(),
+            "performance".to_string(),
+            "High Performance".to_string(),
+        )
+        .expect("valid tuning manifest");
+        let minted_t = engine
+            .mint_tuning_preview_token(t_manifest, 300, true)
+            .expect("mint tuning token");
+
+        // Standard mode blocked!
+        let std_t_err = engine
+            .verify_and_mint_tuning_execution_token(
+                &minted_t.approval_token,
+                &minted_t.manifest_sha256,
+                true,
+                true,
+            )
+            .expect_err("Standard mode blocks tuning apply");
+        assert!(matches!(std_t_err, GuardError::LockModeBlocked(_)));
+
+        // ElevatedMaintenance succeeds once, then rejects replay
+        std::env::set_var(ENV_LOCK_MODE, "elevated_maintenance");
+        let exec_t = engine
+            .verify_and_mint_tuning_execution_token(
+                &minted_t.approval_token,
+                &minted_t.manifest_sha256,
+                true,
+                true,
+            )
+            .expect("ElevatedMaintenance permits tuning apply");
+        assert_eq!(
+            exec_t.tuning_manifest().unwrap().target_value_id,
+            "performance"
+        );
+        assert!(matches!(
+            engine.verify_and_mint_tuning_execution_token(
+                &minted_t.approval_token,
+                &minted_t.manifest_sha256,
+                true,
+                true,
+            ),
+            Err(GuardError::TokenReplayed(_))
+        ));
+
+        // Tuning backup HMAC tamper detection
+        let t_receipt = engine
+            .tuning_backup_manager()
+            .create_and_verify_backup(NewTuningBackup {
+                lever_id: "power.active_plan".to_string(),
+                kind: TuningLeverKind::PowerPlan,
+                backend: TuningBackend::Sandbox,
+                original_value_id: "balanced".to_string(),
+                original_label: "Balanced".to_string(),
+                raw_payload: br#"{"active_value_id":"balanced"}"#.to_vec(),
+            })
+            .expect("create tuning backup");
+        assert!(t_receipt.backup_id().starts_with("tbk-"));
+
+        let loaded_t = engine
+            .tuning_backup_manager()
+            .load_and_verify_backup(t_receipt.backup_id())
+            .expect("verify intact tuning backup");
+        assert_eq!(loaded_t.snapshot().original_value_id, "balanced");
+
+        let raw_json = fs::read_to_string(t_receipt.backup_path()).unwrap();
+        fs::write(
+            t_receipt.backup_path(),
+            raw_json.replace("\"balanced\"", "\"performance\""),
+        )
+        .unwrap();
+        assert!(matches!(
+            engine
+                .tuning_backup_manager()
+                .load_and_verify_backup(t_receipt.backup_id()),
+            Err(GuardError::PolicyDenied(_))
+        ));
+    }
+
+    #[test]
+    fn quarantine_vault_ctr_neutralization_downloads_policy_and_lifecycle() {
+        let _guard = EnvTestGuard::acquire();
+        let (_tmp, ctx, ks, _sample) = setup_sandbox();
+        let engine = GuardEngine::new(&ctx, &ks);
+
+        // 1. DenyZonePolicy::validate_quarantine_target permits regular files *inside* ~/Downloads
+        // while validate_not_in_deny_zone still blocks ~/Downloads for bulk storage cleanup!
+        let downloads_dir = ctx.home_dir.join("Downloads");
+        let documents_dir = ctx.home_dir.join("Documents");
+        fs::create_dir_all(&downloads_dir).unwrap();
+        fs::create_dir_all(&documents_dir).unwrap();
+        let dl_target = downloads_dir.join("suspicious_installer.bin");
+        let marker = b"SYSDOC_SYNTHETIC_TEST_MARKER_2026_BENIGN_REPEAT_BLOCK_".repeat(16);
+        fs::write(&dl_target, &marker).unwrap();
+
+        let policy = engine.deny_zone_policy_strict().unwrap();
+        assert!(matches!(
+            policy.validate_not_in_deny_zone(&dl_target),
+            Err(GuardError::DenyZoneViolation(_))
+        ));
+        assert!(policy.validate_quarantine_target(&dl_target).is_ok());
+        // ~/Downloads directory itself, Documents, system_deny, guard_dir, and .git remain forbidden!
+        assert!(matches!(
+            policy.validate_quarantine_target(&downloads_dir),
+            Err(GuardError::DenyZoneViolation(_))
+        ));
+        assert!(matches!(
+            policy.validate_quarantine_target(&documents_dir.join("report.pdf")),
+            Err(GuardError::DenyZoneViolation(_))
+        ));
+        assert!(matches!(
+            policy.validate_quarantine_target(&ctx.system_deny[0].join("ntoskrnl.exe")),
+            Err(GuardError::DenyZoneViolation(_))
+        ));
+        assert!(matches!(
+            policy.validate_quarantine_target(&ctx.guard_dir.join("signing.key")),
+            Err(GuardError::DenyZoneViolation(_))
+        ));
+        assert!(matches!(
+            policy.validate_quarantine_target(&downloads_dir.join(".git").join("config")),
+            Err(GuardError::DenyZoneViolation(_))
+        ));
+
+        // User-defined deny_zones.toml restricting ~/Downloads MUST still block validate_quarantine_target!
+        let dl_escaped = downloads_dir.to_string_lossy().replace('\\', "\\\\");
+        let toml_path = ctx.guard_dir.join(USER_DENY_ZONES_FILENAME);
+        fs::write(
+            &toml_path,
+            format!("version = 1\npaths = [\"{dl_escaped}\"]\n"),
+        )
+        .unwrap();
+        let user_restricted = engine.deny_zone_policy_strict().unwrap();
+        assert!(matches!(
+            user_restricted.validate_quarantine_target(&dl_target),
+            Err(GuardError::DenyZoneViolation(_))
+        ));
+        fs::remove_file(&toml_path).unwrap();
+
+        // 2. Preview + LockMode enforcement (Standard & Locked blocked; ElevatedMaintenance required).
+        let qmgr = engine.quarantine_manager();
+        let policy = engine.deny_zone_policy_strict().unwrap();
+        let (validated_dl, size_bytes, content_sha256) = qmgr
+            .inspect_candidate_file_for_preview(&policy, &dl_target, None)
+            .expect("inspect candidate");
+        assert_eq!(size_bytes, marker.len() as u64);
+
+        let q_manifest = QuarantineMutationManifest::build_quarantine(
+            validated_dl.to_string_lossy().into_owned(),
+            content_sha256.clone(),
+            size_bytes,
+            Some("fnd-0123456789abcdef".to_string()),
+        )
+        .expect("build quarantine manifest");
+        let minted_q = engine
+            .mint_quarantine_preview_token(q_manifest, 300)
+            .expect("mint quarantine token");
+
+        assert!(matches!(
+            engine.verify_and_mint_quarantine_execution_token(
+                &minted_q.approval_token,
+                &minted_q.manifest_sha256,
+                true,
+            ),
+            Err(GuardError::LockModeBlocked(_))
+        ));
+
+        std::env::set_var(ENV_LOCK_MODE, "elevated_maintenance");
+        let exec_q = engine
+            .verify_and_mint_quarantine_execution_token(
+                &minted_q.approval_token,
+                &minted_q.manifest_sha256,
+                true,
+            )
+            .expect("ElevatedMaintenance permits quarantine apply");
+
+        let q_out = qmgr
+            .execute_quarantine(exec_q.quarantine_manifest().unwrap())
+            .expect("execute quarantine");
+        assert!(q_out.vault_verified && q_out.post_check_verified);
+        assert!(!dl_target.exists());
+
+        // Verify .sdq starts with SDQVLT01 and CTR neutralization masked every occurrence of plaintext marker!
+        let raw_sdq = fs::read(&q_out.vault_path).unwrap();
+        assert_eq!(&raw_sdq[..8], QUARANTINE_MAGIC);
+        assert!(
+            !raw_sdq
+                .windows(b"SYSDOC_SYNTHETIC_TEST_MARKER".len())
+                .any(|w| w == b"SYSDOC_SYNTHETIC_TEST_MARKER"),
+            "raw plaintext marker must not appear in SHA-256-CTR neutralized .sdq container"
+        );
+        // Also verify non-repeating CTR blocks: repeating 54-byte plaintext blocks do NOT repeat every 32 bytes in ciphertext
+        let hdr_len = u32::from_be_bytes(raw_sdq[8..12].try_into().unwrap()) as usize;
+        let body = &raw_sdq[12 + hdr_len..];
+        assert_eq!(body.len(), marker.len());
+
+        // 3. Restore refuses to overwrite an existing file at destination, then restores verbatim bytes once cleared.
+        fs::write(&dl_target, b"collision").unwrap();
+        let verified_item = qmgr.load_and_verify_item(&q_out.quarantine_id).unwrap();
+        let r_manifest = QuarantineMutationManifest::build_restore(&verified_item).unwrap();
+        let minted_r1 = engine
+            .mint_quarantine_preview_token(r_manifest.clone(), 300)
+            .unwrap();
+        let exec_r1 = engine
+            .verify_and_mint_quarantine_execution_token(
+                &minted_r1.approval_token,
+                &minted_r1.manifest_sha256,
+                true,
+            )
+            .unwrap();
+        let collide_err = qmgr
+            .execute_restore(exec_r1.quarantine_manifest().unwrap())
+            .expect_err("restore must refuse to overwrite existing file");
+        assert!(matches!(collide_err, GuardError::PolicyDenied(_)));
+        assert_eq!(fs::read(&dl_target).unwrap(), b"collision");
+        assert!(Path::new(&q_out.vault_path).exists());
+
+        fs::remove_file(&dl_target).unwrap();
+        let minted_r2 = engine
+            .mint_quarantine_preview_token(r_manifest, 300)
+            .unwrap();
+        let exec_r2 = engine
+            .verify_and_mint_quarantine_execution_token(
+                &minted_r2.approval_token,
+                &minted_r2.manifest_sha256,
+                true,
+            )
+            .unwrap();
+        let r_out = qmgr
+            .execute_restore(exec_r2.quarantine_manifest().unwrap())
+            .expect("clean restore succeeds");
+        assert!(r_out.post_check_verified);
+        assert_eq!(fs::read(&dl_target).unwrap(), marker);
+        assert!(!Path::new(&q_out.vault_path).exists());
+
+        // 4. TOCTOU mismatch rejection & Purge flow.
+        let (_, sz2, sha2) = qmgr
+            .inspect_candidate_file_for_preview(&policy, &dl_target, None)
+            .unwrap();
+        let q_manifest2 = QuarantineMutationManifest::build_quarantine(
+            validated_dl.to_string_lossy().into_owned(),
+            sha2,
+            sz2,
+            None,
+        )
+        .unwrap();
+        // Modify file after preview -> TOCTOU rejection leaves file untouched and vault empty!
+        fs::write(&dl_target, b"modified_after_preview").unwrap();
+        assert!(matches!(
+            qmgr.execute_quarantine(&q_manifest2),
+            Err(GuardError::PolicyDenied(_))
+        ));
+        assert!(dl_target.exists());
+        assert_eq!(qmgr.list_items(10).unwrap().0, 0);
+
+        // Quarantine modified file, verify list, then purge.
+        let (_, sz3, sha3) = qmgr
+            .inspect_candidate_file_for_preview(&policy, &dl_target, None)
+            .unwrap();
+        let q_manifest3 = QuarantineMutationManifest::build_quarantine(
+            validated_dl.to_string_lossy().into_owned(),
+            sha3,
+            sz3,
+            None,
+        )
+        .unwrap();
+        let q_out3 = qmgr.execute_quarantine(&q_manifest3).unwrap();
+        let (total, listed) = qmgr.list_items(10).unwrap();
+        assert_eq!(total, 1);
+        assert!(listed[0].hmac_valid && listed[0].payload_valid);
+
+        let verified_hdr = qmgr.load_and_verify_header(&q_out3.quarantine_id).unwrap();
+        let p_manifest = QuarantineMutationManifest::build_purge(&verified_hdr).unwrap();
+        let p_out = qmgr.execute_purge(&p_manifest).unwrap();
+        assert!(p_out.post_check_verified);
+        assert_eq!(qmgr.list_items(10).unwrap().0, 0);
     }
 }

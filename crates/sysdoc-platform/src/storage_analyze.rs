@@ -25,6 +25,9 @@ pub fn analyze_storage_with_ops(
     fs_ops: &dyn PlatformFsOps,
     query: &StorageAnalyzeQuery,
 ) -> Result<StorageAnalyzeReport, CoreError> {
+    if query.profile.is_some() {
+        return crate::storage_bloat::analyze_bloat_profile(fs_ops, query).map_err(CoreError::from);
+    }
     validate_storage_analyze_query(query)?;
 
     let target_raw = match &query.path {
@@ -217,6 +220,8 @@ pub fn analyze_storage_with_ops(
         truncation_reasons,
         largest_directories,
         largest_files,
+        profile: None,
+        matched_artifacts: Vec::new(),
     })
 }
 

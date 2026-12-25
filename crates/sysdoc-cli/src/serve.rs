@@ -7,7 +7,7 @@ use sysdoc_platform::PlatformRuntime;
 use sysdoc_protocol::{ExitCode, ProtocolErrorCode, ResponseEnvelope, MAX_REQUEST_BYTES};
 use tracing::{debug, warn};
 
-use crate::dispatch::handle_raw_bytes_with_session_control;
+use crate::dispatch::{handle_raw_bytes_with_session_and_scanner, ScannerSession};
 
 /// Outcome of reading one `\n`-delimited frame from `stdin` with a strict per-line byte ceiling.
 #[derive(Debug, PartialEq, Eq)]
@@ -85,6 +85,7 @@ pub fn run_serve_loop(runtime: &dyn PlatformRuntime) -> ExitCode {
     debug!("starting session-scoped serve loop (max line bytes: {MAX_REQUEST_BYTES})");
     let stdin = io::stdin();
     let mut reader = BufReader::new(stdin.lock());
+    let scanner_session = ScannerSession::default();
 
     loop {
         let frame_started = Instant::now();
@@ -119,8 +120,11 @@ pub fn run_serve_loop(runtime: &dyn PlatformRuntime) -> ExitCode {
                 }
             }
             Ok(BoundedLine::Line(raw_bytes)) => {
-                let (resp, _code, should_shutdown) =
-                    handle_raw_bytes_with_session_control(runtime, &raw_bytes);
+                let (resp, _code, should_shutdown) = handle_raw_bytes_with_session_and_scanner(
+                    runtime,
+                    &raw_bytes,
+                    Some(&scanner_session),
+                );
                 if let Err(err) = write_compact_ndjson_line(&resp) {
                     eprintln!("Failed to write response in serve mode: {err}");
                     return ExitCode::ExecutionError;

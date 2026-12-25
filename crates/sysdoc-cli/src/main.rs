@@ -18,7 +18,28 @@ use crate::cli::{Cli, CliSubcommand};
 use crate::dispatch::handle_raw_bytes;
 use crate::serve::run_serve_loop;
 
+/// Explicit 8 MiB engine thread stack matching Unix defaults so unoptimized Windows debug builds
+/// have ample stack headroom for clap command construction and YARA-X AST compilation.
+const ENGINE_STACK_BYTES: usize = 8 * 1024 * 1024;
+
 fn main() -> StdExitCode {
+    match std::thread::Builder::new()
+        .name("sysdoc-engine".to_string())
+        .stack_size(ENGINE_STACK_BYTES)
+        .spawn(run_main)
+    {
+        Ok(handle) => match handle.join() {
+            Ok(code) => code,
+            Err(_) => {
+                eprintln!("Internal panic inside sysdoc-engine worker thread");
+                StdExitCode::from(ExitCode::ExecutionError.as_u8())
+            }
+        },
+        Err(_) => run_main(),
+    }
+}
+
+fn run_main() -> StdExitCode {
     let cli = match Cli::try_parse() {
         Ok(parsed) => parsed,
         Err(err) => {

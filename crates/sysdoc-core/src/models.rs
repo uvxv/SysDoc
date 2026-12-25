@@ -37,6 +37,28 @@ pub struct FeatureFlags {
     pub startup_inspection: bool,
     #[serde(default)]
     pub startup_management: bool,
+    #[serde(default)]
+    pub hardware_telemetry: bool,
+    #[serde(default)]
+    pub storage_tree: bool,
+    #[serde(default)]
+    pub network_visibility: bool,
+    #[serde(default)]
+    pub logs_inspection: bool,
+    #[serde(default)]
+    pub user_deny_zones: bool,
+    #[serde(default)]
+    pub dev_bloat_cleanup: bool,
+    #[serde(default)]
+    pub tuning_management: bool,
+    #[serde(default)]
+    pub inventory_inspection: bool,
+    #[serde(default)]
+    pub security_posture: bool,
+    #[serde(default)]
+    pub yara_scan: bool,
+    #[serde(default)]
+    pub quarantine_management: bool,
 }
 
 /// Response payload for the `capabilities` command.
@@ -221,6 +243,19 @@ pub struct StorageAnalyzeQuery {
     pub max_depth: u32,
     pub top_n: u32,
     pub max_entries: u32,
+    #[serde(default)]
+    pub profile: Option<String>,
+}
+
+/// Matched reproducible developer bloat artifact directory discovered during profile scans.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BloatArtifactEntry {
+    pub path: String,
+    pub category: String,
+    pub artifact_kind: String,
+    pub verification_marker: Option<String>,
+    pub size_bytes: u64,
+    pub file_count: u64,
 }
 
 /// Directory size subtotal recorded during `storage.analyze`.
@@ -252,6 +287,10 @@ pub struct StorageAnalyzeReport {
     pub truncation_reasons: Vec<String>,
     pub largest_directories: Vec<DirectoryUsageEntry>,
     pub largest_files: Vec<FileUsageEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matched_artifacts: Vec<BloatArtifactEntry>,
 }
 
 /// Query options for `storage.preview`.
@@ -261,6 +300,10 @@ pub struct StoragePreviewQuery {
     pub min_age_seconds: u64,
     pub max_candidates: u32,
     pub ttl_seconds: u64,
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub root_path: Option<String>,
 }
 
 /// Per-category rollup inside `storage.preview`.
@@ -310,6 +353,12 @@ pub struct StoragePreviewReport {
     pub manifest_sha256: String,
     pub issued_at_epoch_ms: u64,
     pub expires_at_epoch_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matched_artifacts: Vec<BloatArtifactEntry>,
 }
 
 /// Per-item skip entry inside `storage.apply`.
@@ -555,6 +604,366 @@ pub struct StartupBackupsReport {
     pub backups: Vec<StartupBackupItem>,
 }
 
+// --- Phase 5A Read-Only Hardware Telemetry, Disk Tree & Network Visibility Models ---
+
+/// Unprivileged CPU topology and identification inventory (`hardware.inventory`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HardwareCpuInventory {
+    pub brand: Option<String>,
+    pub vendor_id: Option<String>,
+    pub arch: String,
+    pub physical_core_count: Option<u32>,
+    pub logical_core_count: u32,
+    pub base_frequency_mhz: Option<u64>,
+}
+
+/// Physical RAM and best-effort DIMM slot summary (`hardware.inventory`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HardwareMemoryInventory {
+    pub total_bytes: u64,
+    pub total_swap_bytes: u64,
+    pub populated_slots: Option<u32>,
+    pub total_slots: Option<u32>,
+    pub memory_type: Option<String>,
+    pub speed_mts: Option<u32>,
+}
+
+/// System, motherboard, and firmware/BIOS identification (`hardware.inventory`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HardwareBoardInventory {
+    pub system_vendor: Option<String>,
+    pub product_name: Option<String>,
+    pub product_version: Option<String>,
+    pub board_vendor: Option<String>,
+    pub board_name: Option<String>,
+    pub board_version: Option<String>,
+    pub bios_version: Option<String>,
+}
+
+/// Best-effort unprivileged GPU adapter summary (`hardware.inventory`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HardwareGpuEntry {
+    pub name: String,
+    pub vendor: Option<String>,
+    pub pci_address: Option<String>,
+    pub vram_bytes: Option<u64>,
+    pub driver_version: Option<String>,
+}
+
+/// Storage device / volume hardware summary (`hardware.inventory`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HardwareStorageDeviceEntry {
+    pub name: String,
+    pub mount_point: String,
+    pub model: Option<String>,
+    pub kind: String,
+    pub file_system: Option<String>,
+    pub capacity_bytes: u64,
+    pub available_bytes: u64,
+    pub is_removable: bool,
+    pub is_read_only: bool,
+}
+
+/// Response payload for `hardware.inventory`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HardwareInventoryReport {
+    pub cpu: HardwareCpuInventory,
+    pub memory: HardwareMemoryInventory,
+    pub board: HardwareBoardInventory,
+    pub gpus: Vec<HardwareGpuEntry>,
+    pub storage_devices: Vec<HardwareStorageDeviceEntry>,
+    pub availability_notes: Vec<AvailabilityNote>,
+}
+
+/// User-space hardware sensor reading (`hardware.sensors`; zero ring-0 drivers).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SensorReading {
+    pub label: String,
+    pub category: String,
+    pub temperature_celsius: Option<f32>,
+    pub max_celsius: Option<f32>,
+    pub critical_celsius: Option<f32>,
+    pub rpm: Option<u32>,
+    pub source: String,
+}
+
+/// Response payload for `hardware.sensors`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HardwareSensorsReport {
+    pub readings: Vec<SensorReading>,
+    pub availability_notes: Vec<AvailabilityNote>,
+}
+
+/// Host power supply source (`hardware.power_state`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PowerSource {
+    Ac,
+    Battery,
+    Unknown,
+}
+
+impl PowerSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ac => "ac",
+            Self::Battery => "battery",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Laptop battery charge, health, wear, and runtime estimate (`hardware.power_state`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BatteryHealthEntry {
+    pub name: String,
+    pub vendor: Option<String>,
+    pub model: Option<String>,
+    pub state: String,
+    pub charge_percent: Option<f32>,
+    pub design_capacity_mwh: Option<u64>,
+    pub full_charge_capacity_mwh: Option<u64>,
+    pub current_energy_mwh: Option<u64>,
+    pub wear_percent: Option<f32>,
+    pub cycle_count: Option<u32>,
+    pub time_to_empty_seconds: Option<u64>,
+    pub time_to_full_seconds: Option<u64>,
+}
+
+/// Best-effort recent OS wake or resume event (`hardware.power_state`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WakeEventEntry {
+    pub timestamp: Option<String>,
+    pub wake_type: Option<String>,
+    pub reason: String,
+    pub source: String,
+}
+
+/// Response payload for `hardware.power_state`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HardwarePowerStateReport {
+    pub power_source: PowerSource,
+    pub active_power_plan: Option<String>,
+    pub batteries: Vec<BatteryHealthEntry>,
+    pub recent_wake_events: Vec<WakeEventEntry>,
+    pub availability_notes: Vec<AvailabilityNote>,
+}
+
+/// Query options for `storage.tree`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageTreeQuery {
+    pub path: Option<String>,
+    pub max_depth: u32,
+    pub top_dirs: u32,
+    pub top_files: u32,
+    pub max_entries: u32,
+    pub find_duplicates: bool,
+    pub min_duplicate_bytes: u64,
+    pub max_duplicate_groups: u32,
+}
+
+impl Default for StorageTreeQuery {
+    fn default() -> Self {
+        use crate::policy::{
+            DEFAULT_MAX_DUPLICATE_GROUPS, DEFAULT_MIN_DUPLICATE_BYTES, DEFAULT_TREE_MAX_DEPTH,
+            DEFAULT_TREE_MAX_ENTRIES, DEFAULT_TREE_TOP_DIRS, DEFAULT_TREE_TOP_FILES,
+        };
+        Self {
+            path: None,
+            max_depth: DEFAULT_TREE_MAX_DEPTH,
+            top_dirs: DEFAULT_TREE_TOP_DIRS,
+            top_files: DEFAULT_TREE_TOP_FILES,
+            max_entries: DEFAULT_TREE_MAX_ENTRIES,
+            find_duplicates: false,
+            min_duplicate_bytes: DEFAULT_MIN_DUPLICATE_BYTES,
+            max_duplicate_groups: DEFAULT_MAX_DUPLICATE_GROUPS,
+        }
+    }
+}
+
+/// Bounded hierarchical directory tree node inside `storage.tree`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageTreeNode {
+    pub name: String,
+    pub path: String,
+    pub depth: u32,
+    pub size_bytes: u64,
+    pub file_count: u64,
+    pub dir_count: u64,
+    pub children: Vec<StorageTreeNode>,
+}
+
+/// Verified exact SHA-256 duplicate file group discovered by `storage.tree` (read-only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DuplicateFileGroup {
+    pub sha256: String,
+    pub file_size_bytes: u64,
+    pub reclaimable_bytes: u64,
+    pub paths: Vec<String>,
+}
+
+/// Response payload for `storage.tree`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageTreeReport {
+    pub root_path: String,
+    pub max_depth: u32,
+    pub walked_entries: u64,
+    pub total_bytes: u64,
+    pub total_files: u64,
+    pub total_directories: u64,
+    pub skipped_symlinks: u64,
+    pub skipped_permission_denied: u64,
+    pub other_error_count: u64,
+    pub truncated: bool,
+    pub max_entries_reached: bool,
+    pub truncation_reasons: Vec<String>,
+    pub tree: StorageTreeNode,
+    pub top_directories: Vec<DirectoryUsageEntry>,
+    pub top_files: Vec<FileUsageEntry>,
+    pub duplicate_scan_enabled: bool,
+    pub total_duplicate_reclaimable_bytes: u64,
+    pub duplicate_hash_errors: u64,
+    pub duplicate_groups: Vec<DuplicateFileGroup>,
+}
+
+/// Read-only network interface inventory and throughput entry (`network.interfaces`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NetworkInterfaceEntry {
+    pub name: String,
+    pub is_up: bool,
+    pub operational_state: String,
+    pub interface_type: String,
+    pub mac_address: Option<String>,
+    pub mtu: Option<u64>,
+    pub ipv4_addresses: Vec<String>,
+    pub ipv6_addresses: Vec<String>,
+    pub rx_bytes_total: u64,
+    pub tx_bytes_total: u64,
+    pub rx_packets_total: u64,
+    pub tx_packets_total: u64,
+    pub rx_bytes_per_sec: Option<f64>,
+    pub tx_bytes_per_sec: Option<f64>,
+    pub link_speed_mbps: Option<u64>,
+    pub wifi_ssid: Option<String>,
+    pub wifi_link_speed_mbps: Option<u64>,
+}
+
+/// Response payload for `network.interfaces`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NetworkInterfacesReport {
+    pub interfaces: Vec<NetworkInterfaceEntry>,
+    pub dns_servers: Vec<String>,
+    pub default_gateway: Option<String>,
+    pub warm_throughput_sampled: bool,
+    pub availability_notes: Vec<AvailabilityNote>,
+}
+
+/// Transport protocol for `network.connections`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SocketProtocol {
+    Tcp,
+    Udp,
+}
+
+impl SocketProtocol {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Udp => "udp",
+        }
+    }
+}
+
+/// Validated filter options for `network.connections`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkConnectionsQuery {
+    pub protocol: Option<SocketProtocol>,
+    pub listening_only: bool,
+    pub port: Option<u16>,
+    pub pid: Option<u32>,
+    pub limit: u32,
+}
+
+impl Default for NetworkConnectionsQuery {
+    fn default() -> Self {
+        Self {
+            protocol: None,
+            listening_only: false,
+            port: None,
+            pid: None,
+            limit: crate::policy::DEFAULT_CONNECTIONS_LIMIT,
+        }
+    }
+}
+
+/// Unprivileged active TCP/UDP socket or listener (`network.connections`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkConnectionEntry {
+    pub protocol: SocketProtocol,
+    pub ip_version: u8,
+    pub local_addr: String,
+    pub local_port: u16,
+    pub remote_addr: Option<String>,
+    pub remote_port: Option<u16>,
+    pub state: String,
+    pub pid: Option<u32>,
+    pub process_name: Option<String>,
+}
+
+/// Response payload for `network.connections`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkConnectionsReport {
+    pub total_connection_count: u32,
+    pub matched_connection_count: u32,
+    pub returned_connection_count: u32,
+    pub connections: Vec<NetworkConnectionEntry>,
+    pub availability_notes: Vec<AvailabilityNote>,
+}
+
+/// Returns `true` when `conn` is a TCP listener (`state == "listen"`) or an unbound UDP socket (`remote_port == None`).
+pub fn connection_is_listening(conn: &NetworkConnectionEntry) -> bool {
+    match conn.protocol {
+        SocketProtocol::Tcp => conn.state == "listen",
+        SocketProtocol::Udp => conn.remote_port.is_none(),
+    }
+}
+
+/// Deterministically filters, sorts, and bounds `network.connections` results across all OSes.
+pub fn filter_sort_and_count_connections(
+    mut connections: Vec<NetworkConnectionEntry>,
+    query: &NetworkConnectionsQuery,
+) -> (Vec<NetworkConnectionEntry>, u32) {
+    if let Some(proto) = query.protocol {
+        connections.retain(|c| c.protocol == proto);
+    }
+    if query.listening_only {
+        connections.retain(connection_is_listening);
+    }
+    if let Some(port) = query.port {
+        connections.retain(|c| c.local_port == port || c.remote_port == Some(port));
+    }
+    if let Some(pid) = query.pid {
+        connections.retain(|c| c.pid == Some(pid));
+    }
+
+    let matched_count = connections.len() as u32;
+    connections.sort_by(|a, b| {
+        let a_listen = connection_is_listening(a);
+        let b_listen = connection_is_listening(b);
+        b_listen
+            .cmp(&a_listen)
+            .then_with(|| a.protocol.cmp(&b.protocol))
+            .then_with(|| a.local_port.cmp(&b.local_port))
+            .then_with(|| a.local_addr.cmp(&b.local_addr))
+            .then_with(|| a.remote_port.cmp(&b.remote_port))
+            .then_with(|| a.remote_addr.cmp(&b.remote_addr))
+            .then_with(|| a.pid.cmp(&b.pid))
+    });
+    connections.truncate(query.limit as usize);
+    (connections, matched_count)
+}
+
 /// Computes a percentage rounded to two decimal places when `total > 0`.
 pub fn compute_usage_percent(used: u64, total: u64) -> Option<f32> {
     if total == 0 {
@@ -648,6 +1057,1076 @@ fn compare_processes(
     };
 
     primary.then_with(|| a.pid.cmp(&b.pid))
+}
+
+// --- Read-Only Crash & Boot Timeline Models (`logs.recent`) ---
+
+/// Minimum severity threshold accepted by `logs.recent`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogSeverityFilter {
+    Critical,
+    #[default]
+    Error,
+    Warning,
+    All,
+}
+
+impl LogSeverityFilter {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Critical => "critical",
+            Self::Error => "error",
+            Self::Warning => "warning",
+            Self::All => "all",
+        }
+    }
+
+    pub fn from_filter_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "critical" => Some(Self::Critical),
+            "error" => Some(Self::Error),
+            "warning" => Some(Self::Warning),
+            "all" => Some(Self::All),
+            _ => None,
+        }
+    }
+
+    pub fn matches_event_severity(self, event_severity: &str) -> bool {
+        let normalized = event_severity.trim().to_ascii_lowercase();
+        match self {
+            Self::Critical => normalized == "critical",
+            Self::Error => matches!(normalized.as_str(), "critical" | "error"),
+            Self::Warning => matches!(normalized.as_str(), "critical" | "error" | "warning"),
+            Self::All => true,
+        }
+    }
+}
+
+/// High-level diagnostic category for a `logs.recent` event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogEventCategory {
+    OsError,
+    BootWarning,
+    CrashDump,
+}
+
+impl LogEventCategory {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OsError => "os_error",
+            Self::BootWarning => "boot_warning",
+            Self::CrashDump => "crash_dump",
+        }
+    }
+}
+
+/// Query options for `logs.recent`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogsRecentQuery {
+    pub limit: u32,
+    pub since_hours: u32,
+    pub severity: LogSeverityFilter,
+    pub include_crash_dumps: bool,
+}
+
+impl Default for LogsRecentQuery {
+    fn default() -> Self {
+        use crate::policy::{DEFAULT_LOGS_RECENT_LIMIT, DEFAULT_LOGS_SINCE_HOURS};
+        Self {
+            limit: DEFAULT_LOGS_RECENT_LIMIT,
+            since_hours: DEFAULT_LOGS_SINCE_HOURS,
+            severity: LogSeverityFilter::Error,
+            include_crash_dumps: true,
+        }
+    }
+}
+
+/// Normalized read-only OS error, boot anomaly, or crash dump metadata entry (`logs.recent`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogEventEntry {
+    pub timestamp_epoch_ms: u64,
+    pub timestamp_iso: String,
+    pub severity: String,
+    pub source: String,
+    pub event_id: Option<String>,
+    pub category: LogEventCategory,
+    pub summary: String,
+    pub details: Option<String>,
+    pub artifact_path: Option<String>,
+}
+
+/// Response payload for `logs.recent`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogsRecentReport {
+    pub sandbox_active: bool,
+    pub since_hours: u32,
+    pub cutoff_epoch_ms: u64,
+    pub severity_filter: LogSeverityFilter,
+    pub include_crash_dumps: bool,
+    pub total_matched_count: u32,
+    pub returned_count: u32,
+    pub events: Vec<LogEventEntry>,
+    pub availability_notes: Vec<AvailabilityNote>,
+}
+
+/// Filters, deduplicates, sorts newest-first, and bounds `LogEventEntry` items deterministically.
+pub fn filter_sort_and_count_log_events(
+    entries: Vec<LogEventEntry>,
+    query: &LogsRecentQuery,
+    cutoff_epoch_ms: u64,
+) -> (Vec<LogEventEntry>, u32) {
+    let mut filtered: Vec<LogEventEntry> = entries
+        .into_iter()
+        .filter(|e| {
+            if e.timestamp_epoch_ms < cutoff_epoch_ms {
+                return false;
+            }
+            if !query.include_crash_dumps && e.category == LogEventCategory::CrashDump {
+                return false;
+            }
+            query.severity.matches_event_severity(&e.severity)
+        })
+        .collect();
+
+    filtered.sort_by(|a, b| {
+        b.timestamp_epoch_ms
+            .cmp(&a.timestamp_epoch_ms)
+            .then_with(|| a.category.as_str().cmp(b.category.as_str()))
+            .then_with(|| a.source.cmp(&b.source))
+            .then_with(|| a.event_id.cmp(&b.event_id))
+            .then_with(|| a.summary.cmp(&b.summary))
+            .then_with(|| a.artifact_path.cmp(&b.artifact_path))
+    });
+
+    filtered.dedup_by(|a, b| {
+        a.timestamp_epoch_ms == b.timestamp_epoch_ms
+            && a.category == b.category
+            && a.source == b.source
+            && a.event_id == b.event_id
+            && a.summary == b.summary
+            && a.artifact_path == b.artifact_path
+    });
+
+    let matched_count = filtered.len() as u32;
+    filtered.truncate(query.limit as usize);
+    (filtered, matched_count)
+}
+
+// --- Developer Bloat Cleanup Profiles & Guarded Reversible Tuning Models ---
+
+/// Pre-scoped developer bloat cleanup profiles routed strictly through `DenyZonePolicy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum BloatProfile {
+    #[serde(rename = "dev-node")]
+    DevNode,
+    #[serde(rename = "dev-rust")]
+    DevRust,
+    #[serde(rename = "dev-python")]
+    DevPython,
+    #[serde(rename = "dev-caches")]
+    DevCaches,
+    #[serde(rename = "dev-all")]
+    DevAll,
+}
+
+impl BloatProfile {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DevNode => "dev-node",
+            Self::DevRust => "dev-rust",
+            Self::DevPython => "dev-python",
+            Self::DevCaches => "dev-caches",
+            Self::DevAll => "dev-all",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "dev-node" => Some(Self::DevNode),
+            "dev-rust" => Some(Self::DevRust),
+            "dev-python" => Some(Self::DevPython),
+            "dev-caches" => Some(Self::DevCaches),
+            "dev-all" => Some(Self::DevAll),
+            _ => None,
+        }
+    }
+
+    /// Returns true if this profile operates inside an explicit validated workspace `root_path`.
+    pub const fn requires_workspace_root(self) -> bool {
+        !matches!(self, Self::DevCaches)
+    }
+
+    /// Returns true if `category` is permitted inside a manifest signed for this bloat profile.
+    pub fn allows_category(self, category: &str) -> bool {
+        match self {
+            Self::DevNode => category == "dev_node",
+            Self::DevRust => category == "dev_rust",
+            Self::DevPython => category == "dev_python",
+            Self::DevCaches => category == "dev_cache",
+            Self::DevAll => matches!(category, "dev_node" | "dev_rust" | "dev_python"),
+        }
+    }
+}
+
+/// Supported reversible tuning lever domains.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TuningLeverKind {
+    PowerPlan,
+}
+
+impl TuningLeverKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PowerPlan => "power_plan",
+        }
+    }
+}
+
+/// Underlying OS or sandbox backend servicing a reversible tuning lever.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TuningBackend {
+    WindowsPowercfg,
+    LinuxPowerProfilesCtl,
+    MacosPmsetReadOnly,
+    Sandbox,
+}
+
+impl TuningBackend {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WindowsPowercfg => "windows_powercfg",
+            Self::LinuxPowerProfilesCtl => "linux_powerprofilesctl",
+            Self::MacosPmsetReadOnly => "macos_pmset_readonly",
+            Self::Sandbox => "sandbox",
+        }
+    }
+}
+
+/// Supported guarded reversible tuning actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TuningAction {
+    Apply,
+    Restore,
+}
+
+impl TuningAction {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Apply => "apply",
+            Self::Restore => "restore",
+        }
+    }
+
+    pub const fn operation_name(self) -> &'static str {
+        match self {
+            Self::Apply => "tuning.apply",
+            Self::Restore => "tuning.restore",
+        }
+    }
+}
+
+/// Discrete allowlisted target value for a reversible tuning lever.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TuningOptionEntry {
+    pub value_id: String,
+    pub label: String,
+    pub is_active: bool,
+}
+
+/// Read-only inspection descriptor of a reversible OS or sandbox tuning lever (`tuning.list`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TuningLeverEntry {
+    pub lever_id: String,
+    pub kind: TuningLeverKind,
+    pub backend: TuningBackend,
+    pub title: String,
+    pub current_value_id: Option<String>,
+    pub current_label: Option<String>,
+    pub options: Vec<TuningOptionEntry>,
+    pub modifiable: bool,
+    pub unmodifiable_reason: Option<String>,
+    pub requires_lock_mode: String,
+    pub state_sha256: String,
+}
+
+/// Response payload for `tuning.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TuningListReport {
+    pub sandbox_active: bool,
+    pub lock_mode: String,
+    pub lock_mode_allows_apply: bool,
+    pub total_count: u32,
+    pub modifiable_count: u32,
+    pub levers: Vec<TuningLeverEntry>,
+    pub availability_notes: Vec<AvailabilityNote>,
+}
+
+/// Query options for `tuning.preview`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TuningPreviewQuery {
+    pub action: TuningAction,
+    pub lever_id: Option<String>,
+    pub target_value_id: Option<String>,
+    pub backup_id: Option<String>,
+    pub ttl_seconds: u64,
+}
+
+/// Response payload for `tuning.preview`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TuningPreviewReport {
+    pub action: TuningAction,
+    pub lock_mode: String,
+    pub lock_mode_allows_apply: bool,
+    pub sandbox_active: bool,
+    pub lever_id: String,
+    pub kind: TuningLeverKind,
+    pub backend: TuningBackend,
+    pub current_value_id: Option<String>,
+    pub current_label: Option<String>,
+    pub proposed_value_id: String,
+    pub proposed_label: String,
+    pub backup_id: Option<String>,
+    pub will_create_backup: bool,
+    pub diff_summary: String,
+    pub approval_token: String,
+    pub token_id: String,
+    pub manifest_sha256: String,
+    pub issued_at_epoch_ms: u64,
+    pub expires_at_epoch_ms: u64,
+}
+
+/// Response payload for `tuning.apply`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TuningApplyReport {
+    pub action: TuningAction,
+    pub lock_mode: String,
+    pub sandbox_active: bool,
+    pub token_id: String,
+    pub manifest_sha256: String,
+    pub lever_id: String,
+    pub kind: TuningLeverKind,
+    pub backend: TuningBackend,
+    pub previous_value_id: Option<String>,
+    pub resulting_value_id: String,
+    pub resulting_label: String,
+    pub backup_id: String,
+    pub backup_path: String,
+    pub backup_verified: bool,
+    pub post_check_verified: bool,
+    pub status: String,
+    pub audit_sequence: u64,
+    pub audit_entry_hash: String,
+}
+
+/// Query options for `tuning.backups`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TuningBackupsQuery {
+    pub limit: u32,
+    pub lever_id: Option<String>,
+}
+
+/// Single verified or flagged tuning backup entry returned by `tuning.backups`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TuningBackupItem {
+    pub backup_id: String,
+    pub created_epoch_ms: u64,
+    pub lever_id: String,
+    pub kind: TuningLeverKind,
+    pub backend: TuningBackend,
+    pub original_value_id: String,
+    pub original_label: String,
+    pub payload_sha256: String,
+    pub snapshot_hmac_sha256: String,
+    pub checksum_valid: bool,
+    pub corrupt_reason: Option<String>,
+}
+
+/// Response payload for `tuning.backups`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TuningBackupsReport {
+    pub backups_dir: String,
+    pub total_backups: u32,
+    pub returned_backups: u32,
+    pub backups: Vec<TuningBackupItem>,
+}
+
+// --- Cross-OS Read-Only Inventory Models (`services.list`, `tasks.list`, `packages.list`) ---
+
+/// Query options for `services.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServicesListQuery {
+    pub scope: Option<String>,
+    pub state: Option<String>,
+    pub start_mode: Option<String>,
+    pub name_contains: Option<String>,
+    pub limit: u32,
+}
+
+impl Default for ServicesListQuery {
+    fn default() -> Self {
+        use crate::policy::DEFAULT_SERVICES_LIMIT;
+        Self {
+            scope: None,
+            state: None,
+            start_mode: None,
+            name_contains: None,
+            limit: DEFAULT_SERVICES_LIMIT,
+        }
+    }
+}
+
+/// Platform-independent read-only OS service descriptor (`services.list`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceEntry {
+    pub service_id: String,
+    pub name: String,
+    pub display_name: Option<String>,
+    pub scope: StartupScope,
+    pub state: String,
+    pub start_mode: String,
+    pub binary_path: Option<String>,
+    pub raw_command: Option<String>,
+    pub account: Option<String>,
+    pub pid: Option<u32>,
+    pub source: String,
+}
+
+/// Response payload for `services.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServicesListReport {
+    pub sandbox_active: bool,
+    pub total_count: u32,
+    pub matched_count: u32,
+    pub returned_count: u32,
+    pub services: Vec<ServiceEntry>,
+    pub availability_notes: Vec<AvailabilityNote>,
+}
+
+/// Filters, sorts deterministically by `(name_lower, service_id)`, and truncates `ServiceEntry` items.
+pub fn filter_sort_and_count_services(
+    entries: Vec<ServiceEntry>,
+    query: &ServicesListQuery,
+) -> (Vec<ServiceEntry>, u32) {
+    let scope_filter = query
+        .scope
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s != "all" && !s.is_empty());
+    let state_filter = query
+        .state
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s != "all" && !s.is_empty());
+    let mode_filter = query
+        .start_mode
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s != "all" && !s.is_empty());
+    let needle = query
+        .name_contains
+        .as_deref()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let mut filtered: Vec<ServiceEntry> = entries
+        .into_iter()
+        .filter(|item| {
+            if let Some(sc) = &scope_filter {
+                if item.scope.as_str() != sc {
+                    return false;
+                }
+            }
+            if let Some(st) = &state_filter {
+                if item.state.to_ascii_lowercase() != *st {
+                    return false;
+                }
+            }
+            if let Some(md) = &mode_filter {
+                if item.start_mode.to_ascii_lowercase() != *md {
+                    return false;
+                }
+            }
+            if let Some(n) = &needle {
+                let name_hit = item.name.to_lowercase().contains(n);
+                let disp_hit = item
+                    .display_name
+                    .as_deref()
+                    .is_some_and(|d| d.to_lowercase().contains(n));
+                if !name_hit && !disp_hit {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+
+    filtered.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.service_id.cmp(&b.service_id))
+    });
+    let matched_count = filtered.len() as u32;
+    filtered.truncate(query.limit as usize);
+    (filtered, matched_count)
+}
+
+/// Query options for `tasks.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TasksListQuery {
+    pub scope: Option<String>,
+    pub state: Option<String>,
+    pub name_contains: Option<String>,
+    pub limit: u32,
+}
+
+impl Default for TasksListQuery {
+    fn default() -> Self {
+        use crate::policy::DEFAULT_TASKS_LIMIT;
+        Self {
+            scope: None,
+            state: None,
+            name_contains: None,
+            limit: DEFAULT_TASKS_LIMIT,
+        }
+    }
+}
+
+/// Platform-independent read-only scheduled job descriptor (`tasks.list`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduledTaskEntry {
+    pub task_id: String,
+    pub name: String,
+    pub scope: StartupScope,
+    pub state: String,
+    pub schedule_summary: Option<String>,
+    pub command: Option<String>,
+    pub target_binary_path: Option<String>,
+    pub location: String,
+    pub run_as: Option<String>,
+    pub source: String,
+}
+
+/// Response payload for `tasks.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TasksListReport {
+    pub sandbox_active: bool,
+    pub total_count: u32,
+    pub matched_count: u32,
+    pub returned_count: u32,
+    pub tasks: Vec<ScheduledTaskEntry>,
+    pub availability_notes: Vec<AvailabilityNote>,
+}
+
+/// Filters, sorts deterministically by `(name_lower, task_id)`, and truncates `ScheduledTaskEntry` items.
+pub fn filter_sort_and_count_tasks(
+    entries: Vec<ScheduledTaskEntry>,
+    query: &TasksListQuery,
+) -> (Vec<ScheduledTaskEntry>, u32) {
+    let scope_filter = query
+        .scope
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s != "all" && !s.is_empty());
+    let state_filter = query
+        .state
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s != "all" && !s.is_empty());
+    let needle = query
+        .name_contains
+        .as_deref()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let mut filtered: Vec<ScheduledTaskEntry> = entries
+        .into_iter()
+        .filter(|item| {
+            if let Some(sc) = &scope_filter {
+                if item.scope.as_str() != sc {
+                    return false;
+                }
+            }
+            if let Some(st) = &state_filter {
+                if item.state.to_ascii_lowercase() != *st {
+                    return false;
+                }
+            }
+            if let Some(n) = &needle {
+                if !item.name.to_lowercase().contains(n) {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+
+    filtered.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.task_id.cmp(&b.task_id))
+    });
+    let matched_count = filtered.len() as u32;
+    filtered.truncate(query.limit as usize);
+    (filtered, matched_count)
+}
+
+/// Query options for `packages.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackagesListQuery {
+    pub source: Option<String>,
+    pub name_contains: Option<String>,
+    pub limit: u32,
+}
+
+impl Default for PackagesListQuery {
+    fn default() -> Self {
+        use crate::policy::DEFAULT_PACKAGES_LIMIT;
+        Self {
+            source: None,
+            name_contains: None,
+            limit: DEFAULT_PACKAGES_LIMIT,
+        }
+    }
+}
+
+/// Platform-independent read-only installed software package descriptor (`packages.list`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstalledPackageEntry {
+    pub package_id: String,
+    pub name: String,
+    pub version: String,
+    pub publisher: Option<String>,
+    pub architecture: Option<String>,
+    pub source: String,
+    pub scope: StartupScope,
+    pub install_location: Option<String>,
+    pub install_date: Option<String>,
+}
+
+/// Response payload for `packages.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackagesListReport {
+    pub sandbox_active: bool,
+    pub total_count: u32,
+    pub matched_count: u32,
+    pub returned_count: u32,
+    pub packages: Vec<InstalledPackageEntry>,
+    pub availability_notes: Vec<AvailabilityNote>,
+}
+
+/// Filters, sorts deterministically by `(name_lower, version, package_id)`, and truncates `InstalledPackageEntry` items.
+pub fn filter_sort_and_count_packages(
+    entries: Vec<InstalledPackageEntry>,
+    query: &PackagesListQuery,
+) -> (Vec<InstalledPackageEntry>, u32) {
+    let source_filter = query
+        .source
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s != "all" && !s.is_empty());
+    let needle = query
+        .name_contains
+        .as_deref()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let mut filtered: Vec<InstalledPackageEntry> = entries
+        .into_iter()
+        .filter(|item| {
+            if let Some(src) = &source_filter {
+                if item.source.to_ascii_lowercase() != *src {
+                    return false;
+                }
+            }
+            if let Some(n) = &needle {
+                if !item.name.to_lowercase().contains(n) {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+
+    filtered.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.version.cmp(&b.version))
+            .then_with(|| a.package_id.cmp(&b.package_id))
+    });
+    let matched_count = filtered.len() as u32;
+    filtered.truncate(query.limit as usize);
+    (filtered, matched_count)
+}
+
+// --- Tier 1 Native AV Posture & Binary Hygiene Models (`security.posture`) ---
+
+/// Query options for `security.posture`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecurityPostureQuery {
+    pub include_hygiene: bool,
+}
+
+impl Default for SecurityPostureQuery {
+    fn default() -> Self {
+        Self {
+            include_hygiene: true,
+        }
+    }
+}
+
+/// Read-only native antivirus / endpoint protection status (`security.posture`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AntivirusPosture {
+    pub provider: Option<String>,
+    pub installed: Option<bool>,
+    pub realtime_protection_enabled: Option<bool>,
+    pub tamper_protection_enabled: Option<bool>,
+    pub engine_version: Option<String>,
+    pub signature_version: Option<String>,
+    pub signatures_updated_epoch_ms: Option<u64>,
+    pub signature_age_hours: Option<u64>,
+}
+
+/// Read-only mandatory access control & platform integrity status (`security.posture`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MacEnforcementPosture {
+    pub framework: Option<String>,
+    pub mode: Option<String>,
+    pub sip_enabled: Option<bool>,
+    pub gatekeeper_enabled: Option<bool>,
+}
+
+/// Read-only full-disk encryption status (`security.posture`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskEncryptionPosture {
+    pub provider: Option<String>,
+    pub status: String,
+    pub protected_volumes: Vec<String>,
+}
+
+impl Default for DiskEncryptionPosture {
+    fn default() -> Self {
+        Self {
+            provider: None,
+            status: "unknown".to_string(),
+            protected_volumes: Vec::new(),
+        }
+    }
+}
+
+/// Read-only host firewall status (`security.posture`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirewallPosture {
+    pub provider: Option<String>,
+    pub status: String,
+    pub profiles: std::collections::BTreeMap<String, bool>,
+}
+
+impl Default for FirewallPosture {
+    fn default() -> Self {
+        Self {
+            provider: None,
+            status: "unknown".to_string(),
+            profiles: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
+/// Read-only pending reboot detection (`security.posture`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RebootPendingPosture {
+    pub reboot_required: Option<bool>,
+    pub reasons: Vec<String>,
+}
+
+/// Summary counts for startup/task binary hygiene inspection (`security.posture`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HygieneSummary {
+    pub inspected_targets: u32,
+    pub anomaly_count: u32,
+}
+
+/// Objective binary hygiene anomaly detected on a startup or scheduled task executable (`security.posture`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HygieneCandidateEntry {
+    pub candidate_id: String,
+    pub origin_kind: String,
+    pub origin_id: String,
+    pub origin_name: String,
+    pub target_path: String,
+    pub anomalies: Vec<String>,
+    pub target_exists: bool,
+    pub is_symlink_or_reparse: bool,
+    pub is_world_writable: bool,
+}
+
+/// Response payload for `security.posture`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecurityPostureReport {
+    pub sandbox_active: bool,
+    pub antivirus: AntivirusPosture,
+    pub mac_enforcement: MacEnforcementPosture,
+    pub disk_encryption: DiskEncryptionPosture,
+    pub firewall: FirewallPosture,
+    pub reboot_pending: RebootPendingPosture,
+    pub hygiene_summary: HygieneSummary,
+    pub hygiene_candidates: Vec<HygieneCandidateEntry>,
+    pub availability_notes: Vec<AvailabilityNote>,
+}
+
+// --- Tier 2 YARA-X & SHA-256 IOC Scanner Models (`security.rules.verify`, `security.scan`) ---
+
+/// Query options for `security.rules.verify` (`rules_dir` accepts a directory OR a single `.yar`/`.yara` file).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RulesVerifyQuery {
+    pub rules_dir: Option<String>,
+}
+
+/// Response payload for `security.rules.verify`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RulesVerifyReport {
+    pub rules_dir: String,
+    pub directory_exists: bool,
+    #[serde(default)]
+    pub target_kind: String,
+    pub valid: bool,
+    pub yara_x_version: String,
+    pub rule_files_checked: u32,
+    pub rules_loaded: u32,
+    pub ioc_hashes_loaded: u32,
+    pub allowlist_hashes_loaded: u32,
+    pub rule_pack_sha256: Option<String>,
+    pub compile_errors: Vec<String>,
+    pub availability_notes: Vec<AvailabilityNote>,
+}
+
+/// Target scope accepted by `security.scan`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanScope {
+    StartupTargets,
+    UserDownloads,
+    HygieneCandidates,
+    ExplicitPaths,
+}
+
+impl ScanScope {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::StartupTargets => "startup_targets",
+            Self::UserDownloads => "user_downloads",
+            Self::HygieneCandidates => "hygiene_candidates",
+            Self::ExplicitPaths => "explicit_paths",
+        }
+    }
+}
+
+/// Query options for `security.scan`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecurityScanQuery {
+    pub scope: ScanScope,
+    pub paths: Option<Vec<String>>,
+    pub rules_dir: Option<String>,
+    pub max_files: u32,
+    pub max_file_bytes: u64,
+    pub per_file_timeout_ms: u64,
+}
+
+impl Default for SecurityScanQuery {
+    fn default() -> Self {
+        use crate::policy::{
+            DEFAULT_SCAN_MAX_FILES, DEFAULT_SCAN_MAX_FILE_BYTES, DEFAULT_SCAN_PER_FILE_TIMEOUT_MS,
+        };
+        Self {
+            scope: ScanScope::StartupTargets,
+            paths: None,
+            rules_dir: None,
+            max_files: DEFAULT_SCAN_MAX_FILES,
+            max_file_bytes: DEFAULT_SCAN_MAX_FILE_BYTES,
+            per_file_timeout_ms: DEFAULT_SCAN_PER_FILE_TIMEOUT_MS,
+        }
+    }
+}
+
+/// Metadata-only YARA-X rule match evidence (never includes raw matched file bytes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatchedYaraRule {
+    pub identifier: String,
+    pub namespace: String,
+    pub tags: Vec<String>,
+    pub match_count: u32,
+    pub match_offsets: Vec<u64>,
+}
+
+/// Matched SHA-256 IOC digest and optional `hashes.txt` label.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatchedIocEntry {
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// Immutable read-only scan finding emitted by `security.scan`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanFinding {
+    pub finding_id: String,
+    pub path: String,
+    pub file_size_bytes: u64,
+    pub modified_epoch_ms: u64,
+    pub content_sha256: String,
+    pub matched_rules: Vec<MatchedYaraRule>,
+    pub matched_iocs: Vec<MatchedIocEntry>,
+}
+
+/// Response payload for `security.scan`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecurityScanReport {
+    pub scope: ScanScope,
+    pub rules_dir: String,
+    pub rule_pack_sha256: Option<String>,
+    pub rules_loaded: u32,
+    pub ioc_hashes_loaded: u32,
+    pub allowlist_hashes_loaded: u32,
+    pub warm_cache_hit: bool,
+    pub scan_status: String,
+    pub files_discovered: u32,
+    pub files_scanned: u32,
+    pub files_allowlisted: u32,
+    pub files_skipped_oversized: u32,
+    pub files_skipped_symlink: u32,
+    pub files_skipped_permission_denied: u32,
+    pub files_timed_out: u32,
+    pub truncated: bool,
+    pub total_bytes_scanned: u64,
+    pub finding_count: u32,
+    pub findings: Vec<ScanFinding>,
+    pub availability_notes: Vec<AvailabilityNote>,
+}
+
+// --- Tier 3 Guarded `.sdq` Quarantine Vault Models (`quarantine.*`) ---
+
+/// Supported guarded `.sdq` quarantine vault actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuarantineAction {
+    Quarantine,
+    Restore,
+    Purge,
+}
+
+impl QuarantineAction {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Quarantine => "quarantine",
+            Self::Restore => "restore",
+            Self::Purge => "purge",
+        }
+    }
+
+    pub const fn operation_name(self) -> &'static str {
+        match self {
+            Self::Quarantine => "quarantine.quarantine",
+            Self::Restore => "quarantine.restore",
+            Self::Purge => "quarantine.purge",
+        }
+    }
+}
+
+/// Query options for `quarantine.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuarantineListQuery {
+    pub limit: u32,
+}
+
+impl Default for QuarantineListQuery {
+    fn default() -> Self {
+        use crate::policy::DEFAULT_QUARANTINE_LIST_LIMIT;
+        Self {
+            limit: DEFAULT_QUARANTINE_LIST_LIMIT,
+        }
+    }
+}
+
+/// Metadata-only `.sdq` quarantine item returned by `quarantine.list` (zero raw payload bytes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuarantineVaultItem {
+    pub quarantine_id: String,
+    pub quarantined_epoch_ms: u64,
+    pub original_path: String,
+    pub file_size_bytes: u64,
+    pub content_sha256: String,
+    pub finding_id: Option<String>,
+    pub vault_path: String,
+    pub hmac_valid: bool,
+    pub payload_valid: bool,
+    pub corrupt_reason: Option<String>,
+}
+
+/// Response payload for `quarantine.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuarantineListReport {
+    pub quarantine_dir: String,
+    pub total_items: u32,
+    pub returned_items: u32,
+    pub items: Vec<QuarantineVaultItem>,
+}
+
+/// Query options for `quarantine.preview`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuarantinePreviewQuery {
+    pub action: QuarantineAction,
+    pub path: Option<String>,
+    pub finding_id: Option<String>,
+    pub expected_sha256: Option<String>,
+    pub quarantine_id: Option<String>,
+    pub ttl_seconds: u64,
+}
+
+/// Response payload for `quarantine.preview`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuarantinePreviewReport {
+    pub action: QuarantineAction,
+    pub lock_mode: String,
+    pub lock_mode_allows_apply: bool,
+    pub quarantine_id: Option<String>,
+    pub target_path: String,
+    pub file_size_bytes: u64,
+    pub content_sha256: String,
+    pub finding_id: Option<String>,
+    pub diff_summary: String,
+    pub approval_token: String,
+    pub token_id: String,
+    pub manifest_sha256: String,
+    pub issued_at_epoch_ms: u64,
+    pub expires_at_epoch_ms: u64,
+}
+
+/// Response payload for `quarantine.apply`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuarantineApplyReport {
+    pub action: QuarantineAction,
+    pub lock_mode: String,
+    pub token_id: String,
+    pub manifest_sha256: String,
+    pub quarantine_id: String,
+    pub original_path: String,
+    pub vault_path: String,
+    pub content_sha256: String,
+    pub file_size_bytes: u64,
+    pub finding_id: Option<String>,
+    pub vault_verified: bool,
+    pub post_check_verified: bool,
+    pub status: String,
+    pub audit_sequence: u64,
+    pub audit_entry_hash: String,
 }
 
 #[cfg(test)]
@@ -781,5 +2260,142 @@ mod tests {
         };
 
         assert!(report.disks.is_empty());
+    }
+
+    #[test]
+    fn filters_connections_uniformly_for_tcp_listen_and_unbound_udp() {
+        let entries = vec![
+            NetworkConnectionEntry {
+                protocol: SocketProtocol::Tcp,
+                ip_version: 4,
+                local_addr: "127.0.0.1".to_string(),
+                local_port: 8080,
+                remote_addr: None,
+                remote_port: None,
+                state: "listen".to_string(),
+                pid: Some(100),
+                process_name: Some("web".to_string()),
+            },
+            NetworkConnectionEntry {
+                protocol: SocketProtocol::Tcp,
+                ip_version: 4,
+                local_addr: "127.0.0.1".to_string(),
+                local_port: 51234,
+                remote_addr: Some("127.0.0.1".to_string()),
+                remote_port: Some(8080),
+                state: "established".to_string(),
+                pid: Some(101),
+                process_name: Some("client".to_string()),
+            },
+            NetworkConnectionEntry {
+                protocol: SocketProtocol::Udp,
+                ip_version: 4,
+                local_addr: "0.0.0.0".to_string(),
+                local_port: 5353,
+                remote_addr: None,
+                remote_port: None,
+                state: "unconnected".to_string(),
+                pid: Some(102),
+                process_name: Some("mdns".to_string()),
+            },
+            NetworkConnectionEntry {
+                protocol: SocketProtocol::Udp,
+                ip_version: 4,
+                local_addr: "192.168.1.10".to_string(),
+                local_port: 55000,
+                remote_addr: Some("1.1.1.1".to_string()),
+                remote_port: Some(53),
+                state: "connected".to_string(),
+                pid: Some(103),
+                process_name: Some("resolver".to_string()),
+            },
+        ];
+
+        let listen_q = NetworkConnectionsQuery {
+            listening_only: true,
+            ..NetworkConnectionsQuery::default()
+        };
+        let (listening, matched) = filter_sort_and_count_connections(entries.clone(), &listen_q);
+        assert_eq!(matched, 2);
+        assert_eq!(listening.len(), 2);
+        assert_eq!(listening[0].local_port, 8080);
+        assert_eq!(listening[1].local_port, 5353);
+
+        let port_q = NetworkConnectionsQuery {
+            port: Some(8080),
+            ..NetworkConnectionsQuery::default()
+        };
+        let (by_port, matched_port) = filter_sort_and_count_connections(entries, &port_q);
+        assert_eq!(matched_port, 2);
+        assert_eq!(by_port[0].state, "listen");
+        assert_eq!(by_port[1].state, "established");
+    }
+
+    #[test]
+    fn filters_and_sorts_log_events_by_cutoff_severity_and_crash_dump_toggle() {
+        let entries = vec![
+            LogEventEntry {
+                timestamp_epoch_ms: 2000,
+                timestamp_iso: "1970-01-01T00:00:02.000Z".to_string(),
+                severity: "warning".to_string(),
+                source: "Kernel-Power".to_string(),
+                event_id: Some("41".to_string()),
+                category: LogEventCategory::BootWarning,
+                summary: "Boot warning".to_string(),
+                details: None,
+                artifact_path: None,
+            },
+            LogEventEntry {
+                timestamp_epoch_ms: 3000,
+                timestamp_iso: "1970-01-01T00:00:03.000Z".to_string(),
+                severity: "critical".to_string(),
+                source: "crash_dump".to_string(),
+                event_id: None,
+                category: LogEventCategory::CrashDump,
+                summary: "Crash dump app.dmp".to_string(),
+                details: None,
+                artifact_path: Some("/tmp/app.dmp".to_string()),
+            },
+            LogEventEntry {
+                timestamp_epoch_ms: 2500,
+                timestamp_iso: "1970-01-01T00:00:02.500Z".to_string(),
+                severity: "error".to_string(),
+                source: "Application Error".to_string(),
+                event_id: Some("1000".to_string()),
+                category: LogEventCategory::OsError,
+                summary: "App fault".to_string(),
+                details: None,
+                artifact_path: None,
+            },
+            LogEventEntry {
+                timestamp_epoch_ms: 500,
+                timestamp_iso: "1970-01-01T00:00:00.500Z".to_string(),
+                severity: "critical".to_string(),
+                source: "Old".to_string(),
+                event_id: None,
+                category: LogEventCategory::OsError,
+                summary: "Expired event".to_string(),
+                details: None,
+                artifact_path: None,
+            },
+        ];
+
+        let default_q = LogsRecentQuery::default();
+        let (err_events, err_matched) =
+            filter_sort_and_count_log_events(entries.clone(), &default_q, 1000);
+        assert_eq!(err_matched, 2);
+        assert_eq!(err_events[0].timestamp_epoch_ms, 3000);
+        assert_eq!(err_events[1].timestamp_epoch_ms, 2500);
+
+        let no_dumps_q = LogsRecentQuery {
+            include_crash_dumps: false,
+            severity: LogSeverityFilter::Warning,
+            ..LogsRecentQuery::default()
+        };
+        let (warn_events, warn_matched) =
+            filter_sort_and_count_log_events(entries, &no_dumps_q, 1000);
+        assert_eq!(warn_matched, 2);
+        assert_eq!(warn_events[0].timestamp_epoch_ms, 2500);
+        assert_eq!(warn_events[1].timestamp_epoch_ms, 2000);
     }
 }

@@ -55,6 +55,7 @@ pub enum ProtocolErrorCode {
     InvalidArguments,
     ProviderError,
     InternalError,
+    UnsupportedFeature,
     // Phase 2 + Phase 3 Policy Denied (Exit 8)
     LockModeBlocked,
     PolicyDenied,
@@ -83,7 +84,9 @@ impl ProtocolErrorCode {
             Self::UnsupportedProtocolVersion => ExitCode::UnsupportedVersion,
             Self::UnknownCommand => ExitCode::UnknownCommand,
             Self::InvalidArguments => ExitCode::InvalidArguments,
-            Self::ProviderError | Self::InternalError => ExitCode::ExecutionError,
+            Self::ProviderError | Self::InternalError | Self::UnsupportedFeature => {
+                ExitCode::ExecutionError
+            }
             Self::LockModeBlocked
             | Self::PolicyDenied
             | Self::DenyZoneViolation

@@ -23,7 +23,21 @@ from sysdoc.protocol import (
     AuditVerifyData,
     CapabilitiesData,
     GuardStatusData,
+    HardwareInventoryData,
+    HardwarePowerStateData,
+    HardwareSensorsData,
+    LogsRecentData,
+    NetworkConnectionsData,
+    NetworkInterfacesData,
+    PackagesListData,
+    QuarantineApplyData,
+    QuarantineListData,
+    QuarantinePreviewData,
     ResponseEnvelope,
+    RulesVerifyData,
+    SecurityPostureData,
+    SecurityScanData,
+    ServicesListData,
     SessionShutdownData,
     StartupApplyData,
     StartupBackupsData,
@@ -32,8 +46,14 @@ from sysdoc.protocol import (
     StorageAnalyzeData,
     StorageApplyData,
     StoragePreviewData,
+    StorageTreeData,
     SystemInfoData,
     SystemProcessesData,
+    TasksListData,
+    TuningApplyData,
+    TuningBackupsData,
+    TuningListData,
+    TuningPreviewData,
 )
 
 LOGGER = logging.getLogger(__name__)
@@ -64,6 +84,7 @@ ERROR_CODE_TO_EXIT_CODE: dict[str, ExitCode] = {
     "INVALID_ARGUMENTS": ExitCode.INVALID_ARGUMENTS,
     "PROVIDER_ERROR": ExitCode.EXECUTION_ERROR,
     "INTERNAL_ERROR": ExitCode.EXECUTION_ERROR,
+    "UNSUPPORTED_FEATURE": ExitCode.EXECUTION_ERROR,
     "LOCK_MODE_BLOCKED": ExitCode.POLICY_DENIED,
     "POLICY_DENIED": ExitCode.POLICY_DENIED,
     "DENY_ZONE_VIOLATION": ExitCode.POLICY_DENIED,
@@ -315,8 +336,9 @@ class _TypedCommandsMixin:
         max_depth: int = 4,
         top_n: int = 20,
         max_entries: int = 200_000,
+        profile: str | None = None,
     ) -> StorageAnalyzeData:
-        """Run a read-only bounded storage usage analysis."""
+        """Run a read-only bounded storage usage or developer bloat profile analysis."""
         args: dict[str, Any] = {
             "max_depth": max_depth,
             "top_n": top_n,
@@ -324,6 +346,8 @@ class _TypedCommandsMixin:
         }
         if path is not None:
             args["path"] = path
+        if profile is not None:
+            args["profile"] = profile
         resp = self.call("storage.analyze", args)
         assert resp.data is not None
         return StorageAnalyzeData.from_dict(resp.data)
@@ -335,8 +359,10 @@ class _TypedCommandsMixin:
         min_age_seconds: int = 3600,
         max_candidates: int = 5000,
         ttl_seconds: int = 300,
+        profile: str | None = None,
+        root_path: str | None = None,
     ) -> StoragePreviewData:
-        """Discover eligible allowlisted temp/cache files and mint a signed approval token."""
+        """Discover eligible allowlisted temp/cache or bloat files and mint an approval token."""
         args: dict[str, Any] = {
             "min_age_seconds": min_age_seconds,
             "max_candidates": max_candidates,
@@ -344,6 +370,10 @@ class _TypedCommandsMixin:
         }
         if categories:
             args["categories"] = categories
+        if profile is not None:
+            args["profile"] = profile
+        if root_path is not None:
+            args["root_path"] = root_path
         resp = self.call("storage.preview", args)
         assert resp.data is not None
         return StoragePreviewData.from_dict(resp.data)
@@ -439,6 +469,324 @@ class _TypedCommandsMixin:
         resp = self.call("startup.backups", args)
         assert resp.data is not None
         return StartupBackupsData.from_dict(resp.data)
+
+    # --- Phase 5A Read-Only Hardware, Storage Tree & Network Commands ---
+
+    def get_hardware_inventory(self) -> HardwareInventoryData:
+        """Query unprivileged CPU, RAM, motherboard/BIOS, GPU, and storage device inventory."""
+        resp = self.call("hardware.inventory", {})
+        assert resp.data is not None
+        return HardwareInventoryData.from_dict(resp.data)
+
+    def get_hardware_sensors(self) -> HardwareSensorsData:
+        """Query unprivileged user-space temperature and fan sensor readings."""
+        resp = self.call("hardware.sensors", {})
+        assert resp.data is not None
+        return HardwareSensorsData.from_dict(resp.data)
+
+    def get_hardware_power_state(self) -> HardwarePowerStateData:
+        """Query AC/battery power source, active OS power plan, battery health, and wake events."""
+        resp = self.call("hardware.power_state", {})
+        assert resp.data is not None
+        return HardwarePowerStateData.from_dict(resp.data)
+
+    def get_storage_tree(
+        self,
+        *,
+        path: str | None = None,
+        max_depth: int = 4,
+        top_dirs: int = 20,
+        top_files: int = 20,
+        max_entries: int = 200_000,
+        find_duplicates: bool = False,
+        min_duplicate_bytes: int = 1_048_576,
+        max_duplicate_groups: int = 50,
+    ) -> StorageTreeData:
+        """Run a read-only bounded directory tree scan with opt-in 3-stage duplicate detection."""
+        args: dict[str, Any] = {
+            "max_depth": max_depth,
+            "top_dirs": top_dirs,
+            "top_files": top_files,
+            "max_entries": max_entries,
+            "find_duplicates": find_duplicates,
+            "min_duplicate_bytes": min_duplicate_bytes,
+            "max_duplicate_groups": max_duplicate_groups,
+        }
+        if path is not None:
+            args["path"] = path
+        resp = self.call("storage.tree", args)
+        assert resp.data is not None
+        return StorageTreeData.from_dict(resp.data)
+
+    def get_network_interfaces(self) -> NetworkInterfacesData:
+        """Query network interfaces, counters, DNS/gateway hints, and warm throughput deltas."""
+        resp = self.call("network.interfaces", {})
+        assert resp.data is not None
+        return NetworkInterfacesData.from_dict(resp.data)
+
+    def get_network_connections(
+        self,
+        *,
+        protocol: str | None = None,
+        listening_only: bool = False,
+        port: int | None = None,
+        pid: int | None = None,
+        limit: int = 100,
+    ) -> NetworkConnectionsData:
+        """Query unprivileged active TCP/UDP sockets, listeners, and accessible owning PIDs."""
+        args: dict[str, Any] = {
+            "listening_only": listening_only,
+            "limit": limit,
+        }
+        if protocol is not None:
+            args["protocol"] = protocol
+        if port is not None:
+            args["port"] = port
+        if pid is not None:
+            args["pid"] = pid
+        resp = self.call("network.connections", args)
+        assert resp.data is not None
+        return NetworkConnectionsData.from_dict(resp.data)
+
+    def get_logs_recent(
+        self,
+        *,
+        limit: int = 50,
+        since_hours: int = 24,
+        severity: str = "error",
+        include_crash_dumps: bool = True,
+    ) -> LogsRecentData:
+        """Query bounded recent unprivileged OS error/boot events and user crash dump metadata."""
+        resp = self.call(
+            "logs.recent",
+            {
+                "limit": limit,
+                "since_hours": since_hours,
+                "severity": severity,
+                "include_crash_dumps": include_crash_dumps,
+            },
+        )
+        assert resp.data is not None
+        return LogsRecentData.from_dict(resp.data)
+
+    # --- Guarded Reversible Tuning Commands ---
+
+    def list_tuning(self) -> TuningListData:
+        """Discover reversible unprivileged OS or sandbox tuning levers read-only."""
+        resp = self.call("tuning.list", {})
+        assert resp.data is not None
+        return TuningListData.from_dict(resp.data)
+
+    def preview_tuning(
+        self,
+        *,
+        action: str,
+        lever_id: str | None = None,
+        target_value_id: str | None = None,
+        backup_id: str | None = None,
+        ttl_seconds: int = 300,
+    ) -> TuningPreviewData:
+        """Preview a reversible tuning mutation (`apply` or `restore`) and mint an `sd2.` token."""
+        args: dict[str, Any] = {
+            "action": action,
+            "ttl_seconds": ttl_seconds,
+        }
+        if lever_id is not None:
+            args["lever_id"] = lever_id
+        if target_value_id is not None:
+            args["target_value_id"] = target_value_id
+        if backup_id is not None:
+            args["backup_id"] = backup_id
+        resp = self.call("tuning.preview", args)
+        assert resp.data is not None
+        return TuningPreviewData.from_dict(resp.data)
+
+    def apply_tuning(
+        self,
+        *,
+        approval_token: str,
+        manifest_sha256: str,
+        confirm: bool = True,
+    ) -> TuningApplyData:
+        """Apply a signed reversible tuning mutation token (requires ElevatedMaintenance)."""
+        resp = self.call(
+            "tuning.apply",
+            {
+                "approval_token": approval_token,
+                "manifest_sha256": manifest_sha256,
+                "confirm": confirm,
+            },
+        )
+        assert resp.data is not None
+        return TuningApplyData.from_dict(resp.data)
+
+    def list_tuning_backups(
+        self,
+        *,
+        limit: int = 50,
+        lever_id: str | None = None,
+    ) -> TuningBackupsData:
+        """List authenticated reversible tuning backup snapshots with HMAC/SHA-256 verification."""
+        args: dict[str, Any] = {"limit": limit}
+        if lever_id is not None:
+            args["lever_id"] = lever_id
+        resp = self.call("tuning.backups", args)
+        assert resp.data is not None
+        return TuningBackupsData.from_dict(resp.data)
+
+    # --- Cross-OS Inventory, Security Posture, YARA-X Scanner & Quarantine Commands ---
+
+    def list_services(
+        self,
+        *,
+        scope: str | None = None,
+        state: str | None = None,
+        start_mode: str | None = None,
+        name_contains: str | None = None,
+        limit: int = 200,
+    ) -> ServicesListData:
+        """Discover OS services read-only without mutating service configuration."""
+        args: dict[str, Any] = {"limit": limit}
+        if scope is not None:
+            args["scope"] = scope
+        if state is not None:
+            args["state"] = state
+        if start_mode is not None:
+            args["start_mode"] = start_mode
+        if name_contains is not None:
+            args["name_contains"] = name_contains
+        resp = self.call("services.list", args)
+        assert resp.data is not None
+        return ServicesListData.from_dict(resp.data)
+
+    def list_tasks(
+        self,
+        *,
+        scope: str | None = None,
+        state: str | None = None,
+        name_contains: str | None = None,
+        limit: int = 200,
+    ) -> TasksListData:
+        """Discover OS scheduled tasks, timers, and cron jobs read-only."""
+        args: dict[str, Any] = {"limit": limit}
+        if scope is not None:
+            args["scope"] = scope
+        if state is not None:
+            args["state"] = state
+        if name_contains is not None:
+            args["name_contains"] = name_contains
+        resp = self.call("tasks.list", args)
+        assert resp.data is not None
+        return TasksListData.from_dict(resp.data)
+
+    def list_packages(
+        self,
+        *,
+        source: str | None = None,
+        name_contains: str | None = None,
+        limit: int = 500,
+    ) -> PackagesListData:
+        """Discover installed software packages read-only."""
+        args: dict[str, Any] = {"limit": limit}
+        if source is not None:
+            args["source"] = source
+        if name_contains is not None:
+            args["name_contains"] = name_contains
+        resp = self.call("packages.list", args)
+        assert resp.data is not None
+        return PackagesListData.from_dict(resp.data)
+
+    def get_security_posture(self, *, include_hygiene: bool = True) -> SecurityPostureData:
+        """Inspect Tier 1 OS defense posture and startup/task binary hygiene anomalies."""
+        resp = self.call("security.posture", {"include_hygiene": include_hygiene})
+        assert resp.data is not None
+        return SecurityPostureData.from_dict(resp.data)
+
+    def verify_security_rules(self, *, rules_dir: str | None = None) -> RulesVerifyData:
+        """Verify and compile a YARA-X rule pack directory or standalone `.yar`/`.yara` file."""
+        args: dict[str, Any] = {}
+        if rules_dir is not None:
+            args["rules_dir"] = rules_dir
+        resp = self.call("security.rules.verify", args)
+        assert resp.data is not None
+        return RulesVerifyData.from_dict(resp.data)
+
+    def run_security_scan(
+        self,
+        *,
+        scope: str,
+        paths: list[str] | None = None,
+        rules_dir: str | None = None,
+        max_files: int = 2500,
+        max_file_bytes: int = 33_554_432,
+        per_file_timeout_ms: int = 2000,
+    ) -> SecurityScanData:
+        """Execute a bounded read-only YARA-X and SHA-256 IOC scan."""
+        args: dict[str, Any] = {
+            "scope": scope,
+            "max_files": max_files,
+            "max_file_bytes": max_file_bytes,
+            "per_file_timeout_ms": per_file_timeout_ms,
+        }
+        if paths is not None:
+            args["paths"] = paths
+        if rules_dir is not None:
+            args["rules_dir"] = rules_dir
+        resp = self.call("security.scan", args)
+        assert resp.data is not None
+        return SecurityScanData.from_dict(resp.data)
+
+    def list_quarantine(self, *, limit: int = 50) -> QuarantineListData:
+        """List `.sdq` quarantine vault metadata with live HMAC + payload verification."""
+        resp = self.call("quarantine.list", {"limit": limit})
+        assert resp.data is not None
+        return QuarantineListData.from_dict(resp.data)
+
+    def preview_quarantine(
+        self,
+        *,
+        action: str,
+        path: str | None = None,
+        finding_id: str | None = None,
+        expected_sha256: str | None = None,
+        quarantine_id: str | None = None,
+        ttl_seconds: int = 300,
+    ) -> QuarantinePreviewData:
+        """Preview a `.sdq` quarantine, restore, or purge operation and mint an `sd2.` token."""
+        args: dict[str, Any] = {
+            "action": action,
+            "ttl_seconds": ttl_seconds,
+        }
+        if path is not None:
+            args["path"] = path
+        if finding_id is not None:
+            args["finding_id"] = finding_id
+        if expected_sha256 is not None:
+            args["expected_sha256"] = expected_sha256
+        if quarantine_id is not None:
+            args["quarantine_id"] = quarantine_id
+        resp = self.call("quarantine.preview", args)
+        assert resp.data is not None
+        return QuarantinePreviewData.from_dict(resp.data)
+
+    def apply_quarantine(
+        self,
+        *,
+        approval_token: str,
+        manifest_sha256: str,
+        confirm: bool = True,
+    ) -> QuarantineApplyData:
+        """Apply a signed `.sdq` quarantine vault token (requires ElevatedMaintenance)."""
+        resp = self.call(
+            "quarantine.apply",
+            {
+                "approval_token": approval_token,
+                "manifest_sha256": manifest_sha256,
+                "confirm": confirm,
+            },
+        )
+        assert resp.data is not None
+        return QuarantineApplyData.from_dict(resp.data)
 
 
 class EngineClient(_TypedCommandsMixin):

@@ -51,6 +51,12 @@ pub enum GuardError {
 
 impl From<GuardError> for sysdoc_core::CoreError {
     fn from(err: GuardError) -> Self {
-        Self::ProviderFailure(err.to_string())
+        match err {
+            GuardError::DenyZoneViolation(m)
+            | GuardError::UnsafeTarget(m)
+            | GuardError::PolicyDenied(m)
+            | GuardError::LockModeBlocked(m) => Self::UnsafePath(m),
+            other => Self::ProviderFailure(other.to_string()),
+        }
     }
 }

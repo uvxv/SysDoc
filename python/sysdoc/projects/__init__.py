@@ -1,4 +1,4 @@
-"""SysDoc Phase 4 — Developer Environment Manager (Python Layer)."""
+"""SysDoc Developer Environment Manager (`sysdoc.projects` standard-library Python layer)."""
 
 from __future__ import annotations
 

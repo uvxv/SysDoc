@@ -1,4 +1,5 @@
 //! Strict Protocol v1 request parsing and validation.
+#![allow(clippy::result_large_err)]
 
 use std::collections::BTreeSet;
 
@@ -6,18 +7,29 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::commands::{
-    AuditListArgs, AuditVerifyArgs, CapabilitiesArgs, GuardStatusArgs, SessionShutdownArgs,
-    StartupApplyArgs, StartupBackupsArgs, StartupListArgs, StartupPreviewArgs, StorageAnalyzeArgs,
-    StorageApplyArgs, StoragePreviewArgs, SystemInfoArgs, SystemProcessesArgs, ValidatedCommand,
-    ValidatedRequest, ALL_SUPPORTED_COMMANDS,
+    AuditListArgs, AuditVerifyArgs, CapabilitiesArgs, GuardStatusArgs, HardwareInventoryArgs,
+    HardwarePowerStateArgs, HardwareSensorsArgs, LogsRecentArgs, NetworkConnectionsArgs,
+    NetworkInterfacesArgs, PackagesListArgs, QuarantineApplyArgs, QuarantineListArgs,
+    QuarantinePreviewArgs, SecurityPostureArgs, SecurityRulesVerifyArgs, SecurityScanArgs,
+    ServicesListArgs, SessionShutdownArgs, StartupApplyArgs, StartupBackupsArgs, StartupListArgs,
+    StartupPreviewArgs, StorageAnalyzeArgs, StorageApplyArgs, StoragePreviewArgs, StorageTreeArgs,
+    SystemInfoArgs, SystemProcessesArgs, TasksListArgs, TuningApplyArgs, TuningBackupsArgs,
+    TuningListArgs, TuningPreviewArgs, ValidatedCommand, ValidatedRequest, ALL_SUPPORTED_COMMANDS,
 };
 use crate::envelope::{MAX_REQUEST_BYTES, MAX_REQUEST_ID_CHARS, PROTOCOL_VERSION};
 use crate::exit_codes::ProtocolErrorCode;
 use sysdoc_core::{
-    validate_audit_list_limit, validate_process_query, validate_startup_backups_query,
-    validate_startup_preview_query, validate_storage_analyze_query, validate_storage_preview_query,
-    ProcessQuery, StartupBackupsQuery, StartupListQuery, StartupPreviewQuery, StartupScope,
-    StartupState, StorageAnalyzeQuery, StoragePreviewQuery,
+    validate_audit_list_limit, validate_logs_recent_query, validate_network_connections_query,
+    validate_packages_list_query, validate_process_query, validate_quarantine_list_query,
+    validate_quarantine_preview_query, validate_rules_verify_query, validate_security_scan_query,
+    validate_services_list_query, validate_startup_backups_query, validate_startup_preview_query,
+    validate_storage_analyze_query, validate_storage_preview_query, validate_storage_tree_query,
+    validate_tasks_list_query, validate_tuning_backups_query, validate_tuning_preview_query,
+    LogSeverityFilter, LogsRecentQuery, NetworkConnectionsQuery, PackagesListQuery, ProcessQuery,
+    QuarantineListQuery, QuarantinePreviewQuery, RulesVerifyQuery, SecurityPostureQuery,
+    SecurityScanQuery, ServicesListQuery, SocketProtocol, StartupBackupsQuery, StartupListQuery,
+    StartupPreviewQuery, StartupScope, StartupState, StorageAnalyzeQuery, StoragePreviewQuery,
+    StorageTreeQuery, TasksListQuery, TuningBackupsQuery, TuningPreviewQuery,
 };
 
 /// Structured validation failure preserving best-effort `request_id` correlation.
@@ -386,6 +398,211 @@ fn validate_command_and_args(
                 .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
             Ok(ValidatedCommand::StartupBackups(query))
         }
+        "storage.tree" => {
+            let parsed: StorageTreeArgs = serde_json::from_value(args_value)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            let query: StorageTreeQuery = parsed.into();
+            validate_storage_tree_query(&query)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            Ok(ValidatedCommand::StorageTree(query))
+        }
+        "hardware.inventory" => {
+            let parsed: HardwareInventoryArgs = serde_json::from_value(args_value)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            Ok(ValidatedCommand::HardwareInventory(parsed))
+        }
+        "hardware.sensors" => {
+            let parsed: HardwareSensorsArgs = serde_json::from_value(args_value)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            Ok(ValidatedCommand::HardwareSensors(parsed))
+        }
+        "hardware.power_state" => {
+            let parsed: HardwarePowerStateArgs = serde_json::from_value(args_value)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            Ok(ValidatedCommand::HardwarePowerState(parsed))
+        }
+        "network.interfaces" => {
+            let parsed: NetworkInterfacesArgs = serde_json::from_value(args_value)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            Ok(ValidatedCommand::NetworkInterfaces(parsed))
+        }
+        "network.connections" => {
+            let parsed: NetworkConnectionsArgs = serde_json::from_value(args_value)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            let protocol = match parsed
+                .protocol
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+            {
+                None => None,
+                Some(s) if s == "all" => None,
+                Some(s) if s == "tcp" => Some(SocketProtocol::Tcp),
+                Some(s) if s == "udp" => Some(SocketProtocol::Udp),
+                Some(other) => {
+                    return Err(invalid_args_err(
+                        command_name,
+                        request_id,
+                        format!("protocol must be 'tcp', 'udp', or 'all', got '{other}'"),
+                    ));
+                }
+            };
+            let query = NetworkConnectionsQuery {
+                protocol,
+                listening_only: parsed.listening_only,
+                port: parsed.port,
+                pid: parsed.pid,
+                limit: parsed.limit,
+            };
+            validate_network_connections_query(&query)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            Ok(ValidatedCommand::NetworkConnections(query))
+        }
+        "logs.recent" => {
+            let parsed: LogsRecentArgs = serde_json::from_value(args_value)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            let severity = match parsed.severity.as_deref() {
+                None => LogSeverityFilter::Error,
+                Some(raw) => LogSeverityFilter::from_filter_str(raw).ok_or_else(|| {
+                    invalid_args_err(
+                        command_name,
+                        request_id,
+                        format!(
+                            "severity must be 'critical', 'error', 'warning', or 'all', got '{raw}'"
+                        ),
+                    )
+                })?,
+            };
+            let query = LogsRecentQuery {
+                limit: parsed.limit,
+                since_hours: parsed.since_hours,
+                severity,
+                include_crash_dumps: parsed.include_crash_dumps,
+            };
+            validate_logs_recent_query(&query)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            Ok(ValidatedCommand::LogsRecent(query))
+        }
+        "tuning.list" => {
+            let parsed: TuningListArgs = serde_json::from_value(args_value)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            Ok(ValidatedCommand::TuningList(parsed))
+        }
+        "tuning.preview" => {
+            let parsed: TuningPreviewArgs = serde_json::from_value(args_value)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            let query: TuningPreviewQuery = parsed.into();
+            validate_tuning_preview_query(&query)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            Ok(ValidatedCommand::TuningPreview(query))
+        }
+        "tuning.apply" => {
+            let parsed: TuningApplyArgs = serde_json::from_value(args_value)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            if parsed.approval_token.trim().is_empty() {
+                return Err(invalid_args_err(
+                    command_name,
+                    request_id,
+                    "approval_token must be non-empty".to_string(),
+                ));
+            }
+            if parsed.manifest_sha256.trim().is_empty() {
+                return Err(invalid_args_err(
+                    command_name,
+                    request_id,
+                    "manifest_sha256 must be non-empty".to_string(),
+                ));
+            }
+            Ok(ValidatedCommand::TuningApply(parsed))
+        }
+        "tuning.backups" => {
+            let parsed: TuningBackupsArgs = serde_json::from_value(args_value)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            let query: TuningBackupsQuery = parsed.into();
+            validate_tuning_backups_query(&query)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            Ok(ValidatedCommand::TuningBackups(query))
+        }
+        "services.list" => {
+            let parsed: ServicesListArgs = serde_json::from_value(args_value)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            let query: ServicesListQuery = parsed.into();
+            validate_services_list_query(&query)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            Ok(ValidatedCommand::ServicesList(query))
+        }
+        "tasks.list" => {
+            let parsed: TasksListArgs = serde_json::from_value(args_value)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            let query: TasksListQuery = parsed.into();
+            validate_tasks_list_query(&query)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            Ok(ValidatedCommand::TasksList(query))
+        }
+        "packages.list" => {
+            let parsed: PackagesListArgs = serde_json::from_value(args_value)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            let query: PackagesListQuery = parsed.into();
+            validate_packages_list_query(&query)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            Ok(ValidatedCommand::PackagesList(query))
+        }
+        "security.posture" => {
+            let parsed: SecurityPostureArgs = serde_json::from_value(args_value)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            let query: SecurityPostureQuery = parsed.into();
+            Ok(ValidatedCommand::SecurityPosture(query))
+        }
+        "security.rules.verify" => {
+            let parsed: SecurityRulesVerifyArgs = serde_json::from_value(args_value)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            let query: RulesVerifyQuery = parsed.into();
+            validate_rules_verify_query(&query)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            Ok(ValidatedCommand::SecurityRulesVerify(query))
+        }
+        "security.scan" => {
+            let parsed: SecurityScanArgs = serde_json::from_value(args_value)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            let query: SecurityScanQuery = parsed.into();
+            validate_security_scan_query(&query)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            Ok(ValidatedCommand::SecurityScan(query))
+        }
+        "quarantine.list" => {
+            let parsed: QuarantineListArgs = serde_json::from_value(args_value)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            let query: QuarantineListQuery = parsed.into();
+            validate_quarantine_list_query(&query)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            Ok(ValidatedCommand::QuarantineList(query))
+        }
+        "quarantine.preview" => {
+            let parsed: QuarantinePreviewArgs = serde_json::from_value(args_value)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            let query: QuarantinePreviewQuery = parsed.into();
+            validate_quarantine_preview_query(&query)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            Ok(ValidatedCommand::QuarantinePreview(query))
+        }
+        "quarantine.apply" => {
+            let parsed: QuarantineApplyArgs = serde_json::from_value(args_value)
+                .map_err(|err| invalid_args_err(command_name, request_id, err.to_string()))?;
+            if parsed.approval_token.trim().is_empty() {
+                return Err(invalid_args_err(
+                    command_name,
+                    request_id,
+                    "approval_token must be non-empty".to_string(),
+                ));
+            }
+            if parsed.manifest_sha256.trim().is_empty() {
+                return Err(invalid_args_err(
+                    command_name,
+                    request_id,
+                    "manifest_sha256 must be non-empty".to_string(),
+                ));
+            }
+            Ok(ValidatedCommand::QuarantineApply(parsed))
+        }
         unknown => Err(ValidationError::new(
             ProtocolErrorCode::UnknownCommand,
             format!("Unknown protocol command '{unknown}'"),
@@ -570,5 +787,196 @@ mod tests {
             ProtocolErrorCode::PolicyDenied.exit_code(),
             ExitCode::PolicyDenied
         );
+    }
+
+    #[test]
+    fn validates_phase5a_telemetry_tree_and_network_commands() {
+        assert_eq!(ALL_SUPPORTED_COMMANDS.len(), 34);
+
+        for cmd in [
+            "hardware.inventory",
+            "hardware.sensors",
+            "hardware.power_state",
+            "network.interfaces",
+        ] {
+            let raw = format!(
+                r#"{{"protocol_version":1,"request_id":"p5a-ok","command":"{cmd}","arguments":{{}}}}"#
+            );
+            assert!(parse_and_validate_str(&raw).is_ok());
+
+            let bad_extra = format!(
+                r#"{{"protocol_version":1,"request_id":"p5a-bad","command":"{cmd}","arguments":{{"bogus":1}}}}"#
+            );
+            let err = parse_and_validate_str(&bad_extra).expect_err("unknown arg must fail");
+            assert_eq!(err.code, ProtocolErrorCode::InvalidArguments);
+            assert_eq!(err.code.exit_code(), ExitCode::InvalidArguments);
+        }
+
+        let tree_ok = r#"{"protocol_version":1,"request_id":"st-1","command":"storage.tree","arguments":{"max_depth":3,"top_dirs":5,"top_files":5,"find_duplicates":true,"min_duplicate_bytes":128}}"#;
+        match parse_and_validate_str(tree_ok)
+            .expect("valid storage.tree")
+            .command
+        {
+            ValidatedCommand::StorageTree(q) => {
+                assert_eq!(q.max_depth, 3);
+                assert!(q.find_duplicates);
+                assert_eq!(q.min_duplicate_bytes, 128);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let tree_bad = r#"{"protocol_version":1,"request_id":"st-bad","command":"storage.tree","arguments":{"max_depth":99}}"#;
+        assert_eq!(
+            parse_and_validate_str(tree_bad)
+                .expect_err("max_depth > 16")
+                .code
+                .exit_code(),
+            ExitCode::InvalidArguments
+        );
+
+        let conn_ok = r#"{"protocol_version":1,"request_id":"nc-1","command":"network.connections","arguments":{"protocol":"tcp","listening_only":true,"port":8080,"limit":25}}"#;
+        match parse_and_validate_str(conn_ok)
+            .expect("valid network.connections")
+            .command
+        {
+            ValidatedCommand::NetworkConnections(q) => {
+                assert_eq!(q.protocol, Some(SocketProtocol::Tcp));
+                assert!(q.listening_only);
+                assert_eq!(q.port, Some(8080));
+                assert_eq!(q.limit, 25);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        for conn_bad in [
+            r#"{"protocol_version":1,"request_id":"nc-b1","command":"network.connections","arguments":{"protocol":"icmp"}}"#,
+            r#"{"protocol_version":1,"request_id":"nc-b2","command":"network.connections","arguments":{"port":0}}"#,
+            r#"{"protocol_version":1,"request_id":"nc-b3","command":"network.connections","arguments":{"limit":0}}"#,
+        ] {
+            let err = parse_and_validate_str(conn_bad).expect_err("invalid connection filter");
+            assert_eq!(err.code, ProtocolErrorCode::InvalidArguments);
+            assert_eq!(err.code.exit_code(), ExitCode::InvalidArguments);
+        }
+
+        let logs_ok = r#"{"protocol_version":1,"request_id":"lr-1","command":"logs.recent","arguments":{"limit":25,"since_hours":48,"severity":"warning","include_crash_dumps":false}}"#;
+        match parse_and_validate_str(logs_ok)
+            .expect("valid logs.recent")
+            .command
+        {
+            ValidatedCommand::LogsRecent(q) => {
+                assert_eq!(q.limit, 25);
+                assert_eq!(q.since_hours, 48);
+                assert_eq!(q.severity, LogSeverityFilter::Warning);
+                assert!(!q.include_crash_dumps);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        for logs_bad in [
+            r#"{"protocol_version":1,"request_id":"lr-b1","command":"logs.recent","arguments":{"limit":0}}"#,
+            r#"{"protocol_version":1,"request_id":"lr-b2","command":"logs.recent","arguments":{"since_hours":721}}"#,
+            r#"{"protocol_version":1,"request_id":"lr-b3","command":"logs.recent","arguments":{"severity":"trace"}}"#,
+            r#"{"protocol_version":1,"request_id":"lr-b4","command":"logs.recent","arguments":{"extra":1}}"#,
+        ] {
+            let err = parse_and_validate_str(logs_bad).expect_err("invalid logs.recent filter");
+            assert_eq!(err.code, ProtocolErrorCode::InvalidArguments);
+            assert_eq!(err.code.exit_code(), ExitCode::InvalidArguments);
+        }
+    }
+
+    #[test]
+    fn validates_bloat_profiles_and_tuning_commands() {
+        // 1. Bloat profiles in storage.analyze & storage.preview (Adjustment #1: dev-caches forbids root_path/path!)
+        let bloat_ok = r#"{"protocol_version":1,"request_id":"bp-1","command":"storage.preview","arguments":{"profile":"dev-rust","root_path":"/tmp/ws"}}"#;
+        assert!(matches!(
+            parse_and_validate_str(bloat_ok)
+                .expect("valid bloat preview")
+                .command,
+            ValidatedCommand::StoragePreview(_)
+        ));
+
+        let caches_ok = r#"{"protocol_version":1,"request_id":"bp-2","command":"storage.preview","arguments":{"profile":"dev-caches"}}"#;
+        assert!(parse_and_validate_str(caches_ok).is_ok());
+
+        for bad_bloat in [
+            r#"{"protocol_version":1,"request_id":"bp-b1","command":"storage.preview","arguments":{"profile":"dev-caches","root_path":"/tmp/ws"}}"#,
+            r#"{"protocol_version":1,"request_id":"bp-b2","command":"storage.analyze","arguments":{"profile":"dev-caches","path":"/tmp/ws"}}"#,
+            r#"{"protocol_version":1,"request_id":"bp-b3","command":"storage.preview","arguments":{"profile":"dev-rust"}}"#,
+            r#"{"protocol_version":1,"request_id":"bp-b4","command":"storage.preview","arguments":{"profile":"dev-node","root_path":"/tmp/ws","categories":["user_temp"]}}"#,
+            r#"{"protocol_version":1,"request_id":"bp-b5","command":"storage.preview","arguments":{"profile":"dev-unknown","root_path":"/tmp/ws"}}"#,
+        ] {
+            let err = parse_and_validate_str(bad_bloat).expect_err("invalid bloat args");
+            assert_eq!(err.code, ProtocolErrorCode::InvalidArguments);
+            assert_eq!(err.code.exit_code(), ExitCode::InvalidArguments);
+        }
+
+        // 2. tuning.list, tuning.preview, tuning.apply, tuning.backups
+        let tl =
+            r#"{"protocol_version":1,"request_id":"tl-1","command":"tuning.list","arguments":{}}"#;
+        assert!(matches!(
+            parse_and_validate_str(tl).expect("tuning.list").command,
+            ValidatedCommand::TuningList(_)
+        ));
+
+        let tp_apply = r#"{"protocol_version":1,"request_id":"tp-1","command":"tuning.preview","arguments":{"action":"apply","lever_id":"power.active_plan","target_value_id":"performance"}}"#;
+        assert!(matches!(
+            parse_and_validate_str(tp_apply)
+                .expect("tuning.preview apply")
+                .command,
+            ValidatedCommand::TuningPreview(_)
+        ));
+
+        let tp_restore = r#"{"protocol_version":1,"request_id":"tp-2","command":"tuning.preview","arguments":{"action":"restore","backup_id":"tbk-123-abcdef01"}}"#;
+        assert!(matches!(
+            parse_and_validate_str(tp_restore)
+                .expect("tuning.preview restore")
+                .command,
+            ValidatedCommand::TuningPreview(_)
+        ));
+
+        for bad_tuning in [
+            r#"{"protocol_version":1,"request_id":"tb-1","command":"tuning.preview","arguments":{"action":"apply","lever_id":"power.active_plan","target_value_id":"performance","backup_id":"tbk-1"}}"#,
+            r#"{"protocol_version":1,"request_id":"tb-2","command":"tuning.preview","arguments":{"action":"restore","lever_id":"power.active_plan","backup_id":"tbk-1"}}"#,
+            r#"{"protocol_version":1,"request_id":"tb-3","command":"tuning.apply","arguments":{"approval_token":"","manifest_sha256":"abc"}}"#,
+            r#"{"protocol_version":1,"request_id":"tb-4","command":"tuning.backups","arguments":{"limit":0}}"#,
+        ] {
+            let err = parse_and_validate_str(bad_tuning).expect_err("invalid tuning args");
+            assert_eq!(err.code, ProtocolErrorCode::InvalidArguments);
+            assert_eq!(err.code.exit_code(), ExitCode::InvalidArguments);
+        }
+    }
+
+    #[test]
+    fn validates_frozen_34_command_inventory_security_and_quarantine_contracts() {
+        for ok_req in [
+            r#"{"protocol_version":1,"request_id":"d-1","command":"services.list","arguments":{"state":"running","limit":50}}"#,
+            r#"{"protocol_version":1,"request_id":"d-2","command":"tasks.list","arguments":{"scope":"user","state":"enabled"}}"#,
+            r#"{"protocol_version":1,"request_id":"d-3","command":"packages.list","arguments":{"source":"dpkg","name_contains":"curl"}}"#,
+            r#"{"protocol_version":1,"request_id":"d-4","command":"security.posture","arguments":{"include_hygiene":false}}"#,
+            r#"{"protocol_version":1,"request_id":"d-5","command":"security.rules.verify","arguments":{"rules_dir":"/tmp/rules"}}"#,
+            r#"{"protocol_version":1,"request_id":"d-6","command":"security.scan","arguments":{"scope":"explicit_paths","paths":["/tmp/a.bin"]}}"#,
+            r#"{"protocol_version":1,"request_id":"d-7","command":"security.scan","arguments":{"scope":"startup_targets"}}"#,
+            r#"{"protocol_version":1,"request_id":"d-8","command":"quarantine.list","arguments":{"limit":20}}"#,
+            r#"{"protocol_version":1,"request_id":"d-9","command":"quarantine.preview","arguments":{"action":"quarantine","path":"/tmp/a.bin"}}"#,
+            r#"{"protocol_version":1,"request_id":"d-10","command":"quarantine.preview","arguments":{"action":"restore","quarantine_id":"qrn-1-0123456789abcdef"}}"#,
+            r#"{"protocol_version":1,"request_id":"d-11","command":"quarantine.apply","arguments":{"approval_token":"sd2.aa.bb","manifest_sha256":"cc"}}"#,
+        ] {
+            assert!(
+                parse_and_validate_str(ok_req).is_ok(),
+                "expected valid request: {ok_req}"
+            );
+        }
+
+        for bad_req in [
+            r#"{"protocol_version":1,"request_id":"b-1","command":"services.list","arguments":{"state":"bogus"}}"#,
+            r#"{"protocol_version":1,"request_id":"b-2","command":"packages.list","arguments":{"source":"pip"}}"#,
+            r#"{"protocol_version":1,"request_id":"b-3","command":"security.scan","arguments":{"scope":"explicit_paths"}}"#,
+            r#"{"protocol_version":1,"request_id":"b-4","command":"security.scan","arguments":{"scope":"user_downloads","paths":["/tmp/x"]}}"#,
+            r#"{"protocol_version":1,"request_id":"b-5","command":"quarantine.preview","arguments":{"action":"quarantine","quarantine_id":"qrn-1"}}"#,
+            r#"{"protocol_version":1,"request_id":"b-6","command":"quarantine.preview","arguments":{"action":"purge","path":"/tmp/x"}}"#,
+        ] {
+            let err = parse_and_validate_str(bad_req).expect_err("must reject invalid args");
+            assert_eq!(err.code, ProtocolErrorCode::InvalidArguments);
+        }
     }
 }

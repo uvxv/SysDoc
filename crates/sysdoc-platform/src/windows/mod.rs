@@ -1,6 +1,12 @@
 //! Windows platform adapter (no elevated privileges required).
 
+mod hardware;
+mod inventory;
+mod logs;
+mod network;
+mod posture;
 mod startup;
+mod tuning;
 
 use std::fs::{self, Metadata, OpenOptions};
 use std::io::{ErrorKind, Write};
@@ -8,18 +14,24 @@ use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use sysdoc_core::{
-    AvailabilityNote, CapabilitiesReport, CoreError, EnvironmentHints, PlatformDescriptor,
-    ProcessQuery, ProcessSnapshotReport, StartupKind, StartupListQuery, StartupListReport,
-    SystemInfoQuery, SystemInfoReport, SystemInspectionProvider,
+    AvailabilityNote, CapabilitiesReport, CoreError, EnvironmentHints, HardwareInspectionProvider,
+    HardwareInventoryReport, HardwarePowerStateReport, HardwareSensorsReport,
+    InventoryInspectionProvider, LogsInspectionProvider, LogsRecentQuery, LogsRecentReport,
+    NetworkConnectionsQuery, NetworkConnectionsReport, NetworkInspectionProvider,
+    NetworkInterfacesReport, PackagesListQuery, PackagesListReport, PlatformDescriptor,
+    ProcessQuery, ProcessSnapshotReport, SecurityPostureProvider, SecurityPostureQuery,
+    SecurityPostureReport, ServicesListQuery, ServicesListReport, StartupKind, StartupListQuery,
+    StartupListReport, SystemInfoQuery, SystemInfoReport, SystemInspectionProvider, TasksListQuery,
+    TasksListReport, TuningListReport,
 };
 use sysdoc_guard::{
     AllowlistedRoot, BackupReceipt, DenyZonePolicy, GuardEngine, GuardError, PlatformGuardContext,
-    SafeStartupMutator, VerifiedExecutionToken,
+    SafeStartupMutator, SafeTuningMutator, TuningBackupReceipt, VerifiedExecutionToken,
 };
 
 use crate::common::{build_capabilities, WarmTelemetrySession};
 use crate::keystore_fs::{env_guard_data_dir_override, PlatformFsOps};
-use crate::PlatformStartupOps;
+use crate::{PlatformStartupOps, PlatformTuningOps};
 
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
@@ -133,6 +145,40 @@ impl PlatformGuardContext for WindowsPlatformProvider {
         roots
     }
 
+    fn default_dev_cache_allowlist_roots(&self) -> Vec<AllowlistedRoot> {
+        let mut roots = Vec::new();
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            let base = PathBuf::from(local_app_data);
+            for rel in [
+                &["pip", "Cache"][..],
+                &["npm-cache"][..],
+                &["Yarn", "Cache"][..],
+                &["uv", "cache"][..],
+                &["ruff", "cache"][..],
+                &["mypy", "cache"][..],
+            ] {
+                let mut p = base.clone();
+                for seg in rel {
+                    p.push(seg);
+                }
+                roots.push(AllowlistedRoot {
+                    category: "dev_cache".to_string(),
+                    path: p,
+                });
+            }
+        }
+        if let Some(app_data) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+            let base = PathBuf::from(app_data).join("Code");
+            for sub in ["Cache", "CachedData"] {
+                roots.push(AllowlistedRoot {
+                    category: "dev_cache".to_string(),
+                    path: base.join(sub),
+                });
+            }
+        }
+        roots
+    }
+
     fn case_insensitive_paths(&self) -> bool {
         true
     }
@@ -226,5 +272,87 @@ impl PlatformStartupOps for WindowsPlatformProvider {
 
     fn host_startup_mutator(&self) -> Box<dyn SafeStartupMutator + '_> {
         Box::new(startup::WindowsStartupMutator::new(self))
+    }
+}
+
+impl HardwareInspectionProvider for WindowsPlatformProvider {
+    fn hardware_inventory(&self) -> Result<HardwareInventoryReport, CoreError> {
+        hardware::collect_windows_hardware_inventory()
+    }
+
+    fn hardware_sensors(&self) -> Result<HardwareSensorsReport, CoreError> {
+        hardware::collect_windows_hardware_sensors()
+    }
+
+    fn hardware_power_state(&self) -> Result<HardwarePowerStateReport, CoreError> {
+        hardware::collect_windows_power_state()
+    }
+}
+
+impl NetworkInspectionProvider for WindowsPlatformProvider {
+    fn network_interfaces(&self) -> Result<NetworkInterfacesReport, CoreError> {
+        let enrichment = network::collect_windows_network_enrichment();
+        self.session.collect_network_interfaces(enrichment)
+    }
+
+    fn network_connections(
+        &self,
+        query: &NetworkConnectionsQuery,
+    ) -> Result<NetworkConnectionsReport, CoreError> {
+        network::collect_windows_network_connections(query)
+    }
+}
+
+impl LogsInspectionProvider for WindowsPlatformProvider {
+    fn logs_recent(&self, query: &LogsRecentQuery) -> Result<LogsRecentReport, CoreError> {
+        logs::collect_windows_logs_recent(self, query)
+    }
+}
+
+impl PlatformTuningOps for WindowsPlatformProvider {
+    fn discover_host_tuning_levers(
+        &self,
+        lock_mode: &str,
+        lock_mode_allows_apply: bool,
+    ) -> Result<TuningListReport, CoreError> {
+        Ok(tuning::discover_windows_tuning_levers(
+            lock_mode,
+            lock_mode_allows_apply,
+        ))
+    }
+
+    fn prepare_host_tuning_backup(
+        &self,
+        engine: &GuardEngine<'_>,
+        token: &VerifiedExecutionToken,
+    ) -> Result<TuningBackupReceipt, GuardError> {
+        tuning::prepare_windows_tuning_backup(engine, token)
+    }
+
+    fn host_tuning_mutator(&self) -> Box<dyn SafeTuningMutator + '_> {
+        Box::new(tuning::WindowsTuningMutator)
+    }
+}
+
+impl InventoryInspectionProvider for WindowsPlatformProvider {
+    fn list_services(&self, query: &ServicesListQuery) -> Result<ServicesListReport, CoreError> {
+        inventory::collect_windows_services(self, query)
+    }
+
+    fn list_tasks(&self, query: &TasksListQuery) -> Result<TasksListReport, CoreError> {
+        inventory::collect_windows_tasks(self, query)
+    }
+
+    fn list_packages(&self, query: &PackagesListQuery) -> Result<PackagesListReport, CoreError> {
+        inventory::collect_windows_packages(self, query)
+    }
+}
+
+impl SecurityPostureProvider for WindowsPlatformProvider {
+    fn security_posture(
+        &self,
+        query: &SecurityPostureQuery,
+    ) -> Result<SecurityPostureReport, CoreError> {
+        posture::collect_windows_security_posture(self, query)
     }
 }
