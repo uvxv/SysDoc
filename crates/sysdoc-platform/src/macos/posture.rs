@@ -6,9 +6,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use sysdoc_core::{
-    AntivirusPosture, AvailabilityNote, CoreError, FirewallPosture, HygieneSummary,
-    MacEnforcementPosture, RebootPendingPosture, SecurityPostureQuery, SecurityPostureReport,
-    StartupInspectionProvider, StartupListQuery, TasksListQuery,
+    AntivirusPosture, AvailabilityNote, CoreError, DiskEncryptionPosture, FirewallPosture,
+    HygieneSummary, MacEnforcementPosture, RebootPendingPosture, SecurityPostureQuery,
+    SecurityPostureReport, StartupInspectionProvider, StartupListQuery, TasksListQuery,
 };
 
 use crate::inventory_common::run_fixed_command_bounded;
@@ -105,7 +105,7 @@ pub(crate) fn collect_macos_security_posture(
                 field: "disk_encryption".to_string(),
                 reason: "fdesetup_unavailable".to_string(),
             });
-            Default::default()
+            DiskEncryptionPosture::default()
         }
     };
 
@@ -164,10 +164,10 @@ fn inspect_macos_xprotect(
 
 fn inspect_macos_firewall(notes: &mut Vec<AvailabilityNote>) -> FirewallPosture {
     let alf_path = Path::new("/Library/Preferences/com.apple.alf.plist");
-    if let Some(bytes) = read_bounded_bytes(alf_path, 262_144) {
-        if let Some(fw) = parse_macos_alf_plist(&bytes) {
-            return fw;
-        }
+    if let Some(fw) =
+        read_bounded_bytes(alf_path, 262_144).and_then(|bytes| parse_macos_alf_plist(&bytes))
+    {
+        return fw;
     }
 
     let fw_bin = Path::new("/usr/libexec/ApplicationFirewall/socketfilterfw");

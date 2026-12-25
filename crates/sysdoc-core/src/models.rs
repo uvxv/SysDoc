@@ -1059,277 +1059,6 @@ fn compare_processes(
     primary.then_with(|| a.pid.cmp(&b.pid))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn sample_proc(pid: u32, name: &str, mem: u64, cpu: Option<f32>) -> ProcessSummary {
-        ProcessSummary {
-            pid,
-            parent_pid: Some(1),
-            name: name.to_string(),
-            status: "run".to_string(),
-            cpu_usage_percent: cpu,
-            memory_rss_bytes: mem,
-            memory_virtual_bytes: mem * 2,
-            run_time_seconds: 10,
-            start_time_epoch_seconds: Some(1_700_000_000),
-            exe_path: Some(format!("/usr/bin/{name}")),
-            cwd: Some("/tmp".to_string()),
-            user_id: Some("1000".to_string()),
-            disk_read_bytes: Some(0),
-            disk_written_bytes: Some(0),
-            access_restricted: false,
-        }
-    }
-
-    #[test]
-    fn computes_usage_percent_safely_on_zero_denominator() {
-        assert_eq!(compute_usage_percent(50, 0), None);
-        assert_eq!(compute_usage_percent(50, 200), Some(25.0));
-        assert_eq!(compute_usage_percent(300, 200), Some(100.0));
-    }
-
-    #[test]
-    fn filters_unicode_process_names_case_insensitively() {
-        let items = vec![
-            sample_proc(10, "CaféWorker", 100, Some(1.0)),
-            sample_proc(20, "программа-тест", 300, Some(5.0)),
-            sample_proc(30, "日本語プロセス", 200, Some(2.0)),
-        ];
-
-        let query_latin = ProcessQuery {
-            limit: 10,
-            sort_by: ProcessSortField::PidAsc,
-            name_contains: Some("café".to_string()),
-            sample_cpu_usage: true,
-            ..ProcessQuery::default()
-        };
-        let matched_latin = filter_and_sort_processes(items.clone(), &query_latin);
-        assert_eq!(matched_latin.len(), 1);
-        assert_eq!(matched_latin[0].pid, 10);
-
-        let query_cjk = ProcessQuery {
-            limit: 10,
-            sort_by: ProcessSortField::PidAsc,
-            name_contains: Some("日本語".to_string()),
-            sample_cpu_usage: true,
-            ..ProcessQuery::default()
-        };
-        let matched_cjk = filter_and_sort_processes(items, &query_cjk);
-        assert_eq!(matched_cjk.len(), 1);
-        assert_eq!(matched_cjk[0].pid, 30);
-    }
-
-    #[test]
-    fn filters_processes_by_status_cpu_memory_and_reports_matched_count() {
-        let mut idle_proc = sample_proc(11, "idle-worker", 50, Some(0.2));
-        idle_proc.status = "sleep".to_string();
-        let busy_a = sample_proc(22, "busy-a", 500, Some(12.5));
-        let busy_b = sample_proc(33, "busy-b", 900, Some(45.0));
-
-        let query = ProcessQuery {
-            limit: 1,
-            sort_by: ProcessSortField::CpuDesc,
-            status: Some("running".to_string()),
-            min_cpu_percent: Some(10.0),
-            min_memory_bytes: Some(400),
-            sample_cpu_usage: true,
-            ..ProcessQuery::default()
-        };
-        let (returned, matched_count) =
-            filter_sort_and_count_processes(vec![idle_proc, busy_a, busy_b], &query);
-        assert_eq!(matched_count, 2);
-        assert_eq!(returned.len(), 1);
-        assert_eq!(returned[0].pid, 33);
-    }
-
-    #[test]
-    fn serializes_empty_disks_array_cleanly() {
-        let report = SystemInfoReport {
-            os: OsSummary {
-                name: Some("Linux".to_string()),
-                os_version: None,
-                long_os_version: None,
-                kernel_version: Some("6.8.0".to_string()),
-                hostname: Some("container".to_string()),
-                arch: "x86_64".to_string(),
-                uptime_seconds: 120,
-                boot_time_epoch_seconds: 1_700_000_000,
-                environment: EnvironmentHints {
-                    is_wsl: Some(false),
-                    is_container: Some(true),
-                },
-            },
-            cpu: CpuSummary {
-                brand: Some("Virtual CPU".to_string()),
-                vendor_id: None,
-                physical_core_count: Some(2),
-                logical_core_count: 2,
-                frequency_mhz: None,
-                global_usage_percent: None,
-                load_average: Some(LoadAverage {
-                    one_min: 0.1,
-                    five_min: 0.2,
-                    fifteen_min: 0.15,
-                }),
-            },
-            memory: MemorySummary {
-                total_bytes: 1024,
-                available_bytes: Some(512),
-                used_bytes: 512,
-                usage_percent: Some(50.0),
-                total_swap_bytes: 0,
-                used_swap_bytes: 0,
-            },
-            disks: vec![],
-            availability: vec![AvailabilityNote {
-                field: "disks".to_string(),
-                reason: "none_detected".to_string(),
-            }],
-        };
-
-        assert!(report.disks.is_empty());
-    }
-
-    #[test]
-    fn filters_connections_uniformly_for_tcp_listen_and_unbound_udp() {
-        let entries = vec![
-            NetworkConnectionEntry {
-                protocol: SocketProtocol::Tcp,
-                ip_version: 4,
-                local_addr: "127.0.0.1".to_string(),
-                local_port: 8080,
-                remote_addr: None,
-                remote_port: None,
-                state: "listen".to_string(),
-                pid: Some(100),
-                process_name: Some("web".to_string()),
-            },
-            NetworkConnectionEntry {
-                protocol: SocketProtocol::Tcp,
-                ip_version: 4,
-                local_addr: "127.0.0.1".to_string(),
-                local_port: 51234,
-                remote_addr: Some("127.0.0.1".to_string()),
-                remote_port: Some(8080),
-                state: "established".to_string(),
-                pid: Some(101),
-                process_name: Some("client".to_string()),
-            },
-            NetworkConnectionEntry {
-                protocol: SocketProtocol::Udp,
-                ip_version: 4,
-                local_addr: "0.0.0.0".to_string(),
-                local_port: 5353,
-                remote_addr: None,
-                remote_port: None,
-                state: "unconnected".to_string(),
-                pid: Some(102),
-                process_name: Some("mdns".to_string()),
-            },
-            NetworkConnectionEntry {
-                protocol: SocketProtocol::Udp,
-                ip_version: 4,
-                local_addr: "192.168.1.10".to_string(),
-                local_port: 55000,
-                remote_addr: Some("1.1.1.1".to_string()),
-                remote_port: Some(53),
-                state: "connected".to_string(),
-                pid: Some(103),
-                process_name: Some("resolver".to_string()),
-            },
-        ];
-
-        let listen_q = NetworkConnectionsQuery {
-            listening_only: true,
-            ..NetworkConnectionsQuery::default()
-        };
-        let (listening, matched) = filter_sort_and_count_connections(entries.clone(), &listen_q);
-        assert_eq!(matched, 2);
-        assert_eq!(listening.len(), 2);
-        assert_eq!(listening[0].local_port, 8080);
-        assert_eq!(listening[1].local_port, 5353);
-
-        let port_q = NetworkConnectionsQuery {
-            port: Some(8080),
-            ..NetworkConnectionsQuery::default()
-        };
-        let (by_port, matched_port) = filter_sort_and_count_connections(entries, &port_q);
-        assert_eq!(matched_port, 2);
-        assert_eq!(by_port[0].state, "listen");
-        assert_eq!(by_port[1].state, "established");
-    }
-
-    #[test]
-    fn filters_and_sorts_log_events_by_cutoff_severity_and_crash_dump_toggle() {
-        let entries = vec![
-            LogEventEntry {
-                timestamp_epoch_ms: 2000,
-                timestamp_iso: "1970-01-01T00:00:02.000Z".to_string(),
-                severity: "warning".to_string(),
-                source: "Kernel-Power".to_string(),
-                event_id: Some("41".to_string()),
-                category: LogEventCategory::BootWarning,
-                summary: "Boot warning".to_string(),
-                details: None,
-                artifact_path: None,
-            },
-            LogEventEntry {
-                timestamp_epoch_ms: 3000,
-                timestamp_iso: "1970-01-01T00:00:03.000Z".to_string(),
-                severity: "critical".to_string(),
-                source: "crash_dump".to_string(),
-                event_id: None,
-                category: LogEventCategory::CrashDump,
-                summary: "Crash dump app.dmp".to_string(),
-                details: None,
-                artifact_path: Some("/tmp/app.dmp".to_string()),
-            },
-            LogEventEntry {
-                timestamp_epoch_ms: 2500,
-                timestamp_iso: "1970-01-01T00:00:02.500Z".to_string(),
-                severity: "error".to_string(),
-                source: "Application Error".to_string(),
-                event_id: Some("1000".to_string()),
-                category: LogEventCategory::OsError,
-                summary: "App fault".to_string(),
-                details: None,
-                artifact_path: None,
-            },
-            LogEventEntry {
-                timestamp_epoch_ms: 500,
-                timestamp_iso: "1970-01-01T00:00:00.500Z".to_string(),
-                severity: "critical".to_string(),
-                source: "Old".to_string(),
-                event_id: None,
-                category: LogEventCategory::OsError,
-                summary: "Expired event".to_string(),
-                details: None,
-                artifact_path: None,
-            },
-        ];
-
-        let default_q = LogsRecentQuery::default();
-        let (err_events, err_matched) =
-            filter_sort_and_count_log_events(entries.clone(), &default_q, 1000);
-        assert_eq!(err_matched, 2);
-        assert_eq!(err_events[0].timestamp_epoch_ms, 3000);
-        assert_eq!(err_events[1].timestamp_epoch_ms, 2500);
-
-        let no_dumps_q = LogsRecentQuery {
-            include_crash_dumps: false,
-            severity: LogSeverityFilter::Warning,
-            ..LogsRecentQuery::default()
-        };
-        let (warn_events, warn_matched) =
-            filter_sort_and_count_log_events(entries, &no_dumps_q, 1000);
-        assert_eq!(warn_matched, 2);
-        assert_eq!(warn_events[0].timestamp_epoch_ms, 2500);
-        assert_eq!(warn_events[1].timestamp_epoch_ms, 2000);
-    }
-}
-
 // --- Read-Only Crash & Boot Timeline Models (`logs.recent`) ---
 
 /// Minimum severity threshold accepted by `logs.recent`.
@@ -2398,4 +2127,275 @@ pub struct QuarantineApplyReport {
     pub status: String,
     pub audit_sequence: u64,
     pub audit_entry_hash: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_proc(pid: u32, name: &str, mem: u64, cpu: Option<f32>) -> ProcessSummary {
+        ProcessSummary {
+            pid,
+            parent_pid: Some(1),
+            name: name.to_string(),
+            status: "run".to_string(),
+            cpu_usage_percent: cpu,
+            memory_rss_bytes: mem,
+            memory_virtual_bytes: mem * 2,
+            run_time_seconds: 10,
+            start_time_epoch_seconds: Some(1_700_000_000),
+            exe_path: Some(format!("/usr/bin/{name}")),
+            cwd: Some("/tmp".to_string()),
+            user_id: Some("1000".to_string()),
+            disk_read_bytes: Some(0),
+            disk_written_bytes: Some(0),
+            access_restricted: false,
+        }
+    }
+
+    #[test]
+    fn computes_usage_percent_safely_on_zero_denominator() {
+        assert_eq!(compute_usage_percent(50, 0), None);
+        assert_eq!(compute_usage_percent(50, 200), Some(25.0));
+        assert_eq!(compute_usage_percent(300, 200), Some(100.0));
+    }
+
+    #[test]
+    fn filters_unicode_process_names_case_insensitively() {
+        let items = vec![
+            sample_proc(10, "CaféWorker", 100, Some(1.0)),
+            sample_proc(20, "программа-тест", 300, Some(5.0)),
+            sample_proc(30, "日本語プロセス", 200, Some(2.0)),
+        ];
+
+        let query_latin = ProcessQuery {
+            limit: 10,
+            sort_by: ProcessSortField::PidAsc,
+            name_contains: Some("café".to_string()),
+            sample_cpu_usage: true,
+            ..ProcessQuery::default()
+        };
+        let matched_latin = filter_and_sort_processes(items.clone(), &query_latin);
+        assert_eq!(matched_latin.len(), 1);
+        assert_eq!(matched_latin[0].pid, 10);
+
+        let query_cjk = ProcessQuery {
+            limit: 10,
+            sort_by: ProcessSortField::PidAsc,
+            name_contains: Some("日本語".to_string()),
+            sample_cpu_usage: true,
+            ..ProcessQuery::default()
+        };
+        let matched_cjk = filter_and_sort_processes(items, &query_cjk);
+        assert_eq!(matched_cjk.len(), 1);
+        assert_eq!(matched_cjk[0].pid, 30);
+    }
+
+    #[test]
+    fn filters_processes_by_status_cpu_memory_and_reports_matched_count() {
+        let mut idle_proc = sample_proc(11, "idle-worker", 50, Some(0.2));
+        idle_proc.status = "sleep".to_string();
+        let busy_a = sample_proc(22, "busy-a", 500, Some(12.5));
+        let busy_b = sample_proc(33, "busy-b", 900, Some(45.0));
+
+        let query = ProcessQuery {
+            limit: 1,
+            sort_by: ProcessSortField::CpuDesc,
+            status: Some("running".to_string()),
+            min_cpu_percent: Some(10.0),
+            min_memory_bytes: Some(400),
+            sample_cpu_usage: true,
+            ..ProcessQuery::default()
+        };
+        let (returned, matched_count) =
+            filter_sort_and_count_processes(vec![idle_proc, busy_a, busy_b], &query);
+        assert_eq!(matched_count, 2);
+        assert_eq!(returned.len(), 1);
+        assert_eq!(returned[0].pid, 33);
+    }
+
+    #[test]
+    fn serializes_empty_disks_array_cleanly() {
+        let report = SystemInfoReport {
+            os: OsSummary {
+                name: Some("Linux".to_string()),
+                os_version: None,
+                long_os_version: None,
+                kernel_version: Some("6.8.0".to_string()),
+                hostname: Some("container".to_string()),
+                arch: "x86_64".to_string(),
+                uptime_seconds: 120,
+                boot_time_epoch_seconds: 1_700_000_000,
+                environment: EnvironmentHints {
+                    is_wsl: Some(false),
+                    is_container: Some(true),
+                },
+            },
+            cpu: CpuSummary {
+                brand: Some("Virtual CPU".to_string()),
+                vendor_id: None,
+                physical_core_count: Some(2),
+                logical_core_count: 2,
+                frequency_mhz: None,
+                global_usage_percent: None,
+                load_average: Some(LoadAverage {
+                    one_min: 0.1,
+                    five_min: 0.2,
+                    fifteen_min: 0.15,
+                }),
+            },
+            memory: MemorySummary {
+                total_bytes: 1024,
+                available_bytes: Some(512),
+                used_bytes: 512,
+                usage_percent: Some(50.0),
+                total_swap_bytes: 0,
+                used_swap_bytes: 0,
+            },
+            disks: vec![],
+            availability: vec![AvailabilityNote {
+                field: "disks".to_string(),
+                reason: "none_detected".to_string(),
+            }],
+        };
+
+        assert!(report.disks.is_empty());
+    }
+
+    #[test]
+    fn filters_connections_uniformly_for_tcp_listen_and_unbound_udp() {
+        let entries = vec![
+            NetworkConnectionEntry {
+                protocol: SocketProtocol::Tcp,
+                ip_version: 4,
+                local_addr: "127.0.0.1".to_string(),
+                local_port: 8080,
+                remote_addr: None,
+                remote_port: None,
+                state: "listen".to_string(),
+                pid: Some(100),
+                process_name: Some("web".to_string()),
+            },
+            NetworkConnectionEntry {
+                protocol: SocketProtocol::Tcp,
+                ip_version: 4,
+                local_addr: "127.0.0.1".to_string(),
+                local_port: 51234,
+                remote_addr: Some("127.0.0.1".to_string()),
+                remote_port: Some(8080),
+                state: "established".to_string(),
+                pid: Some(101),
+                process_name: Some("client".to_string()),
+            },
+            NetworkConnectionEntry {
+                protocol: SocketProtocol::Udp,
+                ip_version: 4,
+                local_addr: "0.0.0.0".to_string(),
+                local_port: 5353,
+                remote_addr: None,
+                remote_port: None,
+                state: "unconnected".to_string(),
+                pid: Some(102),
+                process_name: Some("mdns".to_string()),
+            },
+            NetworkConnectionEntry {
+                protocol: SocketProtocol::Udp,
+                ip_version: 4,
+                local_addr: "192.168.1.10".to_string(),
+                local_port: 55000,
+                remote_addr: Some("1.1.1.1".to_string()),
+                remote_port: Some(53),
+                state: "connected".to_string(),
+                pid: Some(103),
+                process_name: Some("resolver".to_string()),
+            },
+        ];
+
+        let listen_q = NetworkConnectionsQuery {
+            listening_only: true,
+            ..NetworkConnectionsQuery::default()
+        };
+        let (listening, matched) = filter_sort_and_count_connections(entries.clone(), &listen_q);
+        assert_eq!(matched, 2);
+        assert_eq!(listening.len(), 2);
+        assert_eq!(listening[0].local_port, 8080);
+        assert_eq!(listening[1].local_port, 5353);
+
+        let port_q = NetworkConnectionsQuery {
+            port: Some(8080),
+            ..NetworkConnectionsQuery::default()
+        };
+        let (by_port, matched_port) = filter_sort_and_count_connections(entries, &port_q);
+        assert_eq!(matched_port, 2);
+        assert_eq!(by_port[0].state, "listen");
+        assert_eq!(by_port[1].state, "established");
+    }
+
+    #[test]
+    fn filters_and_sorts_log_events_by_cutoff_severity_and_crash_dump_toggle() {
+        let entries = vec![
+            LogEventEntry {
+                timestamp_epoch_ms: 2000,
+                timestamp_iso: "1970-01-01T00:00:02.000Z".to_string(),
+                severity: "warning".to_string(),
+                source: "Kernel-Power".to_string(),
+                event_id: Some("41".to_string()),
+                category: LogEventCategory::BootWarning,
+                summary: "Boot warning".to_string(),
+                details: None,
+                artifact_path: None,
+            },
+            LogEventEntry {
+                timestamp_epoch_ms: 3000,
+                timestamp_iso: "1970-01-01T00:00:03.000Z".to_string(),
+                severity: "critical".to_string(),
+                source: "crash_dump".to_string(),
+                event_id: None,
+                category: LogEventCategory::CrashDump,
+                summary: "Crash dump app.dmp".to_string(),
+                details: None,
+                artifact_path: Some("/tmp/app.dmp".to_string()),
+            },
+            LogEventEntry {
+                timestamp_epoch_ms: 2500,
+                timestamp_iso: "1970-01-01T00:00:02.500Z".to_string(),
+                severity: "error".to_string(),
+                source: "Application Error".to_string(),
+                event_id: Some("1000".to_string()),
+                category: LogEventCategory::OsError,
+                summary: "App fault".to_string(),
+                details: None,
+                artifact_path: None,
+            },
+            LogEventEntry {
+                timestamp_epoch_ms: 500,
+                timestamp_iso: "1970-01-01T00:00:00.500Z".to_string(),
+                severity: "critical".to_string(),
+                source: "Old".to_string(),
+                event_id: None,
+                category: LogEventCategory::OsError,
+                summary: "Expired event".to_string(),
+                details: None,
+                artifact_path: None,
+            },
+        ];
+
+        let default_q = LogsRecentQuery::default();
+        let (err_events, err_matched) =
+            filter_sort_and_count_log_events(entries.clone(), &default_q, 1000);
+        assert_eq!(err_matched, 2);
+        assert_eq!(err_events[0].timestamp_epoch_ms, 3000);
+        assert_eq!(err_events[1].timestamp_epoch_ms, 2500);
+
+        let no_dumps_q = LogsRecentQuery {
+            include_crash_dumps: false,
+            severity: LogSeverityFilter::Warning,
+            ..LogsRecentQuery::default()
+        };
+        let (warn_events, warn_matched) =
+            filter_sort_and_count_log_events(entries, &no_dumps_q, 1000);
+        assert_eq!(warn_matched, 2);
+        assert_eq!(warn_events[0].timestamp_epoch_ms, 2500);
+        assert_eq!(warn_events[1].timestamp_epoch_ms, 2000);
+    }
 }

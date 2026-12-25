@@ -290,30 +290,28 @@ pub(crate) fn collect_linux_tasks(
     }
 
     // 3. Per-user crontab if readable without elevation
-    if let Ok(user) = std::env::var("USER") {
-        if !user.trim().is_empty() {
-            for spool_base in ["/var/spool/cron/crontabs", "/var/spool/cron"] {
-                let user_cron = Path::new(spool_base).join(&user);
-                match File::open(&user_cron) {
-                    Ok(mut f) => {
-                        let mut s = String::new();
-                        let _ = f.take(MAX_UNIT_FILE_BYTES).read_to_string(&mut s);
-                        let loc = user_cron.to_string_lossy().into_owned();
-                        entries.extend(parse_linux_crontab_lines(
-                            &s,
-                            &loc,
-                            StartupScope::User,
-                            false,
-                        ));
-                    }
-                    Err(err) if err.kind() == ErrorKind::PermissionDenied => {
-                        notes.push(AvailabilityNote {
-                            field: "tasks.user_crontab".to_string(),
-                            reason: "os_permission_boundary_unprivileged".to_string(),
-                        });
-                    }
-                    Err(_) => {}
+    if let Some(user) = std::env::var("USER").ok().filter(|u| !u.trim().is_empty()) {
+        for spool_base in ["/var/spool/cron/crontabs", "/var/spool/cron"] {
+            let user_cron = Path::new(spool_base).join(&user);
+            match File::open(&user_cron) {
+                Ok(mut f) => {
+                    let mut s = String::new();
+                    let _ = f.take(MAX_UNIT_FILE_BYTES).read_to_string(&mut s);
+                    let loc = user_cron.to_string_lossy().into_owned();
+                    entries.extend(parse_linux_crontab_lines(
+                        &s,
+                        &loc,
+                        StartupScope::User,
+                        false,
+                    ));
                 }
+                Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+                    notes.push(AvailabilityNote {
+                        field: "tasks.user_crontab".to_string(),
+                        reason: "os_permission_boundary_unprivileged".to_string(),
+                    });
+                }
+                Err(_) => {}
             }
         }
     }
@@ -378,18 +376,21 @@ pub(crate) fn collect_linux_packages(
     let mut entries = Vec::new();
     let mut notes = Vec::new();
 
-    // 1. Debian/Ubuntu `/var/lib/dpkg/status`
+    // 1. Debian/Ubuntu `/var/lib/dpkg/status` or 2. Fedora/RHEL/openSUSE `/usr/bin/rpm`
     let dpkg_path = Path::new("/var/lib/dpkg/status");
     if dpkg_path.is_file() {
-        if let Some(content) = read_bounded_string(dpkg_path, MAX_DPKG_STATUS_BYTES) {
-            entries.extend(parse_linux_dpkg_status(&content));
-        }
-    }
-
-    // 2. Fedora/RHEL/openSUSE `/usr/bin/rpm`
-    for rpm_candidate in ["/usr/bin/rpm", "/bin/rpm"] {
-        let rpm_bin = Path::new(rpm_candidate);
-        if rpm_bin.is_file() && !dpkg_path.is_file() {
+        entries.extend(
+            read_bounded_string(dpkg_path, MAX_DPKG_STATUS_BYTES)
+                .as_deref()
+                .map(parse_linux_dpkg_status)
+                .unwrap_or_default(),
+        );
+    } else {
+        for rpm_candidate in ["/usr/bin/rpm", "/bin/rpm"] {
+            let rpm_bin = Path::new(rpm_candidate);
+            if !rpm_bin.is_file() {
+                continue;
+            }
             if let Some((0, stdout, _)) = run_fixed_command_bounded(
                 rpm_bin,
                 &[
@@ -454,13 +455,11 @@ fn scan_flatpak_app_root(
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "stable".to_string());
         let meta_path = target_dir.join("active").join("metadata");
-        if let Some(content) = read_bounded_string(&meta_path, 65_536) {
-            let loc = app_entry.path().to_string_lossy().into_owned();
-            if let Some(pkg) =
-                parse_linux_flatpak_metadata(&app_id, &branch, arch, &content, scope, &loc)
-            {
-                out.push(pkg);
-            }
+        let loc = app_entry.path().to_string_lossy().into_owned();
+        if let Some(pkg) = read_bounded_string(&meta_path, 65_536).and_then(|content| {
+            parse_linux_flatpak_metadata(&app_id, &branch, arch, &content, scope, &loc)
+        }) {
+            out.push(pkg);
         }
     }
 }
