@@ -84,26 +84,30 @@ pub(crate) fn collect_macos_security_posture(
     };
 
     // 3. FileVault (`fdesetup status`)
-    let disk_encryption =
-        match run_fixed_command_bounded(Path::new("/usr/bin/fdesetup"), &["status"], 3000, 16_384) {
-            Some((_, out, err)) => {
-                let parsed = parse_macos_fdesetup_status(&format!("{out}\n{err}"));
-                if parsed.status == "unknown" {
-                    notes.push(AvailabilityNote {
-                        field: "disk_encryption".to_string(),
-                        reason: "fdesetup_status_restricted".to_string(),
-                    });
-                }
-                parsed
-            }
-            None => {
+    let disk_encryption = match run_fixed_command_bounded(
+        Path::new("/usr/bin/fdesetup"),
+        &["status"],
+        3000,
+        16_384,
+    ) {
+        Some((_, out, err)) => {
+            let parsed = parse_macos_fdesetup_status(&format!("{out}\n{err}"));
+            if parsed.status == "unknown" {
                 notes.push(AvailabilityNote {
                     field: "disk_encryption".to_string(),
-                    reason: "fdesetup_unavailable".to_string(),
+                    reason: "fdesetup_status_restricted".to_string(),
                 });
-                Default::default()
             }
-        };
+            parsed
+        }
+        None => {
+            notes.push(AvailabilityNote {
+                field: "disk_encryption".to_string(),
+                reason: "fdesetup_unavailable".to_string(),
+            });
+            Default::default()
+        }
+    };
 
     // 4. Application Firewall (`com.apple.alf.plist` / `socketfilterfw`)
     let firewall = inspect_macos_firewall(&mut notes);
@@ -167,7 +171,8 @@ fn inspect_macos_firewall(notes: &mut Vec<AvailabilityNote>) -> FirewallPosture 
     }
 
     let fw_bin = Path::new("/usr/libexec/ApplicationFirewall/socketfilterfw");
-    if let Some((_, out, _)) = run_fixed_command_bounded(fw_bin, &["--getglobalstate"], 3000, 16_384)
+    if let Some((_, out, _)) =
+        run_fixed_command_bounded(fw_bin, &["--getglobalstate"], 3000, 16_384)
     {
         let lower = out.to_ascii_lowercase();
         if lower.contains("enabled") || lower.contains("disabled") {

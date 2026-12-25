@@ -341,9 +341,7 @@ def build_live_baseline_payload(
         "disk_encryption": {
             "provider": enc_raw.get("provider"),
             "status": enc_raw.get("status"),
-            "protected_volumes": sorted(
-                str(v) for v in (enc_raw.get("protected_volumes") or [])
-            ),
+            "protected_volumes": sorted(str(v) for v in (enc_raw.get("protected_volumes") or [])),
         },
         "firewall": {
             "provider": fw_raw.get("provider"),

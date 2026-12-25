@@ -43,7 +43,7 @@ _ALLOWED_SCAN_SCOPES = (
 
 
 class RulesLifecycleError(Exception):
-    """Fail-closed error raised during rule pack fetching, verification, or scan argument validation."""
+    """Fail-closed error raised during rule pack fetching, verification, or scan validation."""
 
     def __init__(self, code: str, message: str, *, exit_code: int = 7) -> None:
         super().__init__(message)
@@ -63,7 +63,7 @@ class RulesLifecycleError(Exception):
 
 
 def compute_rule_pack_sha256(pack_files: dict[str, bytes]) -> str:
-    """Compute deterministic `rule_pack_sha256` matching `uvxv/SysDoc-Rules` and `sysdoc-scanner`."""
+    """Compute deterministic `rule_pack_sha256` matching `uvxv/SysDoc-Rules` & `sysdoc-scanner`."""
     hasher = hashlib.sha256()
     for rel_posix, raw_bytes in sorted(pack_files.items()):
         hasher.update(rel_posix.encode("utf-8"))
@@ -75,7 +75,7 @@ def compute_rule_pack_sha256(pack_files: dict[str, bytes]) -> str:
 
 
 class _SafeHttpsRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Blocks redirects to non-HTTPS URLs (except loopback when `SYSDOC_RULES_BASE_URL` is active)."""
+    """Blocks redirects to non-HTTPS URLs (except loopback when `SYSDOC_RULES_BASE_URL` is set)."""
 
     def __init__(self, *, allow_loopback_http: bool) -> None:
         super().__init__()
@@ -198,7 +198,9 @@ def _parse_sha256sums(raw_bytes: bytes) -> dict[str, str]:
             )
         mapping[fname] = digest
     if not mapping:
-        raise RulesLifecycleError("INVALID_SHA256SUMS", "SHA256SUMS contained no entries.", exit_code=8)
+        raise RulesLifecycleError(
+            "INVALID_SHA256SUMS", "SHA256SUMS contained no entries.", exit_code=8
+        )
     return mapping
 
 
@@ -212,7 +214,8 @@ def _extract_and_validate_rules_tar_in_memory(archive_bytes: bytes) -> dict[str,
             if len(members) > MAX_ARCHIVE_MEMBERS:
                 raise RulesLifecycleError(
                     "UNSAFE_RULES_ARCHIVE",
-                    f"Rules archive contains too many members ({len(members)} > {MAX_ARCHIVE_MEMBERS}).",
+                    "Rules archive contains too many members "
+                    f"({len(members)} > {MAX_ARCHIVE_MEMBERS}).",
                     exit_code=8,
                 )
             for member in members:
@@ -270,7 +273,10 @@ def _extract_and_validate_rules_tar_in_memory(archive_bytes: bytes) -> dict[str,
                         f"Disallowed file '{norm_name}' inside curated rules archive.",
                         exit_code=8,
                     )
-                if member.size < 0 or (total_uncompressed + member.size) > MAX_UNCOMPRESSED_PACK_BYTES:
+                if (
+                    member.size < 0
+                    or (total_uncompressed + member.size) > MAX_UNCOMPRESSED_PACK_BYTES
+                ):
                     raise RulesLifecycleError(
                         "UNSAFE_RULES_ARCHIVE",
                         "Uncompressed rules pack exceeds maximum permitted size (64 MiB).",
@@ -509,9 +515,10 @@ def update_managed_rules(
         ) from exc
 
     if not isinstance(manifest, dict) or manifest.get("schema_version") != 1:
+        bad_ver = manifest.get("schema_version") if isinstance(manifest, dict) else None
         raise RulesLifecycleError(
             "UNSUPPORTED_RULES_MANIFEST",
-            f"Unsupported manifest schema_version: {manifest.get('schema_version') if isinstance(manifest, dict) else None!r}.",
+            f"Unsupported manifest schema_version: {bad_ver!r}.",
             exit_code=8,
         )
 
@@ -542,7 +549,8 @@ def update_managed_rules(
     if clean_expected_sha and not hmac.compare_digest(archive_sha256, clean_expected_sha):
         raise RulesLifecycleError(
             "PINNED_SHA256_MISMATCH",
-            f"Archive SHA-256 ({archive_sha256}) does not match pinned --sha256 ({clean_expected_sha}).",
+            f"Archive SHA-256 ({archive_sha256}) does not match "
+            f"pinned --sha256 ({clean_expected_sha}).",
             exit_code=8,
         )
 
@@ -581,7 +589,7 @@ def update_managed_rules(
             dest_file.write_bytes(content)
         (staging_dir / "manifest.json").write_bytes(manifest_bytes)
 
-        # Rust `sysdoc-scanner` compile & hash verification BEFORE swapping into active `<guard_data_dir>/rules`!
+        # Rust `sysdoc-scanner` compile & hash verification BEFORE swapping into active rules dir!
         verify = client.verify_security_rules(rules_dir=str(staging_dir))
         if not verify.valid:
             err_detail = "; ".join(verify.compile_errors) or "unknown YARA-X compile error"
@@ -697,7 +705,7 @@ def execute_security_scan(
             resolved_paths.append(str(abs_target))
         clean_paths = resolved_paths
 
-    # Adjustment #2: default `--scope` to `"explicit_paths"` when `--path` is passed without `--scope`
+    # Default `--scope` to `"explicit_paths"` when `--path` is passed without `--scope`
     if scope is None:
         effective_scope = "explicit_paths" if clean_paths else "startup_targets"
     else:
@@ -724,7 +732,7 @@ def execute_security_scan(
 
     client = EngineClient(engine_bin=engine_bin, timeout_seconds=timeout_seconds)
 
-    # Mode 2: Bring Your Own Rules (`--byor <dir_or_yar_file>`) — 100% offline, zero managed dir writes
+    # Mode 2: Bring Your Own Rules (`--byor <dir_or_yar>`) — 100% offline, zero managed dir writes
     if byor_path is not None:
         raw_byor = str(byor_path).strip()
         if not raw_byor or "\x00" in raw_byor:

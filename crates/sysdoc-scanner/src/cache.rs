@@ -5,9 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use sysdoc_core::{CoreError, PathSafetyProbe};
 
-use crate::pack::{
-    inspect_pack_digest_only, verify_and_compile_rule_pack, CompiledRulePack,
-};
+use crate::pack::{inspect_pack_digest_only, verify_and_compile_rule_pack, CompiledRulePack};
 
 struct CachedEntry {
     normalized_path: PathBuf,

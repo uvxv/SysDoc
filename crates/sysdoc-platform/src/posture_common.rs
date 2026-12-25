@@ -1,5 +1,3 @@
-
-
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Cursor, ErrorKind, Read};
@@ -134,14 +132,11 @@ pub fn evaluate_hygiene_candidates(
         if task.state.eq_ignore_ascii_case("disabled") {
             continue;
         }
-        let resolved_bin = task
-            .target_binary_path
-            .clone()
-            .or_else(|| {
-                task.command
-                    .as_deref()
-                    .and_then(extract_executable_path_from_command)
-            });
+        let resolved_bin = task.target_binary_path.clone().or_else(|| {
+            task.command
+                .as_deref()
+                .and_then(extract_executable_path_from_command)
+        });
         let Some(target_str) = resolved_bin else {
             continue;
         };
@@ -224,7 +219,9 @@ fn inspect_single_binary_target(
         Ok(meta) => {
             target_exists = true;
             is_symlink_or_reparse = meta.file_type().is_symlink()
-                || fs_ops.is_symlink_or_reparse_point(target_path).unwrap_or(false);
+                || fs_ops
+                    .is_symlink_or_reparse_point(target_path)
+                    .unwrap_or(false);
             if is_symlink_or_reparse {
                 anomalies.push("symlink_or_reparse_binary".to_string());
                 // Also detect dangling symlink target!
@@ -584,7 +581,10 @@ mod tests {
         assert_eq!(lsm_se.mode.as_deref(), Some("enforcing"));
 
         let luks = parse_linux_luks_posture(
-            &[("dm-0".to_string(), "CRYPT-LUKS2-abcdef123456-root".to_string())],
+            &[(
+                "dm-0".to_string(),
+                "CRYPT-LUKS2-abcdef123456-root".to_string(),
+            )],
             None,
         );
         assert_eq!(luks.status, "enabled");

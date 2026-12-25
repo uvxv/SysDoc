@@ -61,12 +61,16 @@ jobs:
           allow_unsafe_hits = []
           for rs in sorted((repo / "crates").rglob("*.rs")):
               rel = rs.relative_to(repo).as_posix()
-              txt = rs.read_text(encoding="utf-8")
-              if "#[cfg(target_os" in txt:
+              code_lines = [
+                  ln for ln in rs.read_text(encoding="utf-8").splitlines()
+                  if not ln.lstrip().startswith("//")
+              ]
+              code_txt = "\n".join(code_lines)
+              if "#[cfg(target_os" in code_txt:
                   cfg_hits.append(rel)
-              if "MetadataExt" in txt:
+              if "MetadataExt" in code_txt:
                   meta_hits.append(rel)
-              if "allow(unsafe_code)" in txt:
+              if "allow(unsafe_code)" in code_txt:
                   allow_unsafe_hits.append(rel)
 
           assert cfg_hits == ["crates/sysdoc-platform/src/lib.rs"], f"Unexpected #[cfg(target_os)] hits: {cfg_hits}"

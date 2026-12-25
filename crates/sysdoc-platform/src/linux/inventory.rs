@@ -297,9 +297,7 @@ pub(crate) fn collect_linux_tasks(
                 match File::open(&user_cron) {
                     Ok(mut f) => {
                         let mut s = String::new();
-                        let _ = f
-                            .take(MAX_UNIT_FILE_BYTES)
-                            .read_to_string(&mut s);
+                        let _ = f.take(MAX_UNIT_FILE_BYTES).read_to_string(&mut s);
                         let loc = user_cron.to_string_lossy().into_owned();
                         entries.extend(parse_linux_crontab_lines(
                             &s,
@@ -349,18 +347,12 @@ fn scan_systemd_timer_dir(
             "{}.service",
             timer_name.strip_suffix(".timer").unwrap_or(&timer_name)
         );
-        let svc_exec = read_bounded_string(&dir.join(&svc_name), MAX_UNIT_FILE_BYTES).and_then(
-            |svc_body| {
-                let parsed = parse_linux_systemd_service_unit(
-                    &svc_name,
-                    &svc_body,
-                    scope,
-                    false,
-                    None,
-                );
+        let svc_exec =
+            read_bounded_string(&dir.join(&svc_name), MAX_UNIT_FILE_BYTES).and_then(|svc_body| {
+                let parsed =
+                    parse_linux_systemd_service_unit(&svc_name, &svc_body, scope, false, None);
                 parsed.raw_command
-            },
-        );
+            });
         let loc = path.to_string_lossy().into_owned();
         let clean_name = timer_name.strip_suffix(".timer").unwrap_or(&timer_name);
         out.push(parse_linux_systemd_timer_unit(
@@ -415,7 +407,11 @@ pub(crate) fn collect_linux_packages(
     }
 
     // 3. Flatpak system and user apps
-    scan_flatpak_app_root(Path::new("/var/lib/flatpak/app"), StartupScope::System, &mut entries);
+    scan_flatpak_app_root(
+        Path::new("/var/lib/flatpak/app"),
+        StartupScope::System,
+        &mut entries,
+    );
     if let Some(home) = provider.user_home_dir() {
         scan_flatpak_app_root(
             &home.join(".local/share/flatpak/app"),

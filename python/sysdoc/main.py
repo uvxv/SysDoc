@@ -2744,15 +2744,9 @@ def _handle_security_posture(client: EngineClient, args: argparse.Namespace) -> 
     if args.security_command == "posture":
         inc_hygiene = not args.no_hygiene
         if args.as_json:
-            _print_json_envelope(
-                client.call("security.posture", {"include_hygiene": inc_hygiene})
-            )
+            _print_json_envelope(client.call("security.posture", {"include_hygiene": inc_hygiene}))
         else:
-            print(
-                format_security_posture(
-                    client.get_security_posture(include_hygiene=inc_hygiene)
-                )
-            )
+            print(format_security_posture(client.get_security_posture(include_hygiene=inc_hygiene)))
         return 0
     return 2
 
@@ -2848,11 +2842,7 @@ def _handle_quarantine(client: EngineClient, args: argparse.Namespace) -> int:
 
     if sub in ("add", "restore", "purge"):
         action = "quarantine" if sub == "add" else sub
-        raw_path = (
-            os.path.abspath(os.path.expanduser(args.path))
-            if sub == "add"
-            else None
-        )
+        raw_path = os.path.abspath(os.path.expanduser(args.path)) if sub == "add" else None
         finding_id = getattr(args, "finding_id", None)
         expected_sha = getattr(args, "expected_sha256", None)
         quarantine_id = getattr(args, "quarantine_id", None)
@@ -3065,7 +3055,8 @@ def _handle_schedule(args: argparse.Namespace) -> int:
             print(format_schedule_report(prev))
             print()
             reply = _prompt_confirmation(
-                f"Type 'yes' to install read-only schedule '{args.preset}' ({args.interval} @ {args.at_time}): "
+                f"Type 'yes' to install read-only schedule '{args.preset}' "
+                f"({args.interval} @ {args.at_time}): "
             )
             if reply != "yes":
                 print("Schedule installation aborted.")
@@ -3119,8 +3110,17 @@ def _prompt_confirmation(prompt: str) -> str:
 def _print_json_envelope(envelope: object) -> None:
     from dataclasses import asdict, is_dataclass
 
-    payload = asdict(envelope) if is_dataclass(envelope) else envelope
-    print(json.dumps(payload, indent=2, ensure_ascii=False))
+    def _default_serializer(obj: object) -> object:
+        if is_dataclass(obj) and not isinstance(obj, type):
+            return asdict(obj)
+        raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
+
+    payload = (
+        asdict(envelope)
+        if (is_dataclass(envelope) and not isinstance(envelope, type))
+        else envelope
+    )
+    print(json.dumps(payload, indent=2, ensure_ascii=False, default=_default_serializer))
 
 
 def _ensure_utf8_streams() -> None:

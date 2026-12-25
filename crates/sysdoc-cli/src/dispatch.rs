@@ -943,8 +943,8 @@ fn handle_security_scan(
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| runtime.guard_data_dir().join("rules"));
 
-    let result = sysdoc_platform::resolve_scan_scope_targets(runtime, &query).and_then(
-        |(target_paths, scope_notes)| {
+    let result = sysdoc_platform::resolve_scan_scope_targets(runtime, &query)
+        .and_then(|(target_paths, scope_notes)| {
             sysdoc_scanner::execute_bounded_scan(
                 &rules_path,
                 &target_paths,
@@ -953,9 +953,8 @@ fn handle_security_scan(
                 &query,
                 scanner_session.map(|s| &s.warm_cache),
             )
-        },
-    )
-    .and_then(|rep| serde_json::to_value(rep).map_err(serialization_err));
+        })
+        .and_then(|rep| serde_json::to_value(rep).map_err(serialization_err));
     wrap_core_result(request_id, started, result)
 }
 

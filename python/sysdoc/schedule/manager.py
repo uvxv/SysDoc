@@ -179,7 +179,7 @@ def _build_readonly_argv(
 
 def _quote_windows_createprocess_arg(arg: str) -> str:
     """Standard Win32 CommandLineToArgvW quoting for `<Arguments>` in Task Scheduler XML."""
-    if arg and not any(ch in arg for ch in (' ', '\t', '"')):
+    if arg and not any(ch in arg for ch in (" ", "\t", '"')):
         return arg
     out = ['"']
     backslashes = 0
@@ -218,9 +218,7 @@ def render_windows_task_xml(
         )
     else:
         schedule_xml = (
-            "      <ScheduleByDay>\n"
-            "        <DaysInterval>1</DaysInterval>\n"
-            "      </ScheduleByDay>"
+            "      <ScheduleByDay>\n        <DaysInterval>1</DaysInterval>\n      </ScheduleByDay>"
         )
 
     joined_args = " ".join(_quote_windows_createprocess_arg(a) for a in args)
@@ -341,7 +339,7 @@ def _active_backend_name(sandbox_dir: Path | None) -> str:
 
 
 def _windows_schtasks_exe() -> Path:
-    sys_root = os.environ.get("SystemRoot") or r"C:\Windows"
+    sys_root = os.environ.get("SYSTEMROOT") or r"C:\Windows"
     return Path(sys_root) / "System32" / "schtasks.exe"
 
 
@@ -371,7 +369,9 @@ def preview_schedule(
         )
         target_location = rf"\SysDoc\{clean_preset}"
     elif backend == "macos_launch_agent":
-        plist_path = Path.home() / "Library" / "LaunchAgents" / f"com.sysdoc.schedule.{clean_preset}.plist"
+        plist_path = (
+            Path.home() / "Library" / "LaunchAgents" / f"com.sysdoc.schedule.{clean_preset}.plist"
+        )
         artifact_preview = render_launchd_plist_bytes(
             clean_preset, clean_interval, hour, minute, python_exe, args
         ).decode("utf-8")
@@ -381,7 +381,10 @@ def preview_schedule(
         svc_txt, tmr_txt = render_systemd_timer_and_service(
             clean_preset, clean_interval, hour, minute, python_exe, args
         )
-        artifact_preview = f"# --- sysdoc-{clean_preset}.service ---\n{svc_txt}\n# --- sysdoc-{clean_preset}.timer ---\n{tmr_txt}"
+        artifact_preview = (
+            f"# --- sysdoc-{clean_preset}.service ---\n{svc_txt}\n"
+            f"# --- sysdoc-{clean_preset}.timer ---\n{tmr_txt}"
+        )
         target_location = str(unit_dir / f"sysdoc-{clean_preset}.timer")
     else:
         assert sandbox_dir is not None
@@ -652,15 +655,18 @@ def remove_schedule(preset: str) -> dict[str, Any]:
                     check=False,
                 )
                 if del_proc.returncode != 0:
+                    err_msg = (del_proc.stderr or del_proc.stdout).strip()
                     raise ScheduleError(
                         "SCHTASKS_DELETE_FAILED",
-                        f"Failed deleting scheduled task '{task_name}': {(del_proc.stderr or del_proc.stdout).strip()}",
+                        f"Failed deleting scheduled task '{task_name}': {err_msg}",
                         exit_code=7,
                     )
                 removed = True
 
     elif backend == "macos_launch_agent":
-        plist_path = Path.home() / "Library" / "LaunchAgents" / f"com.sysdoc.schedule.{clean_preset}.plist"
+        plist_path = (
+            Path.home() / "Library" / "LaunchAgents" / f"com.sysdoc.schedule.{clean_preset}.plist"
+        )
         target_location = str(plist_path)
         if os.path.lexists(plist_path):
             if is_symlink_or_reparse_point(plist_path):
@@ -767,7 +773,9 @@ def get_schedule_status() -> dict[str, Any]:
                 }
             )
         elif backend == "macos_launch_agent":
-            plist_path = Path.home() / "Library" / "LaunchAgents" / f"com.sysdoc.schedule.{preset}.plist"
+            plist_path = (
+                Path.home() / "Library" / "LaunchAgents" / f"com.sysdoc.schedule.{preset}.plist"
+            )
             installed = plist_path.is_file() and not is_symlink_or_reparse_point(plist_path)
             schedules.append(
                 {

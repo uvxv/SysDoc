@@ -275,10 +275,7 @@ pub struct QuarantineVaultManager<'a> {
 }
 
 impl<'a> QuarantineVaultManager<'a> {
-    pub fn new(
-        ctx: &'a dyn PlatformGuardContext,
-        keystore: &'a dyn SigningKeyProvider,
-    ) -> Self {
+    pub fn new(ctx: &'a dyn PlatformGuardContext, keystore: &'a dyn SigningKeyProvider) -> Self {
         Self { ctx, keystore }
     }
 
@@ -575,15 +572,15 @@ impl<'a> QuarantineVaultManager<'a> {
         let final_sdq_path = vault_dir.join(format!("{quarantine_id}.sdq"));
 
         let stream_res = (|| -> Result<(u64, String, String), GuardError> {
-            let mut body_out = self
-                .ctx
-                .create_private_vault_file(&tmp_body_path)
-                .map_err(|err| {
-                    GuardError::KeyStoreFailure(format!(
-                        "failed to create temporary vault payload '{}': {err}",
-                        tmp_body_path.display()
-                    ))
-                })?;
+            let mut body_out =
+                self.ctx
+                    .create_private_vault_file(&tmp_body_path)
+                    .map_err(|err| {
+                        GuardError::KeyStoreFailure(format!(
+                            "failed to create temporary vault payload '{}': {err}",
+                            tmp_body_path.display()
+                        ))
+                    })?;
 
             let mut plain_hasher = Sha256::new();
             let mut masked_hasher = Sha256::new();
@@ -620,7 +617,9 @@ impl<'a> QuarantineVaultManager<'a> {
                 total_bytes = next_total;
             }
             body_out.flush().map_err(|err| {
-                GuardError::KeyStoreFailure(format!("failed flushing temporary vault payload: {err}"))
+                GuardError::KeyStoreFailure(format!(
+                    "failed flushing temporary vault payload: {err}"
+                ))
             })?;
 
             let content_sha256 = encode_hex(&plain_hasher.finalize());
@@ -922,11 +921,9 @@ impl<'a> QuarantineVaultManager<'a> {
                 )));
             }
 
-            out.flush()
-                .and_then(|()| out.sync_all())
-                .map_err(|err| {
-                    GuardError::UnsafeTarget(format!("failed syncing restored file: {err}"))
-                })?;
+            out.flush().and_then(|()| out.sync_all()).map_err(|err| {
+                GuardError::UnsafeTarget(format!("failed syncing restored file: {err}"))
+            })?;
             Ok(())
         })();
 
@@ -1037,26 +1034,38 @@ impl<'a> QuarantineVaultManager<'a> {
 
     fn ensure_safe_vault_dir(&self) -> Result<PathBuf, GuardError> {
         let guard_dir = self.ctx.guard_data_dir();
-        self.ctx.ensure_private_vault_dir(&guard_dir).map_err(|err| {
-            GuardError::KeyStoreFailure(format!(
-                "failed creating guard directory '{}': {err}",
-                guard_dir.display()
-            ))
-        })?;
-        if self.ctx.is_symlink_or_reparse_point(&guard_dir).unwrap_or(true) {
+        self.ctx
+            .ensure_private_vault_dir(&guard_dir)
+            .map_err(|err| {
+                GuardError::KeyStoreFailure(format!(
+                    "failed creating guard directory '{}': {err}",
+                    guard_dir.display()
+                ))
+            })?;
+        if self
+            .ctx
+            .is_symlink_or_reparse_point(&guard_dir)
+            .unwrap_or(true)
+        {
             return Err(GuardError::UnsafeTarget(format!(
                 "guard data directory '{}' must not be a symlink or reparse point",
                 guard_dir.display()
             )));
         }
         let vault_dir = guard_dir.join("quarantine");
-        self.ctx.ensure_private_vault_dir(&vault_dir).map_err(|err| {
-            GuardError::KeyStoreFailure(format!(
-                "failed creating quarantine directory '{}': {err}",
-                vault_dir.display()
-            ))
-        })?;
-        if self.ctx.is_symlink_or_reparse_point(&vault_dir).unwrap_or(true) {
+        self.ctx
+            .ensure_private_vault_dir(&vault_dir)
+            .map_err(|err| {
+                GuardError::KeyStoreFailure(format!(
+                    "failed creating quarantine directory '{}': {err}",
+                    vault_dir.display()
+                ))
+            })?;
+        if self
+            .ctx
+            .is_symlink_or_reparse_point(&vault_dir)
+            .unwrap_or(true)
+        {
             return Err(GuardError::UnsafeTarget(format!(
                 "quarantine directory '{}' must not be a symlink or reparse point",
                 vault_dir.display()
@@ -1087,12 +1096,15 @@ impl<'a> QuarantineVaultManager<'a> {
                 }
             };
             let is_link = meta.file_type().is_symlink()
-                || self.ctx.is_symlink_or_reparse_point(candidate).map_err(|err| {
-                    GuardError::UnsafeTarget(format!(
-                        "failed checking symlink/reparse status of '{}': {err}",
-                        candidate.display()
-                    ))
-                })?;
+                || self
+                    .ctx
+                    .is_symlink_or_reparse_point(candidate)
+                    .map_err(|err| {
+                        GuardError::UnsafeTarget(format!(
+                            "failed checking symlink/reparse status of '{}': {err}",
+                            candidate.display()
+                        ))
+                    })?;
             if is_link {
                 return Err(GuardError::PolicyDenied(format!(
                     "quarantine target '{}' must not be a symlink or reparse point",
@@ -1108,7 +1120,10 @@ impl<'a> QuarantineVaultManager<'a> {
         }
         if let Some(parent) = raw_path.parent() {
             if !parent.as_os_str().is_empty()
-                && self.ctx.is_symlink_or_reparse_point(parent).unwrap_or(false)
+                && self
+                    .ctx
+                    .is_symlink_or_reparse_point(parent)
+                    .unwrap_or(false)
             {
                 return Err(GuardError::PolicyDenied(format!(
                     "quarantine target parent '{}' must not be a symlink or reparse point",
@@ -1136,24 +1151,24 @@ impl<'a> QuarantineVaultManager<'a> {
         let mut file = File::open(path).map_err(|e| format!("failed to open .sdq: {e}"))?;
         let vault_path_str = path.to_string_lossy().into_owned();
 
-        let (header, payload_offset) = match read_and_verify_header(&mut file, expected_id, signing_key)
-        {
-            Ok(v) => v,
-            Err(err) => {
-                return Ok(QuarantineVaultItem {
-                    quarantine_id: expected_id.to_string(),
-                    quarantined_epoch_ms: 0,
-                    original_path: "<unverified>".to_string(),
-                    file_size_bytes: 0,
-                    content_sha256: String::new(),
-                    finding_id: None,
-                    vault_path: vault_path_str,
-                    hmac_valid: false,
-                    payload_valid: false,
-                    corrupt_reason: Some(err.to_string()),
-                });
-            }
-        };
+        let (header, payload_offset) =
+            match read_and_verify_header(&mut file, expected_id, signing_key) {
+                Ok(v) => v,
+                Err(err) => {
+                    return Ok(QuarantineVaultItem {
+                        quarantine_id: expected_id.to_string(),
+                        quarantined_epoch_ms: 0,
+                        original_path: "<unverified>".to_string(),
+                        file_size_bytes: 0,
+                        content_sha256: String::new(),
+                        finding_id: None,
+                        vault_path: vault_path_str,
+                        hmac_valid: false,
+                        payload_valid: false,
+                        corrupt_reason: Some(err.to_string()),
+                    });
+                }
+            };
 
         let (payload_valid, corrupt_reason) =
             match verify_sdq_payload_stream(&mut file, payload_offset, &header, signing_key) {

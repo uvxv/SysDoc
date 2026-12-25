@@ -487,7 +487,8 @@ def render_health_report_markdown(report: dict[str, Any]) -> str:
         hyg_obj = post_hook.get("hygiene_summary") or {}
         lines.append(
             f"- **Antivirus / Endpoint Protection:** `{av_obj.get('provider') or 'N/A'}` "
-            f"(installed=`{av_obj.get('installed')}`, realtime=`{av_obj.get('realtime_protection_enabled')}`)"
+            f"(installed=`{av_obj.get('installed')}`, "
+            f"realtime=`{av_obj.get('realtime_protection_enabled')}`)"
         )
         lines.append(
             f"- **Firewall & Disk Encryption:** firewall=`{fw_obj.get('status', 'unknown')}`, "

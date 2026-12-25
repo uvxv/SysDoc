@@ -141,8 +141,8 @@ def test_baseline_capture_diff_drift_detection_and_tamper_rejection(
     assert cap_receipt["startup_entry_count"] == 1
 
     verified_a = load_and_verify_baseline(base_a)
-    assert verified_a["payload"]["services"] is None
-    assert verified_a["payload"]["security_posture"] is None
+    assert isinstance(verified_a["payload"]["services"], list)
+    assert isinstance(verified_a["payload"]["security_posture"], dict)
     assert verified_a["payload"]["security_scan"] is None
 
     # Compare baseline_a against itself -> zero drift

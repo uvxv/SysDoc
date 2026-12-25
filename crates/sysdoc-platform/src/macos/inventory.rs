@@ -87,25 +87,34 @@ fn discover_macos_launchd_items(
     Vec<AvailabilityNote>,
 ) {
     let mut notes = Vec::new();
-    let launchctl_map: BTreeMap<String, (Option<u32>, i64)> =
-        match run_fixed_command_bounded(Path::new("/bin/launchctl"), &["list"], 3500, 2 * 1024 * 1024)
-        {
-            Some((0, stdout, _)) => parse_macos_launchctl_list(&stdout),
-            _ => {
-                notes.push(AvailabilityNote {
-                    field: "services.launchctl".to_string(),
-                    reason: "launchctl_list_unavailable".to_string(),
-                });
-                BTreeMap::new()
-            }
-        };
+    let launchctl_map: BTreeMap<String, (Option<u32>, i64)> = match run_fixed_command_bounded(
+        Path::new("/bin/launchctl"),
+        &["list"],
+        3500,
+        2 * 1024 * 1024,
+    ) {
+        Some((0, stdout, _)) => parse_macos_launchctl_list(&stdout),
+        _ => {
+            notes.push(AvailabilityNote {
+                field: "services.launchctl".to_string(),
+                reason: "launchctl_list_unavailable".to_string(),
+            });
+            BTreeMap::new()
+        }
+    };
 
     let mut dirs: Vec<(PathBuf, StartupScope)> = vec![
         (PathBuf::from("/Library/LaunchAgents"), StartupScope::System),
-        (PathBuf::from("/Library/LaunchDaemons"), StartupScope::System),
+        (
+            PathBuf::from("/Library/LaunchDaemons"),
+            StartupScope::System,
+        ),
     ];
     if let Some(home) = provider.user_home_dir() {
-        dirs.push((home.join("Library").join("LaunchAgents"), StartupScope::User));
+        dirs.push((
+            home.join("Library").join("LaunchAgents"),
+            StartupScope::User,
+        ));
     }
 
     let mut services = Vec::new();
@@ -150,7 +159,11 @@ pub(crate) fn collect_macos_packages(
     let mut entries: Vec<InstalledPackageEntry> = Vec::new();
     let notes: Vec<AvailabilityNote> = Vec::new();
 
-    scan_macos_applications_dir(Path::new("/Applications"), StartupScope::System, &mut entries);
+    scan_macos_applications_dir(
+        Path::new("/Applications"),
+        StartupScope::System,
+        &mut entries,
+    );
     if let Some(home) = provider.user_home_dir() {
         scan_macos_applications_dir(&home.join("Applications"), StartupScope::User, &mut entries);
     }

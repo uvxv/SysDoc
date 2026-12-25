@@ -1,4 +1,3 @@
-
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Cursor, ErrorKind, Read};
@@ -57,12 +56,7 @@ pub fn compute_task_id(
 }
 
 /// Computes a deterministic `"pkg-<16hex>"` identifier for an installed package entry.
-pub fn compute_package_id(
-    scope: StartupScope,
-    source: &str,
-    name: &str,
-    version: &str,
-) -> String {
+pub fn compute_package_id(scope: StartupScope, source: &str, name: &str, version: &str) -> String {
     let preimage = format!(
         "sysdoc.pkg.v1|{}|{source}|{}|{version}",
         scope.as_str(),
@@ -257,14 +251,12 @@ pub(crate) fn load_sandbox_json_file<T: DeserializeOwned>(
         }
     };
     let is_link = meta.file_type().is_symlink()
-        || fs_ops
-            .is_symlink_or_reparse_point(&path)
-            .map_err(|err| {
-                CoreError::UnsafePath(format!(
-                    "failed inspecting symlink/reparse status of '{}': {err}",
-                    path.display()
-                ))
-            })?;
+        || fs_ops.is_symlink_or_reparse_point(&path).map_err(|err| {
+            CoreError::UnsafePath(format!(
+                "failed inspecting symlink/reparse status of '{}': {err}",
+                path.display()
+            ))
+        })?;
     if is_link || !meta.is_file() {
         return Err(CoreError::UnsafePath(format!(
             "sandbox inventory fixture '{}' must be a regular non-symlink file",
@@ -345,7 +337,12 @@ pub fn try_collect_sandbox_tasks(
 
     let entries: Vec<ScheduledTaskEntry> =
         load_sandbox_json_file(fs_ops, &sandbox_dir, "tasks.json")?.unwrap_or_default();
-    Ok(Some(finalize_tasks_report(entries, Vec::new(), true, query)))
+    Ok(Some(finalize_tasks_report(
+        entries,
+        Vec::new(),
+        true,
+        query,
+    )))
 }
 
 /// Checks `SYSDOC_CUSTOM_INVENTORY_DIR` and returns sandboxed `PackagesListReport` when active.
@@ -471,7 +468,12 @@ pub fn parse_windows_sc_queryex(stdout: &str) -> BTreeMap<String, (String, Optio
         let val = rhs.trim();
 
         if key == "SERVICE_NAME" {
-            flush(&mut map, &mut current_name, &mut current_state, &mut current_pid);
+            flush(
+                &mut map,
+                &mut current_name,
+                &mut current_state,
+                &mut current_pid,
+            );
             if !val.is_empty() {
                 current_name = Some(val.to_string());
             }
@@ -494,7 +496,12 @@ pub fn parse_windows_sc_queryex(stdout: &str) -> BTreeMap<String, (String, Optio
             }
         }
     }
-    flush(&mut map, &mut current_name, &mut current_state, &mut current_pid);
+    flush(
+        &mut map,
+        &mut current_name,
+        &mut current_state,
+        &mut current_pid,
+    );
     map
 }
 
@@ -502,15 +509,21 @@ pub fn parse_windows_sc_queryex(stdout: &str) -> BTreeMap<String, (String, Optio
 pub fn decode_xml_bytes_lossy(bytes: &[u8]) -> String {
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
         let units: Vec<u16> = rest
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
             .collect();
         return String::from_utf16_lossy(&units);
     }
     if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
         let units: Vec<u16> = rest
-            .chunks_exact(2)
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_be_bytes)
             .collect();
         return String::from_utf16_lossy(&units);
     }
@@ -531,8 +544,8 @@ pub fn parse_windows_task_xml(
     }
 
     let settings_block = extract_xml_tag_body(xml, "Settings").unwrap_or(xml);
-    let enabled_raw = extract_xml_tag_body(settings_block, "Enabled")
-        .map(|s| s.trim().to_ascii_lowercase());
+    let enabled_raw =
+        extract_xml_tag_body(settings_block, "Enabled").map(|s| s.trim().to_ascii_lowercase());
     let state = match enabled_raw.as_deref() {
         Some("false") => "disabled",
         Some("true") | None => "enabled",
@@ -616,9 +629,7 @@ pub fn parse_windows_task_xml(
 fn extract_xml_tag_body<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
     let open_exact = format!("<{tag}>");
     let open_attr = format!("<{tag} ");
-    let start_tag_pos = xml
-        .find(&open_exact)
-        .or_else(|| xml.find(&open_attr))?;
+    let start_tag_pos = xml.find(&open_exact).or_else(|| xml.find(&open_attr))?;
     let after_gt = xml[start_tag_pos..].find('>')? + start_tag_pos + 1;
     // Reject self-closing tag `<Tag .../>`
     if xml[start_tag_pos..after_gt].trim_end().ends_with("/>") {
@@ -850,23 +861,18 @@ pub fn parse_linux_crontab_lines(
         }
 
         let (schedule, run_as, cmd_str) = if first_tok.starts_with('@') {
-            let mut it = line.splitn(if has_user_column { 3 } else { 2 }, char::is_whitespace);
-            let sched = it.next().unwrap_or("").trim();
-            let rest = it.next().unwrap_or("").trim_start();
-            if has_user_column {
-                let mut it2 = rest.splitn(2, char::is_whitespace);
-                let usr = it2.next().unwrap_or("").trim();
-                let cmd = it2.next().unwrap_or("").trim();
-                if usr.is_empty() || cmd.is_empty() {
-                    continue;
-                }
-                (sched.to_string(), Some(usr.to_string()), cmd.to_string())
-            } else {
-                if rest.is_empty() {
-                    continue;
-                }
-                (sched.to_string(), None, rest.to_string())
+            let tokens: Vec<&str> = line.split_whitespace().collect();
+            let min_tokens = if has_user_column { 3 } else { 2 };
+            if tokens.len() < min_tokens {
+                continue;
             }
+            let sched = tokens[0].to_string();
+            let usr = has_user_column.then(|| tokens[1].to_string());
+            let cmd = skip_n_whitespace_tokens(line, if has_user_column { 2 } else { 1 });
+            if cmd.is_empty() {
+                continue;
+            }
+            (sched, usr, cmd.to_string())
         } else {
             let tokens: Vec<&str> = line.split_whitespace().collect();
             let min_tokens = if has_user_column { 7 } else { 6 };
@@ -1078,7 +1084,9 @@ pub fn parse_macos_launchctl_list(stdout: &str) -> BTreeMap<String, (Option<u32>
         if label.is_empty() {
             continue;
         }
-        let pid = (pid_col != "-").then(|| pid_col.parse::<u32>().ok()).flatten();
+        let pid = (pid_col != "-")
+            .then(|| pid_col.parse::<u32>().ok())
+            .flatten();
         let status = status_col.parse::<i64>().unwrap_or(0);
         out.insert(label, (pid, status));
     }
@@ -1466,7 +1474,8 @@ Package: removed-pkg\nStatus: deinstall ok config-files\nVersion: 1.0\n";
 
     #[test]
     fn parses_macos_launchctl_launchd_plist_and_app_info_plist() {
-        let launchctl_out = "PID\tStatus\tLabel\n412\t0\tcom.example.agent\n-\t0\tcom.example.idle\n";
+        let launchctl_out =
+            "PID\tStatus\tLabel\n412\t0\tcom.example.agent\n-\t0\tcom.example.idle\n";
         let rt = parse_macos_launchctl_list(launchctl_out);
 
         let plist_xml = br#"<?xml version="1.0" encoding="UTF-8"?>

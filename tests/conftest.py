@@ -16,10 +16,13 @@ def repo_root() -> Path:
 @pytest.fixture(scope="session")
 def compiled_engine_bin(repo_root: Path) -> Path:
     exe_name = "sysdoc-cli.exe" if os.name == "nt" else "sysdoc-cli"
-    for profile in ("debug", "release"):
-        candidate = repo_root / "target" / profile / exe_name
-        if candidate.is_file():
-            return candidate
+    candidates = [
+        repo_root / "target" / profile / exe_name
+        for profile in ("release", "debug")
+        if (repo_root / "target" / profile / exe_name).is_file()
+    ]
+    if candidates:
+        return max(candidates, key=lambda p: p.stat().st_mtime)
     pytest.fail(
         "Compiled sysdoc-cli binary not found in target/debug or target/release. "
         "Run `cargo build --workspace` before pytest."

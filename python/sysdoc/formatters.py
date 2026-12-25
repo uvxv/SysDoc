@@ -14,10 +14,10 @@ if TYPE_CHECKING:
         TraceComparisonReport,
         TraceRecordReceipt,
     )
+    from sysdoc.policy.checker import PolicyCheckReport
     from sysdoc.projects.profiles import ProjectProfile
     from sysdoc.projects.scaffold import ScaffoldResult
     from sysdoc.projects.toolchain import EnvCheckReport
-    from sysdoc.policy.checker import PolicyCheckReport
     from sysdoc.reports.generator import ReportWriteReceipt
     from sysdoc.tuning.startup_sets import (
         StartupSetApplyResult,
@@ -1574,7 +1574,8 @@ def format_services_list(report: ServicesListData) -> str:
     """Render cross-OS read-only service discovery (`services.list`)."""
     sb = " [SANDBOX]" if report.sandbox_active else ""
     lines = [
-        f"OS Services Inventory{sb} (showing {report.returned_count} of {report.matched_count} matched / {report.total_count} total)",
+        f"OS Services Inventory{sb} (showing {report.returned_count} of "
+        f"{report.matched_count} matched / {report.total_count} total)",
         "=" * 94,
         f"{'STATE':<10}  {'START':<9}  {'SCOPE':<7}  {'PID':>7}  {'NAME':<28}  {'BINARY / SOURCE'}",
         f"{'-' * 10}  {'-' * 9}  {'-' * 7}  {'-' * 7}  {'-' * 28}  {'-' * 24}",
@@ -1586,7 +1587,8 @@ def format_services_list(report: ServicesListData) -> str:
             pid_s = str(s.pid) if s.pid is not None else "-"
             bin_s = s.binary_path or s.source
             lines.append(
-                f"{s.state:<10}  {s.start_mode:<9}  {s.scope:<7}  {pid_s:>7}  {s.name[:28]:<28}  {bin_s}"
+                f"{s.state:<10}  {s.start_mode:<9}  {s.scope:<7}  "
+                f"{pid_s:>7}  {s.name[:28]:<28}  {bin_s}"
             )
     _append_availability_notes(lines, report.availability_notes)
     return "\n".join(lines)
@@ -1596,7 +1598,8 @@ def format_tasks_list(report: TasksListData) -> str:
     """Render cross-OS read-only scheduled tasks, timers, and cron jobs (`tasks.list`)."""
     sb = " [SANDBOX]" if report.sandbox_active else ""
     lines = [
-        f"Scheduled Tasks & Timers{sb} (showing {report.returned_count} of {report.matched_count} matched / {report.total_count} total)",
+        f"Scheduled Tasks & Timers{sb} (showing {report.returned_count} of "
+        f"{report.matched_count} matched / {report.total_count} total)",
         "=" * 94,
         f"{'STATE':<10}  {'SCOPE':<7}  {'SOURCE':<20}  {'NAME':<28}  {'SCHEDULE / TARGET'}",
         f"{'-' * 10}  {'-' * 7}  {'-' * 20}  {'-' * 28}  {'-' * 24}",
@@ -1608,7 +1611,8 @@ def format_tasks_list(report: TasksListData) -> str:
             sched = t.schedule_summary or "-"
             tgt = t.target_binary_path or t.location
             lines.append(
-                f"{t.state:<10}  {t.scope:<7}  {t.source[:20]:<20}  {t.name[:28]:<28}  [{sched}] {tgt}"
+                f"{t.state:<10}  {t.scope:<7}  {t.source[:20]:<20}  "
+                f"{t.name[:28]:<28}  [{sched}] {tgt}"
             )
     _append_availability_notes(lines, report.availability_notes)
     return "\n".join(lines)
@@ -1618,7 +1622,8 @@ def format_packages_list(report: PackagesListData) -> str:
     """Render cross-OS read-only installed packages inventory (`packages.list`)."""
     sb = " [SANDBOX]" if report.sandbox_active else ""
     lines = [
-        f"Installed Software Packages{sb} (showing {report.returned_count} of {report.matched_count} matched / {report.total_count} total)",
+        f"Installed Software Packages{sb} (showing {report.returned_count} of "
+        f"{report.matched_count} matched / {report.total_count} total)",
         "=" * 94,
         f"{'SOURCE':<18}  {'SCOPE':<7}  {'VERSION':<20}  {'NAME'}",
         f"{'-' * 18}  {'-' * 7}  {'-' * 20}  {'-' * 32}",
@@ -1628,15 +1633,13 @@ def format_packages_list(report: PackagesListData) -> str:
     else:
         for p in report.packages:
             pub = f" ({p.publisher})" if p.publisher else ""
-            lines.append(
-                f"{p.source[:18]:<18}  {p.scope:<7}  {p.version[:20]:<20}  {p.name}{pub}"
-            )
+            lines.append(f"{p.source[:18]:<18}  {p.scope:<7}  {p.version[:20]:<20}  {p.name}{pub}")
     _append_availability_notes(lines, report.availability_notes)
     return "\n".join(lines)
 
 
 def format_security_posture(report: SecurityPostureData) -> str:
-    """Render Tier 1 OS defense posture and objective binary hygiene anomalies (`security.posture`)."""
+    """Render Tier 1 OS defense posture and binary hygiene anomalies (`security.posture`)."""
     sb = " [SANDBOX]" if report.sandbox_active else ""
     av = report.antivirus
     mac = report.mac_enforcement
@@ -1658,20 +1661,22 @@ def format_security_posture(report: SecurityPostureData) -> str:
         f"SIP={mac.sip_enabled}, Gatekeeper={mac.gatekeeper_enabled}",
         f"Disk Encryption   : {enc.status} (provider={enc.provider or 'N/A'}, "
         f"volumes={', '.join(enc.protected_volumes) or 'none'})",
-        f"Host Firewall     : {fw.status} (provider={fw.provider or 'N/A'}, profiles={fw.profiles})",
+        f"Host Firewall     : {fw.status} "
+        f"(provider={fw.provider or 'N/A'}, profiles={fw.profiles})",
         f"Reboot Pending    : {reb.reboot_required} "
         f"({', '.join(reb.reasons) if reb.reasons else 'none'})",
         "",
-        f"Startup & Task Binary Hygiene ({hyg.anomaly_count} anomaly candidate(s) / {hyg.inspected_targets} inspected)",
+        f"Startup & Task Binary Hygiene "
+        f"({hyg.anomaly_count} anomaly candidate(s) / {hyg.inspected_targets} inspected)",
         "-" * 84,
     ]
     if not report.hygiene_candidates:
-        lines.append("No binary hygiene anomalies detected across active startup and scheduled task targets.")
+        lines.append(
+            "No binary hygiene anomalies detected across active startup and scheduled task targets."
+        )
     else:
         for c in report.hygiene_candidates:
-            lines.append(
-                f"- [{c.candidate_id}] ({c.origin_kind}) {c.origin_name}: {c.target_path}"
-            )
+            lines.append(f"- [{c.candidate_id}] ({c.origin_kind}) {c.origin_name}: {c.target_path}")
             lines.append(f"  Anomalies: {', '.join(c.anomalies)}")
 
     _append_availability_notes(lines, report.availability_notes)
@@ -1710,7 +1715,8 @@ def format_rules_verify(report: RulesVerifyData) -> str:
         f"Target            : {report.rules_dir} ({report.target_kind})",
         f"YARA-X Version    : {report.yara_x_version}",
         f"Rules Loaded      : {report.rules_loaded} ({report.rule_files_checked} file(s))",
-        f"IOC / Allowlist   : {report.ioc_hashes_loaded} IOC / {report.allowlist_hashes_loaded} allowlist",
+        f"IOC / Allowlist   : {report.ioc_hashes_loaded} IOC / "
+        f"{report.allowlist_hashes_loaded} allowlist",
         f"Rule Pack SHA-256 : {report.rule_pack_sha256 or 'none'}",
     ]
     for err in report.compile_errors:
@@ -1760,7 +1766,8 @@ def format_security_scan(report: SecurityScanData) -> str:
         lines.append("-" * 84)
         for f in report.findings:
             lines.append(
-                f"* [{f.finding_id}] {f.path} ({format_bytes(f.file_size_bytes)}, sha256={f.content_sha256})"
+                f"* [{f.finding_id}] {f.path} "
+                f"({format_bytes(f.file_size_bytes)}, sha256={f.content_sha256})"
             )
             for r in f.matched_rules:
                 tags_s = f" tags={r.tags}" if r.tags else ""
@@ -1836,7 +1843,8 @@ def format_quarantine_apply(result: QuarantineApplyData) -> str:
             f"Quarantine ID      : {result.quarantine_id}",
             f"Original Path      : {result.original_path}",
             f"Vault Container    : {result.vault_path}",
-            f"Content SHA-256    : {result.content_sha256} ({format_bytes(result.file_size_bytes)})",
+            f"Content SHA-256    : {result.content_sha256} "
+            f"({format_bytes(result.file_size_bytes)})",
             f"Vault Verified     : {'yes' if result.vault_verified else 'NO'}",
             f"Post-Check Verified: {'yes' if result.post_check_verified else 'NO'}",
             f"Audit Sequence     : {result.audit_sequence}",
@@ -1891,8 +1899,12 @@ def format_schedule_report(report: dict[str, Any]) -> str:
     if "interval" in report:
         lines.append(f"Cadence  : {report.get('interval')} @ {report.get('at_time')}")
     if "executable" in report:
-        argv_str = " ".join([str(report["executable"]), *[str(a) for a in report.get("arguments", [])]])
+        argv_str = " ".join(
+            [str(report["executable"]), *[str(a) for a in report.get("arguments", [])]]
+        )
         lines.append(f"Command  : {argv_str}")
     if "artifact_preview" in report:
-        lines.extend(["", "Artifact Preview", "----------------", str(report["artifact_preview"]).rstrip()])
+        lines.extend(
+            ["", "Artifact Preview", "----------------", str(report["artifact_preview"]).rstrip()]
+        )
     return "\n".join(lines)

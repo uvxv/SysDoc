@@ -1,4 +1,4 @@
-"""Tier 2 curated rules lifecycle (`uvxv/SysDoc-Rules` & `--byor`) and security scan orchestration."""
+"""Curated rules lifecycle (`uvxv/SysDoc-Rules` & `--byor`) and security scan orchestration."""
 
 from sysdoc.security.rules import (
     DEFAULT_RULES_REPO,

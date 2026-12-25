@@ -1,6 +1,5 @@
 //! Rule pack verification, deterministic `rule_pack_sha256` hashing
 
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
@@ -377,7 +376,8 @@ fn load_raw_pack_files(
     }
     all_pack_files.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let rule_pack_sha256 = (!all_pack_files.is_empty()).then(|| compute_rule_pack_sha256(&all_pack_files));
+    let rule_pack_sha256 =
+        (!all_pack_files.is_empty()).then(|| compute_rule_pack_sha256(&all_pack_files));
 
     Ok(RawLoadedPackFiles {
         normalized_path,
@@ -421,9 +421,7 @@ fn read_bounded_pack_file(path: &Path, running_total: &mut u64) -> Result<Vec<u8
 fn has_yara_extension(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|ext| {
-            ext.eq_ignore_ascii_case("yar") || ext.eq_ignore_ascii_case("yara")
-        })
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("yar") || ext.eq_ignore_ascii_case("yara"))
 }
 
 fn to_posix_rel_path(rel: &Path) -> String {

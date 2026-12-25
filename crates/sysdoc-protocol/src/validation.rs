@@ -1,4 +1,5 @@
 //! Strict Protocol v1 request parsing and validation.
+#![allow(clippy::result_large_err)]
 
 use std::collections::BTreeSet;
 

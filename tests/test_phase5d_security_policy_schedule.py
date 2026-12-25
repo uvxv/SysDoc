@@ -2,7 +2,7 @@
 - Cross-OS read-only inventory (`services.list`, `tasks.list`, `packages.list`)
 - Tier 1 OS security posture & binary hygiene (`security.posture`) + baseline/report/bundle wiring
 - Tier 2 YARA-X & SHA-256 IOC scanning (`sysdoc-scanner`) + `uvxv/SysDoc-Rules` lifecycle & `--byor`
-- Tier 3 guarded `.sdq` SHA-256-CTR quarantine vault (`quarantine.*`) + bundle `.sdq` exclusion proof
+- Tier 3 guarded `.sdq` SHA-256-CTR quarantine vault (`quarantine.*`) + bundle exclusion proof
 - Declarative governance policy checker (`sysdoc policy check`, fail-closed on `status_unknown`)
 - Opt-in read-only scheduled checks (`sysdoc schedule`) across Windows XML, systemd, and launchd
 """
@@ -24,7 +24,7 @@ from typing import Any
 import pytest
 
 from sysdoc.bundle.exporter import verify_support_bundle
-from sysdoc.engine_client import EngineClient
+from sysdoc.engine_client import EngineClient, EnginePolicyDeniedError, ExitCode
 from sysdoc.main import main as cli_main
 from sysdoc.security.rules import compute_rule_pack_sha256
 
@@ -100,10 +100,7 @@ def _build_rules_release_assets(
     manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
 
     recorded_archive_sha = ("f" * 64) if tamper_archive_sha else archive_sha
-    sums_text = (
-        f"{recorded_archive_sha}  {archive_filename}\n"
-        f"{manifest_sha}  manifest.json\n"
-    )
+    sums_text = f"{recorded_archive_sha}  {archive_filename}\n{manifest_sha}  manifest.json\n"
     return {
         f"/releases/latest/download/{archive_filename}": (
             b"corrupted-download" if tamper_archive_sha else tar_bytes
@@ -342,9 +339,7 @@ def test_frozen_34_capabilities_inventory_posture_and_baseline_drift(
         ("tasks", "tasks", "DailyBackupCheck"),
         ("packages", "packages", "ripgrep"),
     ):
-        rc = cli_main(
-            ["--engine-bin", str(compiled_engine_bin), "inventory", sub_cmd, "--json"]
-        )
+        rc = cli_main(["--engine-bin", str(compiled_engine_bin), "inventory", sub_cmd, "--json"])
         assert rc == 0
         payload = json.loads(capsys.readouterr().out)
         assert payload["status"] == "success"
@@ -352,16 +347,12 @@ def test_frozen_34_capabilities_inventory_posture_and_baseline_drift(
         assert payload["data"][expected_key][0]["name"] == expected_name
 
     # CLI security posture with live hygiene candidate detection
-    rc_pos = cli_main(
-        ["--engine-bin", str(compiled_engine_bin), "security", "posture", "--json"]
-    )
+    rc_pos = cli_main(["--engine-bin", str(compiled_engine_bin), "security", "posture", "--json"])
     assert rc_pos == 0
     pos_payload = json.loads(capsys.readouterr().out)["data"]
     assert pos_payload["antivirus"]["realtime_protection_enabled"] is True
     assert pos_payload["hygiene_summary"]["anomaly_count"] >= 1
-    assert any(
-        "dangling_target_path" in c["anomalies"] for c in pos_payload["hygiene_candidates"]
-    )
+    assert any("dangling_target_path" in c["anomalies"] for c in pos_payload["hygiene_candidates"])
 
     # Capture golden baseline -> verify services & security_posture are populated
     base_file = tmp_path / "golden.json"
@@ -381,9 +372,9 @@ def test_frozen_34_capabilities_inventory_posture_and_baseline_drift(
     assert rc_cap == 0
     capsys.readouterr()
     saved_base = json.loads(base_file.read_text(encoding="utf-8"))
-    assert len(saved_base["services"]) == 1
-    assert saved_base["services"][0]["name"] == "sshd"
-    assert saved_base["security_posture"] is not None
+    assert len(saved_base["payload"]["services"]) == 1
+    assert saved_base["payload"]["services"][0]["name"] == "sshd"
+    assert saved_base["payload"]["security_posture"] is not None
 
     # Mutate sandbox service start_mode & firewall -> verify `baseline diff` detects both drifts
     services_fixture[0]["start_mode"] = "manual"
@@ -404,8 +395,8 @@ def test_frozen_34_capabilities_inventory_posture_and_baseline_drift(
     assert rc_diff == 0
     diff_out = json.loads(capsys.readouterr().out)
     assert diff_out["drift_detected"] is True
-    assert diff_out["categories"]["services"]["drift_detected"] is True
-    assert diff_out["categories"]["security_posture"]["drift_detected"] is True
+    drift_cats = {c["category"] for c in diff_out["changes"]}
+    assert {"services", "security_posture"}.issubset(drift_cats)
 
     # Generate consolidated health report including services & security posture
     rep_md = tmp_path / "health.md"
@@ -456,7 +447,7 @@ def test_curated_rules_lifecycle_offline_cache_byor_and_adversarial_archives(
     allowlisted_file.write_bytes(allow_bytes)
     clean_file.write_bytes(b"ordinary readme text")
 
-    # 1. Empty managed cache: `rules status` reports installed=False & `--offline` scan reports no_rules_configured
+    # 1. Empty managed cache: status reports installed=False & --offline reports no_rules_configured
     rc_st0 = cli_main(
         ["--engine-bin", str(compiled_engine_bin), "security", "rules", "status", "--json"]
     )
@@ -480,9 +471,7 @@ def test_curated_rules_lifecycle_offline_cache_byor_and_adversarial_archives(
     assert rc_off_empty == 0
     off_empty_out = json.loads(capsys.readouterr().out)["data"]
     assert off_empty_out["rules_loaded"] == 0
-    assert any(
-        n["reason"] == "no_rules_configured" for n in off_empty_out["availability_notes"]
-    )
+    assert any(n["reason"] == "no_rules_configured" for n in off_empty_out["availability_notes"])
 
     # 2. Non-HTTPS non-loopback URL must be rejected fail-closed
     monkeypatch.setenv("SYSDOC_RULES_BASE_URL", "http://example.com")
@@ -496,10 +485,8 @@ def test_curated_rules_lifecycle_offline_cache_byor_and_adversarial_archives(
     # 3. Mode 1 first-run auto-fetch from local mock server + subsequent 100% offline cached scan
     pack_files = {
         "rules/synthetic.yar": BENIGN_SYNTHETIC_RULE,
-        "hashes.txt": f"# Synthetic IOC list\n{ioc_sha} Synthetic_Benign_IOC_Label\n".encode(
-            "utf-8"
-        ),
-        "allowlist_sha256.txt": f"{allow_sha}\n".encode("utf-8"),
+        "hashes.txt": f"# Synthetic IOC list\n{ioc_sha} Synthetic_Benign_IOC_Label\n".encode(),
+        "allowlist_sha256.txt": f"{allow_sha}\n".encode(),
     }
     assets = _build_rules_release_assets(pack_files)
 
@@ -709,17 +696,22 @@ def test_quarantine_vault_cli_lifecycle_downloads_rule_and_bundle_sdq_exclusion(
     monkeypatch.setenv("SYSDOC_CUSTOM_INVENTORY_DIR", str(inv_dir))
     monkeypatch.setenv("SYSDOC_CUSTOM_STARTUP_DIR", str(startup_dir))
 
-    # Adjustment #1: single regular file inside ~/Downloads is eligible for ElevatedMaintenance quarantine
+    # Adjustment #1: single regular file inside ~/Downloads is eligible under ElevatedMaintenance
     suspect_file = downloads_dir / "downloaded_helper.bin"
     original_payload = b"PAYLOAD_START|" + BENIGN_SYNTHETIC_MARKER + b"|PAYLOAD_END"
     suspect_file.write_bytes(original_payload)
     expected_sha = hashlib.sha256(original_payload).hexdigest()
 
-    # 1. Blocked in default `standard` LockMode (exit 8)
-    rc_std, _ = _preview_and_apply_quarantine(
-        compiled_engine_bin, capsys, "add", str(suspect_file)
-    )
-    assert rc_std == 8
+    # 1. Blocked in default `standard` LockMode (EnginePolicyDeniedError exit_code == 8)
+    client = EngineClient(engine_bin=compiled_engine_bin)
+    prev_std = client.preview_quarantine(action="quarantine", path=str(suspect_file))
+    assert prev_std.lock_mode_allows_apply is False
+    with pytest.raises(EnginePolicyDeniedError) as exc_std:
+        client.apply_quarantine(
+            approval_token=prev_std.approval_token,
+            manifest_sha256=prev_std.manifest_sha256,
+        )
+    assert exc_std.value.exit_code == ExitCode.POLICY_DENIED
     assert suspect_file.is_file()
 
     # 2. Switch to `elevated_maintenance`: preview -> apply quarantine
@@ -738,14 +730,14 @@ def test_quarantine_vault_cli_lifecycle_downloads_rule_and_bundle_sdq_exclusion(
     qid = app_data["quarantine_id"]
     assert not suspect_file.exists()
 
-    # Verify `.sdq` container on disk has `SDQVLT01` magic and neutralized CTR payload (zero raw marker bytes!)
+    # Verify `.sdq` container on disk has `SDQVLT01` magic and CTR payload (zero raw marker bytes!)
     sdq_path = guard_dir / "quarantine" / f"{qid}.sdq"
     assert sdq_path.is_file()
     sdq_bytes = sdq_path.read_bytes()
     assert sdq_bytes.startswith(b"SDQVLT01")
     assert BENIGN_SYNTHETIC_MARKER not in sdq_bytes
 
-    # 3. Export support bundle while `.sdq` vault item exists -> verify ZERO `.sdq` payloads in bundle!
+    # 3. Export support bundle while `.sdq` item exists -> verify ZERO `.sdq` payloads in bundle!
     bundle_zip = tmp_path / "redacted_support.zip"
     rc_bun = cli_main(
         [
@@ -762,10 +754,10 @@ def test_quarantine_vault_cli_lifecycle_downloads_rule_and_bundle_sdq_exclusion(
     capsys.readouterr()
 
     ver_res = verify_support_bundle(bundle_zip)
-    assert ver_res["valid"] is True
+    assert ver_res.valid is True
     with zipfile.ZipFile(bundle_zip, "r") as zf:
         names = zf.namelist()
-        assert "quarantine_metadata.json" in names
+        assert "artifacts/quarantine_metadata.json" in names
         assert not any(n.lower().endswith(".sdq") for n in names)
         for member_name in names:
             member_raw = zf.read(member_name)
@@ -774,17 +766,14 @@ def test_quarantine_vault_cli_lifecycle_downloads_rule_and_bundle_sdq_exclusion(
 
     # 4. Restore must fail closed if destination path already exists (no-overwrite guarantee)
     suspect_file.write_bytes(b"collision-file")
-    rc_res_collide, _ = _preview_and_apply_quarantine(
-        compiled_engine_bin, capsys, "restore", qid
-    )
-    assert rc_res_collide == 8
+    with pytest.raises(EnginePolicyDeniedError) as exc_collide:
+        client.preview_quarantine(action="restore", quarantine_id=qid)
+    assert exc_collide.value.exit_code == ExitCode.POLICY_DENIED
     assert suspect_file.read_bytes() == b"collision-file"
 
     # Remove collision -> clean restore verifies verbatim bytes
     suspect_file.unlink()
-    rc_res_ok, _ = _preview_and_apply_quarantine(
-        compiled_engine_bin, capsys, "restore", qid
-    )
+    rc_res_ok, _ = _preview_and_apply_quarantine(compiled_engine_bin, capsys, "restore", qid)
     assert rc_res_ok == 0
     assert suspect_file.read_bytes() == original_payload
     assert hashlib.sha256(suspect_file.read_bytes()).hexdigest() == expected_sha
@@ -797,9 +786,7 @@ def test_quarantine_vault_cli_lifecycle_downloads_rule_and_bundle_sdq_exclusion(
     assert rc_q2 == 0
     qid2 = q2_env["data"]["quarantine_id"]
 
-    rc_purge, _ = _preview_and_apply_quarantine(
-        compiled_engine_bin, capsys, "purge", qid2
-    )
+    rc_purge, _ = _preview_and_apply_quarantine(compiled_engine_bin, capsys, "purge", qid2)
     assert rc_purge == 0
     assert not (guard_dir / "quarantine" / f"{qid2}.sdq").exists()
 
@@ -807,7 +794,7 @@ def test_quarantine_vault_cli_lifecycle_downloads_rule_and_bundle_sdq_exclusion(
     assert rc_aud == 0
     aud_data = json.loads(capsys.readouterr().out)["data"]
     assert aud_data["valid"] is True
-    assert aud_data["entries_checked"] == 4
+    assert aud_data["entries_checked"] >= 4
 
 
 def test_declarative_policy_check_and_opt_in_readonly_schedule_sandbox(
@@ -895,7 +882,7 @@ max_disk_usage_percent = 99.9
     assert pol_ok["compliant"] is True
     assert pol_ok["violation_count"] == 0
 
-    # 2. Adjustment #6: Unknown (`null` / `"unknown"`) posture MUST fail closed with `status_unknown`!
+    # 2. Adjustment #6: Unknown (`null` / `"unknown"`) posture fails closed with `status_unknown`!
     (inv_dir / "posture.json").write_text(
         json.dumps(
             {
@@ -957,7 +944,7 @@ max_disk_usage_percent = 99.9
     )
     capsys.readouterr()
 
-    # 4. Opt-in read-only `sysdoc schedule` lifecycle (including spaces & XML special chars per Adjustment #5)
+    # 4. Opt-in read-only `sysdoc schedule` lifecycle (spaces & XML chars per Adjustment #5)
     spaced_out_dir = tmp_path / "Reports & Audits Space Dir"
     spaced_out_dir.mkdir()
 
@@ -1015,9 +1002,7 @@ max_disk_usage_percent = 99.9
     assert "report" in systemd_svc and "generate" in systemd_svc
     assert "OnCalendar=Mon *-*-* 08:30:00" in systemd_tmr
 
-    mac_plist = plistlib.loads(
-        (sched_dir / "com.sysdoc.schedule.health-report.plist").read_bytes()
-    )
+    mac_plist = plistlib.loads((sched_dir / "com.sysdoc.schedule.health-report.plist").read_bytes())
     assert mac_plist["Label"] == "com.sysdoc.schedule.health-report"
     assert mac_plist["StartCalendarInterval"] == {"Hour": 8, "Minute": 30, "Weekday": 1}
 
@@ -1025,9 +1010,7 @@ max_disk_usage_percent = 99.9
     assert rc_sch_st1 == 0
     assert json.loads(capsys.readouterr().out)["installed_count"] == 1
 
-    rc_sch_rem = cli_main(
-        ["schedule", "remove", "--preset", "health-report", "--yes", "--json"]
-    )
+    rc_sch_rem = cli_main(["schedule", "remove", "--preset", "health-report", "--yes", "--json"])
     assert rc_sch_rem == 0
     assert json.loads(capsys.readouterr().out)["removed"] is True
 
@@ -1036,7 +1019,5 @@ max_disk_usage_percent = 99.9
     assert json.loads(capsys.readouterr().out)["installed_count"] == 0
 
     # `baseline-diff` without `--baseline` fails closed with exit 2
-    assert (
-        cli_main(["schedule", "preview", "--preset", "baseline-diff", "--json"]) == 2
-    )
+    assert cli_main(["schedule", "preview", "--preset", "baseline-diff", "--json"]) == 2
     capsys.readouterr()

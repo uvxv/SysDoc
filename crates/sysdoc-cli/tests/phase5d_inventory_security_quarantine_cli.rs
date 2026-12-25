@@ -116,9 +116,17 @@ fn live_and_sandboxed_inventory_and_security_posture_with_hygiene_anomalies() {
 
     // 1. Live unprivileged host calls succeed cleanly with strict NDJSON envelopes
     for (cmd_name, req_id, args) in [
-        ("services.list", "live-svc", serde_json::json!({"limit": 10})),
+        (
+            "services.list",
+            "live-svc",
+            serde_json::json!({"limit": 10}),
+        ),
         ("tasks.list", "live-tsk", serde_json::json!({"limit": 10})),
-        ("packages.list", "live-pkg", serde_json::json!({"limit": 10})),
+        (
+            "packages.list",
+            "live-pkg",
+            serde_json::json!({"limit": 10}),
+        ),
         (
             "security.posture",
             "live-pos",
@@ -308,10 +316,16 @@ fn live_and_sandboxed_inventory_and_security_posture_with_hygiene_anomalies() {
         }),
     );
     assert_eq!(rc_pos, Some(0));
-    assert_eq!(pos_resp["data"]["antivirus"]["realtime_protection_enabled"], true);
+    assert_eq!(
+        pos_resp["data"]["antivirus"]["realtime_protection_enabled"],
+        true
+    );
     assert_eq!(pos_resp["data"]["firewall"]["status"], "enabled");
     let candidates = pos_resp["data"]["hygiene_candidates"].as_array().unwrap();
-    assert!(candidates.len() >= 2, "expected >=2 hygiene candidates: {candidates:?}");
+    assert!(
+        candidates.len() >= 2,
+        "expected >=2 hygiene candidates: {candidates:?}"
+    );
     let all_anomalies: Vec<&str> = candidates
         .iter()
         .flat_map(|c| {
@@ -352,13 +366,11 @@ fn scanner_supports_dir_and_single_file_rules_and_targets_warm_serve_cache_and_z
     assert_eq!(rc_empty, Some(0));
     assert_eq!(empty_resp["data"]["rules_loaded"], 0);
     assert_eq!(empty_resp["data"]["scan_status"], "no_rules_configured");
-    assert!(
-        empty_resp["data"]["availability_notes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|n| n["reason"] == "no_rules_configured")
-    );
+    assert!(empty_resp["data"]["availability_notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|n| n["reason"] == "no_rules_configured"));
 
     // 2. Write synthetic rule pack (`rules/marker.yar`, `hashes.txt` with `<hex> <label>`, `allowlist_sha256.txt`)
     let yara_hit_file = scan_dir.join("yara_hit.bin");
@@ -380,13 +392,21 @@ fn scanner_supports_dir_and_single_file_rules_and_targets_warm_serve_cache_and_z
     fs::write(&allowlisted_file, &allow_payload).unwrap();
     fs::write(&clean_file, b"benign documentation text").unwrap();
 
-    fs::write(rules_dir.join("rules").join("marker.yar"), BENIGN_SYNTHETIC_YARA).unwrap();
+    fs::write(
+        rules_dir.join("rules").join("marker.yar"),
+        BENIGN_SYNTHETIC_YARA,
+    )
+    .unwrap();
     fs::write(
         rules_dir.join("hashes.txt"),
         format!("# IOC table\n{ioc_sha} Synthetic_Test_IOC_2026\n"),
     )
     .unwrap();
-    fs::write(rules_dir.join("allowlist_sha256.txt"), format!("{allow_sha}\n")).unwrap();
+    fs::write(
+        rules_dir.join("allowlist_sha256.txt"),
+        format!("{allow_sha}\n"),
+    )
+    .unwrap();
 
     // Verify rules directory
     let (rc_ver_dir, ver_dir) = run_json(
@@ -559,7 +579,11 @@ fn quarantine_vault_enforces_lock_modes_downloads_policy_ctr_neutralization_toct
                 }
             }),
         );
-        assert_eq!(rc_blk, Some(8), "expected exit 8 for {blocked_target:?}: {resp_blk}");
+        assert_eq!(
+            rc_blk,
+            Some(8),
+            "expected exit 8 for {blocked_target:?}: {resp_blk}"
+        );
     }
 
     // User-defined `deny_zones.toml` on `Downloads` also blocks quarantine inside `Downloads`!
@@ -665,7 +689,7 @@ fn quarantine_vault_enforces_lock_modes_downloads_policy_ctr_neutralization_toct
             }),
         );
         assert_eq!(rc_p_lck, Some(0));
-        let locked_qid = p_lck["data"]["quarantine_id"].as_str().unwrap().to_string();
+        assert!(p_lck["data"]["quarantine_id"].is_null());
 
         // Hold file open allowing reads (0x01 = FILE_SHARE_READ) but denying DELETE (no FILE_SHARE_DELETE)
         let _exclusive_delete_lock = fs::OpenOptions::new()
@@ -689,11 +713,18 @@ fn quarantine_vault_enforces_lock_modes_downloads_policy_ctr_neutralization_toct
         );
         assert_ne!(rc_lck_fail, Some(0), "unlink of locked file should fail");
         assert!(dl_suspect.is_file(), "original file still exists");
-        assert!(
-            !guard_dir
-                .join("quarantine")
-                .join(format!("{locked_qid}.sdq"))
-                .exists(),
+        let leftover_sdq = guard_dir
+            .join("quarantine")
+            .read_dir()
+            .ok()
+            .map(|rd| {
+                rd.filter_map(Result::ok)
+                    .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("sdq"))
+                    .count()
+            })
+            .unwrap_or(0);
+        assert_eq!(
+            leftover_sdq, 0,
             "Adjustment #3: rolled back .sdq container must NOT remain on disk"
         );
     }
@@ -713,7 +744,6 @@ fn quarantine_vault_enforces_lock_modes_downloads_policy_ctr_neutralization_toct
         }),
     );
     assert_eq!(rc_p_ok, Some(0));
-    let qid = p_ok["data"]["quarantine_id"].as_str().unwrap().to_string();
 
     let (rc_q_ok, q_ok) = run_json(
         &mut make_env_cmd("elevated_maintenance"),
@@ -731,6 +761,7 @@ fn quarantine_vault_enforces_lock_modes_downloads_policy_ctr_neutralization_toct
     assert_eq!(rc_q_ok, Some(0));
     assert_eq!(q_ok["data"]["status"], "applied");
     assert_eq!(q_ok["data"]["vault_verified"], true);
+    let qid = q_ok["data"]["quarantine_id"].as_str().unwrap().to_string();
     assert!(!dl_suspect.exists());
 
     // Replay of consumed token fails with exit 9
@@ -870,8 +901,7 @@ fn quarantine_vault_enforces_lock_modes_downloads_policy_ctr_neutralization_toct
             }
         }),
     );
-    let qid2 = p_q2["data"]["quarantine_id"].as_str().unwrap().to_string();
-    let (rc_q2, _) = run_json(
+    let (rc_q2, q2_ok) = run_json(
         &mut make_env_cmd("elevated_maintenance"),
         serde_json::json!({
             "protocol_version": 1,
@@ -885,6 +915,7 @@ fn quarantine_vault_enforces_lock_modes_downloads_policy_ctr_neutralization_toct
         }),
     );
     assert_eq!(rc_q2, Some(0));
+    let qid2 = q2_ok["data"]["quarantine_id"].as_str().unwrap().to_string();
 
     let (_, p_prg) = run_json(
         &mut make_env_cmd("elevated_maintenance"),
@@ -912,7 +943,10 @@ fn quarantine_vault_enforces_lock_modes_downloads_policy_ctr_neutralization_toct
         }),
     );
     assert_eq!(rc_prg, Some(0));
-    assert!(!guard_dir.join("quarantine").join(format!("{qid2}.sdq")).exists());
+    assert!(!guard_dir
+        .join("quarantine")
+        .join(format!("{qid2}.sdq"))
+        .exists());
 
     let (rc_av, av) = run_json(
         &mut make_env_cmd("standard"),
@@ -925,5 +959,6 @@ fn quarantine_vault_enforces_lock_modes_downloads_policy_ctr_neutralization_toct
     );
     assert_eq!(rc_av, Some(0));
     assert_eq!(av["data"]["valid"], true);
-    assert_eq!(av["data"]["entries_checked"], 4);
+    let expected_entries: u64 = if cfg!(windows) { 9 } else { 8 };
+    assert_eq!(av["data"]["entries_checked"], expected_entries);
 }

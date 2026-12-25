@@ -31,15 +31,15 @@ use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 use sysdoc_core::{
-    validate_quarantine_list_query, validate_quarantine_preview_query, validate_security_scan_query,
-    validate_startup_backups_query, validate_startup_preview_query, validate_tuning_backups_query,
-    validate_tuning_preview_query, AvailabilityNote, CoreError, HardwareInspectionProvider,
-    InventoryInspectionProvider, LogsInspectionProvider, NetworkInspectionProvider,
-    PathSafetyProbe, QuarantineAction, QuarantineListQuery, QuarantineListReport,
-    QuarantinePreviewQuery, QuarantinePreviewReport, ScanScope, SecurityPostureProvider,
-    SecurityPostureQuery, SecurityScanQuery, StartupAction, StartupBackupsQuery,
-    StartupBackupsReport, StartupInspectionProvider, StartupKind, StartupListQuery,
-    StartupListReport, StartupPreviewQuery, StartupPreviewReport, StartupState,
+    validate_quarantine_list_query, validate_quarantine_preview_query,
+    validate_security_scan_query, validate_startup_backups_query, validate_startup_preview_query,
+    validate_tuning_backups_query, validate_tuning_preview_query, AvailabilityNote, CoreError,
+    HardwareInspectionProvider, InventoryInspectionProvider, LogsInspectionProvider,
+    NetworkInspectionProvider, PathSafetyProbe, QuarantineAction, QuarantineListQuery,
+    QuarantineListReport, QuarantinePreviewQuery, QuarantinePreviewReport, ScanScope,
+    SecurityPostureProvider, SecurityPostureQuery, SecurityScanQuery, StartupAction,
+    StartupBackupsQuery, StartupBackupsReport, StartupInspectionProvider, StartupKind,
+    StartupListQuery, StartupListReport, StartupPreviewQuery, StartupPreviewReport, StartupState,
     StorageAnalysisProvider, StorageAnalyzeQuery, StorageAnalyzeReport, StoragePreviewQuery,
     StoragePreviewReport, StorageTreeProvider, StorageTreeQuery, StorageTreeReport,
     SystemInspectionProvider, TasksListQuery, TuningAction, TuningBackend, TuningBackupsQuery,
@@ -47,11 +47,11 @@ use sysdoc_core::{
     TuningPreviewReport,
 };
 use sysdoc_guard::{
-    inspect_lock_mode, normalize_policy_path, resolve_custom_startup_dir, resolve_custom_tuning_dir,
-    BackupReceipt, DenyZonePolicy, GuardEngine, GuardError, PlatformGuardContext,
-    QuarantineMutationExecution, QuarantineMutationManifest, SafeQuarantineMutator,
-    SafeStartupMutator, SafeStorageMutator, SafeTuningMutator, SigningKeyProvider,
-    StartupMutationExecution, StartupMutationManifest, TuningBackupReceipt,
+    inspect_lock_mode, normalize_policy_path, resolve_custom_startup_dir,
+    resolve_custom_tuning_dir, BackupReceipt, DenyZonePolicy, GuardEngine, GuardError,
+    PlatformGuardContext, QuarantineMutationExecution, QuarantineMutationManifest,
+    SafeQuarantineMutator, SafeStartupMutator, SafeStorageMutator, SafeTuningMutator,
+    SigningKeyProvider, StartupMutationExecution, StartupMutationManifest, TuningBackupReceipt,
     TuningMutationExecution, TuningMutationManifest, VerifiedExecutionToken,
 };
 
@@ -65,16 +65,16 @@ pub use inventory_common::{
     run_fixed_command_bounded, scan_homebrew_cellar_dir,
 };
 pub use keystore_fs::{FsSigningKeyStore, PlatformFsOps};
+pub use logs_common::{
+    build_crash_dump_metadata_entry, compute_cutoff_epoch_ms, current_unix_epoch_ms,
+    metadata_modified_epoch_ms, read_bounded_utf8_prefix, try_collect_sandbox_logs,
+    ENV_CUSTOM_LOGS_DIR, MAX_CRASH_DIR_SCAN_FILES, MAX_DIAGNOSTIC_REPORT_PREFIX_BYTES,
+};
 pub use posture_common::{
     evaluate_hygiene_candidates, inspect_clamav_db_dir, parse_clamav_cvd_header,
     parse_linux_lsm_posture, parse_linux_luks_posture, parse_macos_alf_plist,
     parse_macos_csrutil_status, parse_macos_fdesetup_status, parse_macos_spctl_status,
     parse_macos_xprotect_plist, windows_filetime_bytes_to_epoch_ms, PlatformPostureFsOps,
-};
-pub use logs_common::{
-    build_crash_dump_metadata_entry, compute_cutoff_epoch_ms, current_unix_epoch_ms,
-    metadata_modified_epoch_ms, read_bounded_utf8_prefix, try_collect_sandbox_logs,
-    ENV_CUSTOM_LOGS_DIR, MAX_CRASH_DIR_SCAN_FILES, MAX_DIAGNOSTIC_REPORT_PREFIX_BYTES,
 };
 pub use startup_common::{
     compute_file_content_sha256, compute_registry_content_sha256, compute_startup_entry_id,
@@ -1038,10 +1038,7 @@ pub struct PlatformQuarantineMutator<'a> {
 }
 
 impl<'a> PlatformQuarantineMutator<'a> {
-    pub fn new(
-        ctx: &'a dyn PlatformGuardContext,
-        keystore: &'a dyn SigningKeyProvider,
-    ) -> Self {
+    pub fn new(ctx: &'a dyn PlatformGuardContext, keystore: &'a dyn SigningKeyProvider) -> Self {
         Self { ctx, keystore }
     }
 }
@@ -1142,7 +1139,8 @@ pub fn run_quarantine_preview(
                 .unwrap_or_default();
             let verified = mgr.load_and_verify_item(qid)?;
             let hdr = verified.header().clone();
-            let validated_dest = policy.validate_quarantine_target(Path::new(&hdr.original_path))?;
+            let validated_dest =
+                policy.validate_quarantine_target(Path::new(&hdr.original_path))?;
             if std::fs::symlink_metadata(&validated_dest).is_ok() {
                 return Err(GuardError::PolicyDenied(format!(
                     "cannot preview restore for '{}': destination '{}' already exists",
@@ -1333,8 +1331,9 @@ pub fn resolve_scan_scope_targets(
             }
         }
         ScanScope::HygieneCandidates => {
-            let posture =
-                runtime.security_posture(&SecurityPostureQuery { include_hygiene: true })?;
+            let posture = runtime.security_posture(&SecurityPostureQuery {
+                include_hygiene: true,
+            })?;
             for cand in posture.hygiene_candidates {
                 if !cand.target_exists || cand.is_symlink_or_reparse {
                     continue;

@@ -41,7 +41,7 @@ _VALID_LOCK_MODES = {"locked", "standard", "elevated_maintenance"}
 
 
 class PolicyValidationError(Exception):
-    """Raised when a policy file is missing, symlinked, oversized, malformed, or uses unknown keys."""
+    """Raised when a policy file is missing, symlinked, oversized, or uses unknown keys."""
 
     def __init__(self, code: str, message: str) -> None:
         super().__init__(message)
@@ -132,7 +132,8 @@ def load_and_validate_policy_file(policy_path: str | Path) -> tuple[Path, dict[s
     if size == 0 or size > MAX_POLICY_FILE_BYTES:
         raise PolicyValidationError(
             "POLICY_FILE_SIZE_INVALID",
-            f"Policy file '{abs_path}' must be between 1 and {MAX_POLICY_FILE_BYTES} bytes (got {size}).",
+            f"Policy file '{abs_path}' must be between 1 and "
+            f"{MAX_POLICY_FILE_BYTES} bytes (got {size}).",
         )
 
     try:
@@ -169,7 +170,8 @@ def load_and_validate_policy_file(policy_path: str | Path) -> tuple[Path, dict[s
     if unknown_top:
         raise PolicyValidationError(
             "UNKNOWN_POLICY_KEY",
-            f"Unknown top-level key(s) in policy (shell hooks forbidden): {', '.join(unknown_top)}.",
+            "Unknown top-level key(s) in policy (shell hooks forbidden): "
+            f"{', '.join(unknown_top)}.",
         )
 
     ver = doc.get("version")
@@ -210,7 +212,8 @@ def load_and_validate_policy_file(policy_path: str | Path) -> tuple[Path, dict[s
         if unknown_sec:
             raise PolicyValidationError(
                 "UNKNOWN_POLICY_KEY",
-                f"Unknown key(s) in '[{sec_label}]' (shell hooks forbidden): {', '.join(unknown_sec)}.",
+                f"Unknown key(s) in '[{sec_label}]' (shell hooks forbidden): "
+                f"{', '.join(unknown_sec)}.",
             )
 
     # Validate rule types strictly upfront
@@ -235,7 +238,8 @@ def load_and_validate_policy_file(policy_path: str | Path) -> tuple[Path, dict[s
         ):
             raise PolicyValidationError(
                 "INVALID_POLICY_TYPE",
-                f"guard.allowed_lock_modes must be a non-empty list from {sorted(_VALID_LOCK_MODES)}.",
+                "guard.allowed_lock_modes must be a non-empty list from "
+                f"{sorted(_VALID_LOCK_MODES)}.",
             )
     if "require_audit_chain_valid" in grd:
         _expect_bool(grd["require_audit_chain_valid"], "guard.require_audit_chain_valid")
@@ -357,7 +361,7 @@ def evaluate_policy_file(
             if need_ports:
                 net_conns = session.get_network_connections(listening_only=True, limit=2000)
 
-    # --- [security] assertions (Adjustment #6: fail closed on null / "unknown" when require_* = true) ---
+    # --- [security] assertions (fail closed on null / "unknown" when require_* = true) ---
     if sec.get("require_antivirus_enabled") is True:
         assert posture is not None
         av = posture.antivirus
@@ -369,7 +373,9 @@ def evaluate_policy_file(
                 {"installed": True, "realtime_protection_enabled": True, "provider": av.provider},
                 f"Active endpoint protection verified ({av.provider or 'OS AV'}).",
             )
-        elif av.installed is None or (av.installed is True and av.realtime_protection_enabled is None):
+        elif av.installed is None or (
+            av.installed is True and av.realtime_protection_enabled is None
+        ):
             record(
                 "security.require_antivirus_enabled",
                 False,
@@ -379,7 +385,8 @@ def evaluate_policy_file(
                     "realtime_protection_enabled": av.realtime_protection_enabled,
                     "reason": "status_unknown",
                 },
-                "status_unknown: antivirus active/realtime posture could not be verified unprivileged.",
+                "status_unknown: antivirus active/realtime posture could not "
+                "be verified unprivileged.",
             )
         else:
             record(
@@ -571,7 +578,11 @@ def evaluate_policy_file(
             if d.usage_percent is not None and not d.is_read_only and d.usage_percent > max_pct
         ]
         highest = max(
-            (d.usage_percent for d in sys_info.disks if d.usage_percent is not None and not d.is_read_only),
+            (
+                d.usage_percent
+                for d in sys_info.disks
+                if d.usage_percent is not None and not d.is_read_only
+            ),
             default=0.0,
         )
         record(
@@ -590,11 +601,7 @@ def evaluate_policy_file(
         assert net_conns is not None
         forbidden_set = {int(p) for p in sys_sec["forbid_listening_ports"]}
         hits = sorted(
-            {
-                c.local_port
-                for c in net_conns.connections
-                if c.local_port in forbidden_set
-            }
+            {c.local_port for c in net_conns.connections if c.local_port in forbidden_set}
         )
         record(
             "system.forbid_listening_ports",

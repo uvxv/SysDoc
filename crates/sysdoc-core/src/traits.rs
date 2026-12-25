@@ -113,8 +113,8 @@ pub trait SecurityPostureProvider: Send + Sync {
 
 /// OS-agnostic read-only filesystem safety probe injected into `sysdoc-scanner`.
 ///
-/// Implemented in `sysdoc-platform` so `sysdoc-scanner` stays 100% free of `#[cfg(target_os)]`,
-/// `MetadataExt`, `sysdoc-guard`, and `sysdoc-platform`.
+/// Implemented in `sysdoc-platform` so `sysdoc-scanner` remains 100% OS-agnostic and
+/// independent of `sysdoc-guard` and `sysdoc-platform`.
 pub trait PathSafetyProbe: Send + Sync {
     /// Returns true if `path` itself is a symlink or OS reparse point (NTFS junction/mount point) without following it.
     fn is_symlink_or_reparse_point(&self, path: &Path) -> Result<bool, std::io::Error>;

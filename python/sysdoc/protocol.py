@@ -2063,12 +2063,8 @@ class SecurityPostureData:
         return cls(
             sandbox_active=bool(raw.get("sandbox_active", False)),
             antivirus=AntivirusPostureData.from_dict(raw.get("antivirus") or {}),
-            mac_enforcement=MacEnforcementPostureData.from_dict(
-                raw.get("mac_enforcement") or {}
-            ),
-            disk_encryption=DiskEncryptionPostureData.from_dict(
-                raw.get("disk_encryption") or {}
-            ),
+            mac_enforcement=MacEnforcementPostureData.from_dict(raw.get("mac_enforcement") or {}),
+            disk_encryption=DiskEncryptionPostureData.from_dict(raw.get("disk_encryption") or {}),
             firewall=FirewallPostureData.from_dict(raw.get("firewall") or {}),
             reboot_pending=RebootPendingPostureData.from_dict(raw.get("reboot_pending") or {}),
             hygiene_summary=HygieneSummaryData.from_dict(raw.get("hygiene_summary") or {}),
@@ -2168,9 +2164,7 @@ class ScanFindingData:
             file_size_bytes=int(raw["file_size_bytes"]),
             modified_epoch_ms=int(raw.get("modified_epoch_ms", 0)),
             content_sha256=str(raw["content_sha256"]),
-            matched_rules=[
-                MatchedYaraRuleData.from_dict(r) for r in raw.get("matched_rules", [])
-            ],
+            matched_rules=[MatchedYaraRuleData.from_dict(r) for r in raw.get("matched_rules", [])],
             matched_iocs=[MatchedIocEntryData.from_dict(i) for i in raw.get("matched_iocs", [])],
         )
 

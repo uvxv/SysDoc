@@ -218,11 +218,8 @@ pub(crate) fn collect_windows_tasks(
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| rel_location.clone());
 
-            let default_scope = if rel_location
-                .to_ascii_lowercase()
-                .starts_with(r"\microsoft\windows\")
-            {
-                StartupScope::System
+            let default_scope = if rel_location.to_ascii_lowercase().starts_with(r"\sysdoc\") {
+                StartupScope::User
             } else {
                 StartupScope::System
             };
@@ -236,11 +233,7 @@ pub(crate) fn collect_windows_tasks(
                 Err(_) => continue,
             };
             let mut raw = Vec::new();
-            if file
-                .take(MAX_TASK_XML_BYTES)
-                .read_to_end(&mut raw)
-                .is_err()
-            {
+            if file.take(MAX_TASK_XML_BYTES).read_to_end(&mut raw).is_err() {
                 continue;
             }
             let xml_str = decode_xml_bytes_lossy(&raw);

@@ -221,9 +221,10 @@ fn read_windows_bitlocker_posture(
     hklm: &RegKey,
     notes: &mut Vec<AvailabilityNote>,
 ) -> DiskEncryptionPosture {
-    if let Ok(bl_key) =
-        hklm.open_subkey_with_flags(r"SYSTEM\CurrentControlSet\Control\BitLockerStatus", KEY_READ)
-    {
+    if let Ok(bl_key) = hklm.open_subkey_with_flags(
+        r"SYSTEM\CurrentControlSet\Control\BitLockerStatus",
+        KEY_READ,
+    ) {
         if let Ok(boot_status) = bl_key.get_value::<u32, _>("BootStatus") {
             if boot_status == 1 {
                 let sys_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());

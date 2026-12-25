@@ -164,8 +164,8 @@ pub fn execute_bounded_scan(
             };
 
             let p = entry.path();
-            let is_link = entry.path_is_symlink()
-                || probe.is_symlink_or_reparse_point(p).unwrap_or(true);
+            let is_link =
+                entry.path_is_symlink() || probe.is_symlink_or_reparse_point(p).unwrap_or(true);
             if is_link {
                 files_skipped_symlink = files_skipped_symlink.saturating_add(1);
                 continue;
@@ -368,9 +368,7 @@ fn scan_single_regular_file(
         .unwrap_or(0);
 
     let path_str = path.to_string_lossy().into_owned();
-    let finding_preimage = format!(
-        "sysdoc.finding.v1|{path_str}|{content_sha256}|{pack_sha_str}"
-    );
+    let finding_preimage = format!("sysdoc.finding.v1|{path_str}|{content_sha256}|{pack_sha_str}");
     let finding_digest: [u8; 32] = Sha256::digest(finding_preimage.as_bytes()).into();
     let finding_hex = encode_hex_32(&finding_digest);
     let finding_id = format!("fnd-{}", &finding_hex[..16]);
