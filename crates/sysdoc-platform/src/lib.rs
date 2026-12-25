@@ -57,7 +57,8 @@ use sysdoc_guard::{
 
 pub use common::{OsHardwareEnrichment, OsInterfaceHint, OsNetworkEnrichment};
 pub use inventory_common::{
-    compute_package_id, compute_service_id, compute_task_id, extract_executable_path_from_command,
+    compute_package_id, compute_service_id, compute_task_id, decode_xml_bytes_lossy,
+    extract_executable_path_from_command, normalize_windows_scm_start_mode,
     parse_linux_crontab_lines, parse_linux_dpkg_status, parse_linux_flatpak_metadata,
     parse_linux_rpm_qa_lines, parse_linux_systemctl_list_units, parse_linux_systemd_service_unit,
     parse_linux_systemd_timer_unit, parse_macos_app_info_plist, parse_macos_launchctl_list,
@@ -71,10 +72,11 @@ pub use logs_common::{
     ENV_CUSTOM_LOGS_DIR, MAX_CRASH_DIR_SCAN_FILES, MAX_DIAGNOSTIC_REPORT_PREFIX_BYTES,
 };
 pub use posture_common::{
-    evaluate_hygiene_candidates, inspect_clamav_db_dir, parse_clamav_cvd_header,
-    parse_linux_lsm_posture, parse_linux_luks_posture, parse_macos_alf_plist,
-    parse_macos_csrutil_status, parse_macos_fdesetup_status, parse_macos_spctl_status,
-    parse_macos_xprotect_plist, windows_filetime_bytes_to_epoch_ms, PlatformPostureFsOps,
+    compute_signature_age_hours, evaluate_hygiene_candidates, inspect_clamav_db_dir,
+    parse_clamav_cvd_header, parse_linux_lsm_posture, parse_linux_luks_posture,
+    parse_macos_alf_plist, parse_macos_csrutil_status, parse_macos_fdesetup_status,
+    parse_macos_spctl_status, parse_macos_xprotect_plist, posture_now_epoch_ms,
+    windows_filetime_bytes_to_epoch_ms, PlatformPostureFsOps,
 };
 pub use startup_common::{
     compute_file_content_sha256, compute_registry_content_sha256, compute_startup_entry_id,

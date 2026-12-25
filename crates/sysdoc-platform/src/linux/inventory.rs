@@ -294,7 +294,7 @@ pub(crate) fn collect_linux_tasks(
         for spool_base in ["/var/spool/cron/crontabs", "/var/spool/cron"] {
             let user_cron = Path::new(spool_base).join(&user);
             match File::open(&user_cron) {
-                Ok(mut f) => {
+                Ok(f) => {
                     let mut s = String::new();
                     let _ = f.take(MAX_UNIT_FILE_BYTES).read_to_string(&mut s);
                     let loc = user_cron.to_string_lossy().into_owned();

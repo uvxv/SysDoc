@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 
 use sysdoc_core::{
     AvailabilityNote, TuningAction, TuningBackend, TuningLeverEntry, TuningLeverKind,
-    TuningListReport, TuningOptionEntry,
+    TuningListReport,
 };
 use sysdoc_guard::{
     GuardEngine, GuardError, NewTuningBackup, SafeTuningMutator, TuningBackupReceipt,
