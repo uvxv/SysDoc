@@ -16,9 +16,16 @@ dev = [
     "pytest>=8.0",
     "ruff>=0.8",
 ]
+gui = [
+    "PySide6-Essentials>=6.10,<7",
+]
 
 [project.scripts]
 sysdoc = "sysdoc.main:main"
+sysdoc-gui = "sysdoc.gui.app:main"
+
+[project.gui-scripts]
+sysdoc-desktop = "sysdoc.gui.app:main"
 
 [tool.setuptools]
 package-dir = { "" = "python" }

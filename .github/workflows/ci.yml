@@ -95,14 +95,17 @@ jobs:
           forbidden_net = {"reqwest", "ureq", "hyper", "curl", "attohttpc", "isahc", "tokio"}
           assert not (deps & forbidden_net), f"sysdoc-scanner must remain 100% offline: {deps & forbidden_net}"
 
-          # 4. Zero build-tracking phase labels in docs/*.md
+          # 4. Zero build-tracking phase labels in docs/*.md and README.md
           phase_re = re.compile(r"\bPhase\s+[1-6][A-Z]?\b", re.IGNORECASE)
           doc_hits = []
-          for md in sorted((repo / "docs").glob("*.md")):
+          public_docs = sorted((repo / "docs").glob("*.md")) + [repo / "README.md"]
+          for md in public_docs:
+              if not md.is_file():
+                  continue
               for lineno, line in enumerate(md.read_text(encoding="utf-8").splitlines(), start=1):
                   if phase_re.search(line):
                       doc_hits.append(f"{md.relative_to(repo).as_posix()}:{lineno}: {line.strip()}")
-          assert not doc_hits, "Build-tracking phase labels found in docs/*.md:\n" + "\n".join(doc_hits)
+          assert not doc_hits, "Build-tracking phase labels found in public docs:\n" + "\n".join(doc_hits)
           print("6-crate architecture and documentation hygiene audit passed.")
 
       - name: Run Rust workspace tests
@@ -357,3 +360,43 @@ jobs:
               run(["sysdoc", "schedule", "preview", "--preset", "health-report", "--json"], env)
               run(["sysdoc", "schedule", "install", "--preset", "health-report", "--yes", "--json"], env)
               run(["sysdoc", "schedule", "remove", "--preset", "health-report", "--yes", "--json"], env)
+
+              # Verify stdlib-only core CLI boundary before optional PySide6 extra is installed
+              shortcut_sandbox = root / "shortcut_sandbox"
+              shortcut_sandbox.mkdir()
+              env["SYSDOC_SHORTCUT_DIR"] = str(shortcut_sandbox)
+              run(["sysdoc", "gui", "shortcut", "status", "--json"], env)
+              run(["sysdoc", "gui", "shortcut", "install", "--no-start-menu", "--json"], env)
+              run(["sysdoc", "gui", "shortcut", "remove", "--no-start-menu", "--json"], env)
+
+              missing_gui = subprocess.run(
+                  ["sysdoc", "gui"],
+                  env=env,
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              assert missing_gui.returncode == 2, f"Expected exit 2 without PySide6, got {missing_gui.returncode}"
+              assert "PySide6-Essentials" in missing_gui.stderr
+
+      - name: Install headless Qt runtime libraries (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libopengl0 \
+            libegl1 \
+            libgl1 \
+            libglib2.0-0 \
+            libdbus-1-3 \
+            libfontconfig1 \
+            libxkbcommon0
+
+      - name: Install optional desktop GUI extra
+        run: python -m pip install -e ".[dev,gui]"
+
+      - name: Run headless cross-OS PySide6 GUI tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+          SYSDOC_REQUIRE_GUI_TESTS: "1"
+        run: pytest -v tests/test_phase6a_gui.py tests/test_phase6b1_gui_workflows.py

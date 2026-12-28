@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 from sysdoc.fs_output import atomic_write_text, is_symlink_or_reparse_point
 
 if TYPE_CHECKING:
-    from sysdoc.engine_client import EngineClient
+    from sysdoc.engine_client import EngineClient, SessionEngineClient
 
 MAX_USER_DENY_ZONES_BYTES = 65_536
 
@@ -202,7 +202,7 @@ def serialize_deny_zones_toml(paths: list[str]) -> str:
     return rendered
 
 
-def list_user_deny_zones(client: EngineClient) -> dict[str, Any]:
+def list_user_deny_zones(client: EngineClient | SessionEngineClient) -> dict[str, Any]:
     """Inspect active user deny zones and `deny_zones.toml` status via `guard.status`."""
     status = client.get_guard_status()
     toml_path = Path(status.user_deny_zones_file)
@@ -221,7 +221,7 @@ def list_user_deny_zones(client: EngineClient) -> dict[str, Any]:
     }
 
 
-def add_user_deny_zone(client: EngineClient, raw_path: str) -> dict[str, Any]:
+def add_user_deny_zone(client: EngineClient | SessionEngineClient, raw_path: str) -> dict[str, Any]:
     """Validate and add an absolute path to `<guard_data_dir>/deny_zones.toml`."""
     validated = validate_user_deny_path(raw_path)
     normalized = str(normalize_longest_existing_ancestor(validated))
@@ -261,7 +261,9 @@ def add_user_deny_zone(client: EngineClient, raw_path: str) -> dict[str, Any]:
     }
 
 
-def remove_user_deny_zone(client: EngineClient, raw_path: str) -> dict[str, Any]:
+def remove_user_deny_zone(
+    client: EngineClient | SessionEngineClient, raw_path: str
+) -> dict[str, Any]:
     """Remove a user-configured path from `<guard_data_dir>/deny_zones.toml`."""
     validated = validate_user_deny_path(raw_path)
     normalized = str(normalize_longest_existing_ancestor(validated))

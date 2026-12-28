@@ -1,6 +1,6 @@
 # SysDoc System & Architecture Guide
 
-SysDoc is a cross-platform local System Management, Security Posture & Developer Environment Management utility combining a **memory-safe headless Rust engine (`sysdoc-cli`)** with an **ergonomic zero-dependency Python CLI (`sysdoc`)** over the frozen **34-command Protocol v1 NDJSON** contract.
+SysDoc is a cross-platform local System Management, Security Posture & Developer Environment Management utility combining a **memory-safe headless Rust engine (`sysdoc-cli`)** with an **ergonomic zero-dependency Python CLI (`sysdoc`)** and an **optional PySide6 desktop GUI (`sysdoc-desktop` / `sysdoc gui` / `sysdoc-gui`)** over the frozen **34-command Protocol v1 NDJSON** contract.
 
 ---
 
@@ -19,7 +19,8 @@ SysDoc enforces a strict one-way 6-crate Rust dependency graph (`unsafe_code = "
 4. **`crates/sysdoc-scanner`** *(depends ONLY on `sysdoc-core`)* — **100% read-only, 100% offline, 100% OS-agnostic** YARA-X (`yara-x v1.25.0`) and SHA-256 IOC scanning engine. Compile-time guarantee of zero mutation and zero network authority (never depends on `sysdoc-guard`, `sysdoc-platform`, or any HTTP crate). Consumes `PathSafetyProbe` from `sysdoc-core`, supports rule directories and standalone `.yar`/`.yara` files alongside directory and single-file scan targets, honors `hashes.txt` (`<64-hex> [label]`) and `allowlist_sha256.txt`, caches compiled rules in `WarmRuleCache` during `serve` sessions, never emits raw matched file bytes in JSON output, and is wired into `sysdoc-cli` behind the default-on optional Cargo feature `yara-scan`.
 5. **`crates/sysdoc-protocol`** *(depends on `sysdoc-core`, `sysdoc-guard`)* — Strict `#[serde(deny_unknown_fields)]` request parsing across all **34 frozen Protocol v1 commands**, `1 MiB` frame cap, and canonical exit codes (`0, 2..=10`).
 6. **`crates/sysdoc-cli`** *(depends on `sysdoc-core`, `sysdoc-guard`, `sysdoc-platform`, `sysdoc-protocol`, and optional `sysdoc-scanner` via `yara-scan`)* — Headless binary supporting one-shot execution (`--stdin`, `--request-json`, subcommands) and persistent session-scoped `sysdoc-cli serve` mode (`stdout` = NDJSON only; `stderr` = `tracing` diagnostics); degrades cleanly when built with `--no-default-features`.
-7. **`python/sysdoc/`** — Installable Python 3.11+ package (`shell=False`, stdlib-only runtime): `EngineClient` & `SessionEngineClient`, `fs_output` atomic non-symlink writer, `guard_config` (`deny_zones.toml`), **Developer Environment Manager (`sysdoc.projects` + `templates/`)**, **Workload Diagnostics & Controlled A/B Comparator (`sysdoc.diagnostics`)**, **Reversible Startup-Set Orchestrator (`sysdoc.tuning`)**, **Curated Rules Lifecycle (`sysdoc.security` fetching `uvxv/SysDoc-Rules` fail-closed over HTTPS + `--byor`)**, **Declarative Governance Policy Checker (`sysdoc.policy`)**, **Opt-In Read-Only Scheduler (`sysdoc.schedule`)**, **Golden Baselines (`sysdoc.baseline`)**, **Health Reports (`sysdoc.reports`)**, and **Privacy-Safe Support Bundles (`sysdoc.bundle`, permanently excluding `.sdq` payloads)**.
+7. **`python/sysdoc/`** — Installable Python 3.11+ package (`shell=False`, stdlib-only core runtime): `EngineClient` & `SessionEngineClient`, `fs_output` atomic non-symlink writer, `guard_config` (`deny_zones.toml`), **Developer Environment Manager (`sysdoc.projects` + `templates/`)**, **Workload Diagnostics & Controlled A/B Comparator (`sysdoc.diagnostics`)**, **Reversible Startup-Set Orchestrator (`sysdoc.tuning`)**, **Curated Rules Lifecycle (`sysdoc.security` fetching `uvxv/SysDoc-Rules` fail-closed over HTTPS + `--byor`)**, **Declarative Governance Policy Checker (`sysdoc.policy`)**, **Opt-In Read-Only Scheduler (`sysdoc.schedule`)**, **Golden Baselines (`sysdoc.baseline`)**, **Health Reports (`sysdoc.reports`)**, and **Privacy-Safe Support Bundles (`sysdoc.bundle`, permanently excluding `.sdq` payloads)**.
+8. **`python/sysdoc/gui/`** — Optional **PySide6 (`PySide6-Essentials`)** desktop graphical interface exposed via `pip install -e ".[gui]"` alongside the stdlib-only user-scoped launcher shortcut manager (`python/sysdoc/gui/shortcuts.py`). Communicates strictly through a dedicated non-blocking `QThread` worker (`EngineBridgeWorker`) owning a single warm `SessionEngineClient` (`sysdoc-cli serve` with clean `session.shutdown` on window close) and existing Python controllers (`guard_config.py`, `sysdoc.projects`, `sysdoc.security`) with zero duplicated OS logic and zero fabricated health percentage scores.
 
 ---
 
@@ -157,6 +158,35 @@ sysdoc project create c embedded-util --profile c-cmake --no-git
 sysdoc project create cpp math-core --profile ./my-profile.toml
 ```
 
+### Optional Desktop Graphical Interface (`sysdoc[gui]`) & Opt-In User Shortcuts
+The core `sysdoc` CLI and `sysdoc gui shortcut` manager remain 100% standard-library-only (`dependencies = []`). When the optional `gui` extra (`PySide6-Essentials>=6.10,<7`) is installed, `sysdoc-desktop` (windowless GUI entrypoint), `sysdoc gui`, and `sysdoc-gui` launch the cross-platform desktop interface without running any background daemon or system-tray persistence:
+
+```bash
+# Install optional desktop GUI support
+python -m pip install -e ".[gui]"
+
+# Launch desktop GUI (windowless `sysdoc-desktop`, or CLI launchers; shuts down `serve` on close)
+sysdoc-desktop
+sysdoc gui
+sysdoc-gui --mode advanced --theme dark
+
+# Opt-in, user-scoped Desktop / Start Menu / Applications shortcuts (100% stdlib-only)
+sysdoc gui shortcut status
+sysdoc gui shortcut install
+sysdoc gui shortcut remove
+```
+
+Key desktop architecture guarantees:
+- **Two-Axis Guard & Navigation Model:**
+  - *Axis 1 — Feature Grouping (`Simple` | `Advanced`):* Freely switchable in the top bar without a modal unlock gate so users can safely inspect any view read-only. `Simple` mode presents a calm 6-item everyday sidebar (`Home`, `Clean Up`, `Protection`, `Performance`, `Storage`, `Settings`), while `Advanced` mode unlocks the full 10-item technical workbench.
+  - *Axis 2 — Execution Authority (`Session Guard LockMode` in `App Settings`):* Every session starts on `Standard` (`Locked` available as opt-in strict read-only across all views; `Elevated Maintenance` selectable strictly inside `App Settings -> Session Guard LockMode` for the active session only, never persisted to `gui_settings.json` or `<guard_dir>/config.json`, and auto-relocking on window close). Any mutating button requiring a higher `LockMode` renders with a padlock indicator and jumps directly to `App Settings` with zero inline elevation shortcuts.
+- **Interactive Everyday Actionable Core & `ReviewConfirmDialog`:**
+  - *Storage Explorer:* Clickable mounted volumes, folder picker, proportional directory/file usage bars, 3-stage SHA-256 exact duplicate groups, and symlink-safe **Open Folder**.
+  - *Clean Up:* One-click temporary/cache junk scanner in `Simple` mode plus marker-verified developer bloat cleanup (`dev-all`, `dev-rust`, `dev-python`, `dev-node`, `dev-caches`) in `Advanced` mode.
+  - *Protection:* Tier 1 OS defense posture & startup binary hygiene cards, Tier 2 pure-Rust YARA-X & SHA-256 IOC scanner (`uvxv/SysDoc-Rules` cache status, explicit **Update Rules**, `--offline`, and `--byor`), and Tier 3 `.sdq` Quarantine Vault isolate, restore, and permanent delete controls.
+  - *Token-Gated Review Modal (`ReviewConfirmDialog`):* Every mutating `storage.apply` and `quarantine.apply` routes through Discover -> Preview (`sd2.` token) -> `ReviewConfirmDialog` (plain-English impact summary + collapsed-by-default `"Technical & Guard Details"` drawer) -> Apply -> Post-Verify -> `audit.jsonl`.
+- **Evidence-Based Telemetry & Theme Engine:** Displays verifiable cryptographic and OS posture indicators (`Guard LockMode`, `audit.jsonl` hash-chain verification, Defense Posture, smooth cubic Bézier `QPainter` timelines, and explicit `Unavailable` tooltips sourced from `AvailabilityNote`) with zero synthetic percentage health scores and zero terminal command walls, across `Dark`, `Light`, and `System Auto` themes with five accent presets persisted atomically to `<gui_config_dir>/gui_settings.json`.
+
 ---
 
 ## 3. Environment Overrides & Sandboxed Testing
@@ -175,3 +205,5 @@ sysdoc project create cpp math-core --profile ./my-profile.toml
 | `SYSDOC_CUSTOM_INVENTORY_DIR` | Isolates `services.list`, `tasks.list`, `packages.list`, and `security.posture` OS posture fields to a `DenyZonePolicy`-validated non-symlink sandbox directory (`services.json`, `tasks.json`, `packages.json`, `posture.json`). |
 | `SYSDOC_CUSTOM_SCHEDULE_DIR` | Isolates `sysdoc schedule {status,preview,install,remove}` to a validated non-symlink sandbox directory for deterministic cross-OS CI verification. |
 | `SYSDOC_RULES_BASE_URL` | Overrides the curated YARA-X rules release base URL (`https://github.com/uvxv/SysDoc-Rules` by default; enforces HTTPS except loopback `127.0.0.1`/`localhost`/`::1` test servers). |
+| `SYSDOC_GUI_CONFIG_DIR` | Redirects atomic GUI preferences persistence (`gui_settings.json`) to a validated non-symlink directory for isolated testing. |
+| `SYSDOC_SHORTCUT_DIR` | Redirects opt-in user-scoped Desktop / Start Menu / Applications shortcut creation and removal (`sysdoc gui shortcut`) to a validated non-symlink sandbox directory. |

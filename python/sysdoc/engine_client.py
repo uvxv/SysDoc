@@ -12,11 +12,13 @@ import subprocess
 import threading
 import uuid
 from collections import deque
+from collections.abc import Mapping
 from enum import IntEnum
 from pathlib import Path
 from types import TracebackType
 from typing import Any
 
+from sysdoc._subproc import windows_no_window_kwargs
 from sysdoc.protocol import (
     PROTOCOL_VERSION,
     AuditListData,
@@ -789,6 +791,15 @@ class _TypedCommandsMixin:
         return QuarantineApplyData.from_dict(resp.data)
 
 
+def _merge_subprocess_env(env_overrides: Mapping[str, str] | None) -> dict[str, str] | None:
+    if env_overrides is None:
+        return None
+    merged = os.environ.copy()
+    for key, value in env_overrides.items():
+        merged[str(key)] = str(value)
+    return merged
+
+
 class EngineClient(_TypedCommandsMixin):
     """Safe one-shot NDJSON client for invoking `sysdoc-cli` without a shell."""
 
@@ -797,11 +808,21 @@ class EngineClient(_TypedCommandsMixin):
         *,
         engine_bin: Path | str | None = None,
         timeout_seconds: float = 15.0,
+        env_overrides: Mapping[str, str] | None = None,
     ) -> None:
         if timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be greater than 0")
         self._explicit_bin = engine_bin
         self.timeout_seconds = timeout_seconds
+        self._env_overrides: dict[str, str] | None = (
+            {str(k): str(v) for k, v in env_overrides.items()}
+            if env_overrides is not None
+            else None
+        )
+
+    @property
+    def env_overrides(self) -> dict[str, str] | None:
+        return dict(self._env_overrides) if self._env_overrides is not None else None
 
     def call(
         self,
@@ -831,7 +852,9 @@ class EngineClient(_TypedCommandsMixin):
                 errors="strict",
                 shell=False,
                 timeout=self.timeout_seconds,
+                env=_merge_subprocess_env(self._env_overrides),
                 check=False,
+                **windows_no_window_kwargs(),
             )
         except subprocess.TimeoutExpired as exc:
             raise EngineTimeoutError(
@@ -902,16 +925,26 @@ class SessionEngineClient(_TypedCommandsMixin):
         *,
         engine_bin: Path | str | None = None,
         timeout_seconds: float = 15.0,
+        env_overrides: Mapping[str, str] | None = None,
     ) -> None:
         if timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be greater than 0")
         self._explicit_bin = engine_bin
         self.timeout_seconds = timeout_seconds
+        self._env_overrides: dict[str, str] | None = (
+            {str(k): str(v) for k, v in env_overrides.items()}
+            if env_overrides is not None
+            else None
+        )
         self._proc: subprocess.Popen[str] | None = None
         self._queue: queue.Queue[tuple[str, Any]] = queue.Queue()
         self._stderr_tail: deque[str] = deque(maxlen=32)
         self._closed = False
         self._lock = threading.Lock()
+
+    @property
+    def env_overrides(self) -> dict[str, str] | None:
+        return dict(self._env_overrides) if self._env_overrides is not None else None
 
     def __enter__(self) -> SessionEngineClient:
         self.start()
@@ -948,6 +981,8 @@ class SessionEngineClient(_TypedCommandsMixin):
                 errors="strict",
                 bufsize=1,
                 shell=False,
+                env=_merge_subprocess_env(self._env_overrides),
+                **windows_no_window_kwargs(),
             )
         except OSError as exc:
             raise EngineTransportError(f"Failed to start serve worker '{bin_path}': {exc}") from exc

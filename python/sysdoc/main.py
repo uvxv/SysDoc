@@ -102,6 +102,7 @@ from sysdoc.guard_config import (
     list_user_deny_zones,
     remove_user_deny_zone,
 )
+from sysdoc.gui.shortcuts import ShortcutError
 from sysdoc.policy import (
     PolicyValidationError,
     evaluate_policy_file,
@@ -1340,6 +1341,47 @@ def build_parser() -> argparse.ArgumentParser:
     sch_rem.add_argument("--yes", action="store_true")
     sch_rem.add_argument("--json", action="store_true", dest="as_json")
 
+    # gui (optional PySide6 desktop interface & stdlib shortcut manager)
+    gui_parser = subparsers.add_parser(
+        "gui",
+        help="Launch the optional SysDoc desktop GUI or manage user-scoped desktop shortcuts.",
+    )
+    gui_parser.add_argument(
+        "--mode",
+        choices=("simple", "advanced"),
+        default=None,
+        help="Override initial display mode (`simple` or `advanced`).",
+    )
+    gui_parser.add_argument(
+        "--theme",
+        choices=("system", "dark", "light"),
+        default=None,
+        help="Override initial color theme (`system`, `dark`, or `light`).",
+    )
+    gui_sub = gui_parser.add_subparsers(dest="gui_command", required=False)
+    gui_sc = gui_sub.add_parser(
+        "shortcut",
+        help="Manage opt-in, user-scoped System Doctor desktop and launcher shortcuts.",
+    )
+    gui_sc_sub = gui_sc.add_subparsers(dest="shortcut_action", required=True)
+    for sc_act, sc_help in (
+        ("status", "Inspect user-scoped System Doctor desktop/launcher shortcut status."),
+        ("install", "Create opt-in user-scoped System Doctor desktop/launcher shortcuts."),
+        ("remove", "Remove user-scoped System Doctor desktop/launcher shortcuts."),
+    ):
+        sc_p = gui_sc_sub.add_parser(sc_act, help=sc_help)
+        sc_p.add_argument(
+            "--no-desktop",
+            action="store_true",
+            help="Skip user Desktop shortcut target.",
+        )
+        sc_p.add_argument(
+            "--no-start-menu",
+            action="store_true",
+            help="Skip user Start Menu / Applications menu target.",
+        )
+        sc_p.add_argument("--json", action="store_true", dest="as_json")
+
     return parser
 
 
@@ -1392,6 +1434,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(raw_argv)
 
     try:
+        if args.top_command == "gui":
+            return _handle_gui(args)
+
         if args.top_command == "env":
             return _handle_env(args)
 
@@ -1504,6 +1549,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         TuningSetError,
         RulesLifecycleError,
         ScheduleError,
+        ShortcutError,
     ) as exc:
         if getattr(args, "as_json", False):
             _print_json_envelope(exc.to_error_envelope())
@@ -2992,6 +3038,76 @@ def _handle_quarantine_apply(
         )
         print(format_quarantine_apply(applied))
     return 0
+
+
+def _format_shortcut_report(report: dict[str, object]) -> str:
+    action = report.get("action")
+    header = f"SysDoc Desktop Shortcuts ({action})" if action else "SysDoc Desktop Shortcuts Status"
+    lines = [
+        header,
+        f"  Platform       : {report.get('platform')}",
+        f"  Installed      : {'yes' if report.get('installed') else 'no'}",
+        f"  Launcher       : {report.get('launcher_executable')}",
+    ]
+    shortcuts = report.get("shortcuts")
+    if isinstance(shortcuts, list):
+        for entry in shortcuts:
+            if isinstance(entry, dict):
+                state = "installed" if entry.get("installed") else "absent"
+                lines.append(f"  [{state}] {entry.get('kind')}: {entry.get('path')}")
+    return "\n".join(lines)
+
+
+def _handle_gui(args: argparse.Namespace) -> int:
+    if getattr(args, "gui_command", None) == "shortcut":
+        from sysdoc.gui.shortcuts import (
+            get_shortcut_status,
+            install_shortcuts,
+            remove_shortcuts,
+        )
+
+        inc_desktop = not getattr(args, "no_desktop", False)
+        inc_start = not getattr(args, "no_start_menu", False)
+        act = args.shortcut_action
+        if act == "status":
+            rep = get_shortcut_status(
+                include_desktop=inc_desktop,
+                include_start_menu=inc_start,
+            )
+        elif act == "install":
+            rep = install_shortcuts(
+                include_desktop=inc_desktop,
+                include_start_menu=inc_start,
+                timeout_seconds=max(args.timeout, 15.0),
+            )
+        elif act == "remove":
+            rep = remove_shortcuts(
+                include_desktop=inc_desktop,
+                include_start_menu=inc_start,
+            )
+        else:
+            return 2
+
+        if args.as_json:
+            _print_json_envelope(rep)
+        else:
+            print(_format_shortcut_report(rep))
+        return 0
+
+    from sysdoc.gui import GUI_MISSING_DEPENDENCY_MESSAGE
+
+    try:
+        from sysdoc.gui.app import launch_gui
+    except ImportError:
+        print(GUI_MISSING_DEPENDENCY_MESSAGE, file=sys.stderr)
+        return int(ExitCode.INVALID_CLI_USAGE)
+
+    return launch_gui(
+        engine_bin=args.engine_bin,
+        timeout_seconds=args.timeout,
+        mode_override=args.mode,
+        theme_override=args.theme,
+    )
 
 
 def _handle_policy(args: argparse.Namespace) -> int:

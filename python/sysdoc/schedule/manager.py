@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import escape as xml_escape
 
+from sysdoc._subproc import windows_no_window_kwargs
 from sysdoc.fs_output import atomic_write_bytes, atomic_write_text, is_symlink_or_reparse_point
 
 ENV_CUSTOM_SCHEDULE_DIR = "SYSDOC_CUSTOM_SCHEDULE_DIR"
@@ -500,6 +501,7 @@ def install_schedule(
                 shell=False,
                 timeout=15.0,
                 check=False,
+                **windows_no_window_kwargs(),
             )
             if proc.returncode != 0:
                 detail = (proc.stderr or proc.stdout).strip()
@@ -644,6 +646,7 @@ def remove_schedule(preset: str) -> dict[str, Any]:
                 shell=False,
                 timeout=10.0,
                 check=False,
+                **windows_no_window_kwargs(),
             )
             if q_proc.returncode == 0:
                 del_proc = subprocess.run(
@@ -653,6 +656,7 @@ def remove_schedule(preset: str) -> dict[str, Any]:
                     shell=False,
                     timeout=10.0,
                     check=False,
+                    **windows_no_window_kwargs(),
                 )
                 if del_proc.returncode != 0:
                     err_msg = (del_proc.stderr or del_proc.stdout).strip()
@@ -761,6 +765,7 @@ def get_schedule_status() -> dict[str, Any]:
                     shell=False,
                     timeout=10.0,
                     check=False,
+                    **windows_no_window_kwargs(),
                 )
                 installed = proc.returncode == 0
             schedules.append(
