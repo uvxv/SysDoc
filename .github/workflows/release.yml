@@ -141,7 +141,7 @@ jobs:
 
       - name: Build portable release archive and pin final engine binary SHA-256
         shell: bash
-        run: python scripts/package_release.py --dist-dir dist --version "${{ steps.meta.outputs.version }}" --build-archive --keep-stage-dir dist_stage
+        run: python scripts/package_release.py --build-archive --dist-dir dist --engine-bin target/release/sysdoc-cli${{ matrix.exe_ext }}
 
       - name: Build and optionally sign Windows Inno Setup installer (.exe)
         if: runner.os == 'Windows'
