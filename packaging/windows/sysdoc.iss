@@ -34,8 +34,13 @@ DefaultDirName={autopf}\SysDoc
 DefaultGroupName=System Doctor (SysDoc)
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
+#if Ver >= 0x06030000
 ArchitecturesAllowed=x64compatible arm64
 ArchitecturesInstallIn64BitMode=x64compatible arm64
+#else
+ArchitecturesAllowed=x64 arm64
+ArchitecturesInstallIn64BitMode=x64 arm64
+#endif
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern

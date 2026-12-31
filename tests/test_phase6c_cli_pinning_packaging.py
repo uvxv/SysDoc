@@ -33,6 +33,7 @@ import build_dmg  # noqa: E402
 import package_release  # noqa: E402
 from sysdoc import __version__, get_package_version  # noqa: E402
 from sysdoc.engine_client import (  # noqa: E402
+    EngineBinaryNotFoundError,
     EngineClient,
     EngineIntegrityError,
     SessionEngineClient,
@@ -726,6 +727,68 @@ def test_native_os_packagers_deb_dmg_and_inno_setup(
     assert "PrivilegesRequired=lowest" in iss_txt
     assert r"assets\light\sysdoc-app-icon-light.ico" in iss_txt
     assert "OWNER_MANUAL.md" not in iss_txt
+
+
+def test_windows_engine_bin_exe_suffix_resolution_and_release_workflow_audit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    compiled_engine_bin: Path,
+) -> None:
+    bin_dir = tmp_path / "win_bin"
+    bin_dir.mkdir()
+    exe_file = bin_dir / "sysdoc-cli.exe"
+    shutil.copyfile(compiled_engine_bin, exe_file)
+    suffixless = bin_dir / "sysdoc-cli"
+
+    # 1. On `win32`, suffixless `sysdoc-cli` resolves to `sysdoc-cli.exe` when `.exe` exists.
+    monkeypatch.setattr(package_release.sys, "platform", "win32")
+    resolved = package_release.resolve_engine_bin_for_packaging(suffixless)
+    assert resolved == exe_file
+
+    dist_dir = tmp_path / "win_dist"
+    archive_res = package_release.build_release_archive(
+        dist_dir=dist_dir,
+        engine_bin=suffixless,
+        os_name="windows",
+        arch_name="x86_64",
+        archive_format="zip",
+    )
+    assert Path(archive_res["archive_path"]).is_file()
+    assert Path(archive_res["engine_source"]) == exe_file
+
+    # 2. Non-win32 does NOT silently append `.exe`; missing suffix or missing both fails closed.
+    monkeypatch.setattr(package_release.sys, "platform", "linux")
+    with pytest.raises(EngineBinaryNotFoundError):
+        package_release.resolve_engine_bin_for_packaging(suffixless)
+
+    monkeypatch.setattr(package_release.sys, "platform", "win32")
+    with pytest.raises(EngineBinaryNotFoundError):
+        package_release.resolve_engine_bin_for_packaging(bin_dir / "sysdoc-cli.bin")
+    with pytest.raises(EngineBinaryNotFoundError):
+        package_release.resolve_engine_bin_for_packaging(bin_dir / "missing-engine")
+
+    # 3. Symlinked `.exe` fallback still fails closed via `lstat` check before packaging.
+    sym_dir = tmp_path / "win_sym"
+    sym_dir.mkdir()
+    sym_exe = sym_dir / "sysdoc-cli.exe"
+    if _try_create_symlink(exe_file, sym_exe):
+        with pytest.raises(EngineIntegrityError, match="symlink"):
+            package_release.build_release_archive(
+                dist_dir=tmp_path / "sym_dist",
+                engine_bin=sym_dir / "sysdoc-cli",
+                os_name="windows",
+                arch_name="x86_64",
+                archive_format="zip",
+            )
+
+    # 4. Audit `.github/workflows/release.yml` for undefined matrix keys and `dist_stage` contract.
+    rel_yml = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    matrix_refs = set(re.findall(r"\bmatrix\.([A-Za-z0-9_]+)", rel_yml))
+    assert matrix_refs <= {"os", "artifact_label"}, (
+        f"Undefined matrix keys in release.yml: {matrix_refs}"
+    )
+    assert "runner.os == 'Windows' && '.exe' || ''" in rel_yml
+    assert "--keep-stage-dir dist_stage" in rel_yml
 
 
 def test_public_docs_readme_assets_and_zero_phase_labels() -> None:
