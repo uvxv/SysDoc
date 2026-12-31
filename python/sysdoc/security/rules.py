@@ -17,9 +17,11 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from sysdoc.engine_client import EngineClient
+from sysdoc.engine_client import EngineClient, SessionEngineClient
 from sysdoc.fs_output import is_symlink_or_reparse_point
 from sysdoc.protocol import RulesVerifyData, SecurityScanData
+
+EngineLike = EngineClient | SessionEngineClient
 
 DEFAULT_RULES_REPO = "uvxv/SysDoc-Rules"
 ENV_RULES_BASE_URL = "SYSDOC_RULES_BASE_URL"
@@ -316,7 +318,7 @@ def _extract_and_validate_rules_tar_in_memory(archive_bytes: bytes) -> dict[str,
     return extracted
 
 
-def _resolve_guard_rules_dir(client: EngineClient) -> tuple[Path, Path]:
+def _resolve_guard_rules_dir(client: EngineLike) -> tuple[Path, Path]:
     guard = client.get_guard_status()
     guard_dir = Path(os.path.abspath(guard.data_dir))
     if os.path.lexists(guard_dir) and is_symlink_or_reparse_point(guard_dir):
@@ -339,11 +341,16 @@ def get_managed_rules_status(
     *,
     engine_bin: str | Path | None = None,
     timeout_seconds: float = 15.0,
+    client: EngineLike | None = None,
 ) -> dict[str, Any]:
     """Inspect the local managed rules pack in `<guard_data_dir>/rules/` 100% offline."""
-    client = EngineClient(engine_bin=engine_bin, timeout_seconds=timeout_seconds)
-    _guard_dir, rules_dir = _resolve_guard_rules_dir(client)
-    verify = client.verify_security_rules(rules_dir=str(rules_dir))
+    active_client: EngineLike = (
+        client
+        if client is not None
+        else EngineClient(engine_bin=engine_bin, timeout_seconds=timeout_seconds)
+    )
+    _guard_dir, rules_dir = _resolve_guard_rules_dir(active_client)
+    verify = active_client.verify_security_rules(rules_dir=str(rules_dir))
 
     manifest_meta: dict[str, Any] | None = None
     manifest_path = rules_dir / "manifest.json"
@@ -388,9 +395,14 @@ def verify_rules_pack(
     *,
     engine_bin: str | Path | None = None,
     timeout_seconds: float = 15.0,
+    client: EngineLike | None = None,
 ) -> RulesVerifyData:
     """Verify a managed rules directory, BYOR rules directory, or single `.yar`/`.yara` file."""
-    client = EngineClient(engine_bin=engine_bin, timeout_seconds=timeout_seconds)
+    active_client: EngineLike = (
+        client
+        if client is not None
+        else EngineClient(engine_bin=engine_bin, timeout_seconds=timeout_seconds)
+    )
     resolved: str | None = None
     if rules_dir is not None:
         raw_str = str(rules_dir).strip()
@@ -408,7 +420,7 @@ def verify_rules_pack(
                 exit_code=8,
             )
         resolved = str(abs_p)
-    return client.verify_security_rules(rules_dir=resolved)
+    return active_client.verify_security_rules(rules_dir=resolved)
 
 
 def update_managed_rules(
@@ -418,6 +430,7 @@ def update_managed_rules(
     expected_archive_sha256: str | None = None,
     engine_bin: str | Path | None = None,
     timeout_seconds: float = 20.0,
+    client: EngineLike | None = None,
 ) -> dict[str, Any]:
     """Fail-closed fetch, verify, compile-test, and atomic swap of `uvxv/SysDoc-Rules`."""
     clean_repo = repo.strip()
@@ -463,8 +476,12 @@ def update_managed_rules(
             else f"https://github.com/{clean_repo}/releases/latest/download"
         )
 
-    client = EngineClient(engine_bin=engine_bin, timeout_seconds=timeout_seconds)
-    guard_dir, rules_dir = _resolve_guard_rules_dir(client)
+    active_client: EngineLike = (
+        client
+        if client is not None
+        else EngineClient(engine_bin=engine_bin, timeout_seconds=timeout_seconds)
+    )
+    guard_dir, rules_dir = _resolve_guard_rules_dir(active_client)
     guard_dir.mkdir(parents=True, exist_ok=True)
     if is_symlink_or_reparse_point(guard_dir):
         raise RulesLifecycleError(
@@ -590,7 +607,7 @@ def update_managed_rules(
         (staging_dir / "manifest.json").write_bytes(manifest_bytes)
 
         # Rust `sysdoc-scanner` compile & hash verification BEFORE swapping into active rules dir!
-        verify = client.verify_security_rules(rules_dir=str(staging_dir))
+        verify = active_client.verify_security_rules(rules_dir=str(staging_dir))
         if not verify.valid:
             err_detail = "; ".join(verify.compile_errors) or "unknown YARA-X compile error"
             raise RulesLifecycleError(
@@ -664,6 +681,7 @@ def execute_security_scan(
     repo: str = DEFAULT_RULES_REPO,
     engine_bin: str | Path | None = None,
     timeout_seconds: float = 30.0,
+    client: EngineLike | None = None,
 ) -> tuple[SecurityScanData, dict[str, Any] | None]:
     """Orchestrate Mode 1 (managed offline/first-run pack) or Mode 2 (`--byor` dir/file) scan."""
     if byor_path is not None and refresh_rules:
@@ -730,7 +748,11 @@ def execute_security_scan(
             exit_code=2,
         )
 
-    client = EngineClient(engine_bin=engine_bin, timeout_seconds=timeout_seconds)
+    active_client: EngineLike = (
+        client
+        if client is not None
+        else EngineClient(engine_bin=engine_bin, timeout_seconds=timeout_seconds)
+    )
 
     # Mode 2: Bring Your Own Rules (`--byor <dir_or_yar>`) — 100% offline, zero managed dir writes
     if byor_path is not None:
@@ -760,7 +782,7 @@ def execute_security_scan(
                 f"Single-file --byor target '{abs_byor}' must end with '.yar' or '.yara'.",
                 exit_code=2,
             )
-        scan_rep = client.run_security_scan(
+        scan_rep = active_client.run_security_scan(
             scope=effective_scope,
             paths=clean_paths,
             rules_dir=str(abs_byor),
@@ -771,7 +793,7 @@ def execute_security_scan(
         return scan_rep, None
 
     # Mode 1: Default Managed Offline Pack (`<guard_data_dir>/rules/`)
-    _guard_dir, managed_rules_dir = _resolve_guard_rules_dir(client)
+    _guard_dir, managed_rules_dir = _resolve_guard_rules_dir(active_client)
     rules_update_receipt: dict[str, Any] | None = None
 
     if refresh_rules:
@@ -779,9 +801,10 @@ def execute_security_scan(
             repo=repo,
             engine_bin=engine_bin,
             timeout_seconds=timeout_seconds,
+            client=active_client,
         )
     else:
-        verify = client.verify_security_rules(rules_dir=str(managed_rules_dir))
+        verify = active_client.verify_security_rules(rules_dir=str(managed_rules_dir))
         has_active_rules = verify.valid and (
             verify.rules_loaded > 0 or verify.ioc_hashes_loaded > 0
         )
@@ -790,9 +813,10 @@ def execute_security_scan(
                 repo=repo,
                 engine_bin=engine_bin,
                 timeout_seconds=timeout_seconds,
+                client=active_client,
             )
 
-    scan_rep = client.run_security_scan(
+    scan_rep = active_client.run_security_scan(
         scope=effective_scope,
         paths=clean_paths,
         rules_dir=str(managed_rules_dir),

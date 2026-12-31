@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from sysdoc._subproc import windows_no_window_kwargs
 from sysdoc.projects.errors import ProjectError, ProjectValidationError
 from sysdoc.projects.profiles import (
     ProjectProfile,
@@ -369,6 +370,7 @@ def _run_venv_step(target_dir: Path, warnings: list[str]) -> ToolStepRecord:
                     errors="replace",
                     timeout=_VENV_SUBPROCESS_TIMEOUT_SECONDS,
                     check=False,
+                    **windows_no_window_kwargs(),
                 )
                 if proc.returncode == 0 and (venv_dir / "pyvenv.cfg").is_file():
                     return ToolStepRecord(
@@ -414,6 +416,7 @@ def _run_git_init_step(target_dir: Path, warnings: list[str]) -> ToolStepRecord:
             errors="replace",
             timeout=_GIT_INIT_TIMEOUT_SECONDS,
             check=False,
+            **windows_no_window_kwargs(),
         )
     except subprocess.TimeoutExpired:
         msg = f"`git init` timed out after {_GIT_INIT_TIMEOUT_SECONDS:.1f}s; skipped Git setup."
@@ -689,6 +692,7 @@ def scaffold_project(
                     errors="replace",
                     timeout=_CARGO_INIT_TIMEOUT_SECONDS,
                     check=False,
+                    **windows_no_window_kwargs(),
                 )
                 cargo_toml_p = target_dir / "Cargo.toml"
                 main_rs_p = target_dir / "src" / "main.rs"

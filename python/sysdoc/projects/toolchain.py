@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from sysdoc._subproc import windows_no_window_kwargs
 from sysdoc.projects.errors import ProjectValidationError
 
 SUPPORTED_STACKS: tuple[str, ...] = ("python", "rust", "c", "cpp")
@@ -268,6 +269,7 @@ def _probe_command(
             errors="replace",
             timeout=timeout_seconds,
             check=False,
+            **windows_no_window_kwargs(),
         )
     except FileNotFoundError:
         return ToolProbeResult(
