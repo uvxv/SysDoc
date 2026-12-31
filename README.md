@@ -4,6 +4,15 @@
     <img alt="System Doctor (SysDoc)" src="assets/brand/sysdoc-logo-light.svg" width="640">
   </picture>
   <p><strong>Honest, local system health, safe cleanup, offline threat scanning, and developer setup for Windows, Linux, and macOS.</strong></p>
+  <p>
+    <a href="https://github.com/uvxv/SysDoc/releases"><img alt="Version v0.1.0" src="https://img.shields.io/badge/version-v0.1.0-2563eb"></a>
+    <a href="https://github.com/uvxv/SysDoc/actions/workflows/ci.yml"><img alt="CI Status" src="https://github.com/uvxv/SysDoc/actions/workflows/ci.yml/badge.svg"></a>
+    <a href="docs/platform-notes.md"><img alt="Platforms: Windows | Linux | macOS" src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-0f172a"></a>
+    <a href="pyproject.toml"><img alt="Python 3.11+ (stdlib core)" src="https://img.shields.io/badge/python-3.11%2B%20(stdlib%20core)-3776ab?logo=python&logoColor=white"></a>
+    <a href="Cargo.toml"><img alt="Rust 1.95+ (unsafe forbid)" src="https://img.shields.io/badge/rust-1.95%2B%20(unsafe%20forbid)-b7410e?logo=rust&logoColor=white"></a>
+    <a href="docs/sysdoc-system-guide.md"><img alt="YARA-X 1.25.0 Offline" src="https://img.shields.io/badge/YARA--X-1.25.0%20offline-0d9488"></a>
+    <a href="LICENSE"><img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-16a34a"></a>
+  </p>
 </div>
 
 System Doctor tools are built to help you understand how your computer is really doing, fix slowdowns and clutter safely, check your local security defenses offline, and set up clean developer workspaces—without background bloatware, cloud accounts, or made-up "optimization scores."
