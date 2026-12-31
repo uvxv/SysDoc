@@ -1,0 +1,350 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run full 3-OS packaging, smoke tests, and SHA256SUMS verification without publishing a GitHub Release"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-package:
+    name: Package (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact_label: linux-x86_64
+          - os: windows-latest
+            artifact_label: windows-x86_64
+          - os: macos-latest
+            artifact_label: macos-arm64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: Resolve release version
+        id: meta
+        shell: python
+        run: |
+          import os, tomllib
+          from pathlib import Path
+
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          if ref_name.startswith("v") and len(ref_name) > 1:
+              version = ref_name[1:]
+          else:
+              parsed = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+              version = parsed["project"]["version"]
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"version={version}\n")
+          print(f"Resolved release version: {version}")
+
+      - name: Run Rust & Python verification tests
+        run: |
+          cargo test --workspace
+          pytest -v
+
+      - name: Build release Rust engine binary
+        run: cargo build --workspace --release
+
+      - name: Sign raw Windows engine binary before manifest pinning (optional secret-gated)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          WINDOWS_PFX_BASE64: ${{ secrets.WINDOWS_PFX_BASE64 }}
+          WINDOWS_PFX_PASSWORD: ${{ secrets.WINDOWS_PFX_PASSWORD }}
+          WINDOWS_TIMESTAMP_URL: ${{ secrets.WINDOWS_TIMESTAMP_URL }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_PFX_BASE64) -or [string]::IsNullOrWhiteSpace($env:WINDOWS_PFX_PASSWORD)) {
+            Write-Host "[signing] WINDOWS_PFX_BASE64 / WINDOWS_PFX_PASSWORD secrets not configured — leaving sysdoc-cli.exe unsigned."
+            exit 0
+          }
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter "signtool.exe" -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match "\\x64\\signtool\.exe$" } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+          if (-not $signtool) {
+            throw "signtool.exe not found on Windows runner while signing secrets were provided."
+          }
+          $pfxPath = Join-Path $env:RUNNER_TEMP "sysdoc-codesign.pfx"
+          $tsUrl = if ([string]::IsNullOrWhiteSpace($env:WINDOWS_TIMESTAMP_URL)) { "http://timestamp.digicert.com" } else { $env:WINDOWS_TIMESTAMP_URL }
+          try {
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_PFX_BASE64))
+            & $signtool.FullName sign /fd SHA256 /f $pfxPath /p $env:WINDOWS_PFX_PASSWORD /tr $tsUrl /td SHA256 "target\release\sysdoc-cli.exe"
+            if ($LASTEXITCODE -ne 0) { throw "Authenticode signing of sysdoc-cli.exe failed ($LASTEXITCODE)." }
+            Write-Host "[signing] Signed target\release\sysdoc-cli.exe prior to engine_manifest.json SHA-256 pinning."
+          } finally {
+            if (Test-Path $pfxPath) { Remove-Item -Force $pfxPath }
+          }
+
+      - name: Import macOS signing certificate and sign raw engine binary before pinning (optional secret-gated)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_CODESIGN_IDENTITY: ${{ secrets.MACOS_CODESIGN_IDENTITY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${MACOS_CERT_P12_BASE64:-}" || -z "${MACOS_CERT_PASSWORD:-}" || -z "${MACOS_CODESIGN_IDENTITY:-}" ]]; then
+            echo "[signing] MACOS_CERT_P12_BASE64 / MACOS_CODESIGN_IDENTITY secrets not configured — leaving sysdoc-cli unsigned."
+            exit 0
+          fi
+          KEYCHAIN_PATH="$RUNNER_TEMP/sysdoc-signing.keychain-db"
+          KEYCHAIN_PASS="$(uuidgen)"
+          P12_PATH="$RUNNER_TEMP/sysdoc-cert.p12"
+          echo "$MACOS_CERT_P12_BASE64" | base64 --decode > "$P12_PATH"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$P12_PATH" -P "$MACOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          rm -f "$P12_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH" login.keychain-db || security list-keychain -d user -s "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          codesign --force --options runtime --timestamp --sign "$MACOS_CODESIGN_IDENTITY" target/release/sysdoc-cli
+          codesign --verify --verbose=2 target/release/sysdoc-cli
+          echo "[signing] Signed target/release/sysdoc-cli prior to engine_manifest.json SHA-256 pinning."
+
+      - name: Build portable release archive and pin final engine binary SHA-256
+        run: |
+          python scripts/package_release.py \
+            --dist-dir dist \
+            --version "${{ steps.meta.outputs.version }}" \
+            --build-archive \
+            --keep-stage-dir dist_stage
+
+      - name: Build and optionally sign Windows Inno Setup installer (.exe)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          WINDOWS_PFX_BASE64: ${{ secrets.WINDOWS_PFX_BASE64 }}
+          WINDOWS_PFX_PASSWORD: ${{ secrets.WINDOWS_PFX_PASSWORD }}
+          WINDOWS_TIMESTAMP_URL: ${{ secrets.WINDOWS_TIMESTAMP_URL }}
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          if (-not (Test-Path $iscc)) {
+            throw "Inno Setup compiler (ISCC.exe) is unavailable."
+          }
+          $stageFull = (Resolve-Path "dist_stage").Path
+          $distFull = (Resolve-Path "dist").Path
+          & $iscc "/DAppVersion=${{ steps.meta.outputs.version }}" "/DStageDir=$stageFull" "/DOutputDir=$distFull" "packaging\windows\sysdoc.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC.exe failed ($LASTEXITCODE)." }
+
+          $installer = Get-ChildItem "dist" -Filter "sysdoc-*-setup.exe" | Select-Object -First 1
+          if (-not $installer) { throw "Expected Windows setup .exe was not produced." }
+
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_PFX_BASE64) -or [string]::IsNullOrWhiteSpace($env:WINDOWS_PFX_PASSWORD)) {
+            Write-Host "[signing] WINDOWS_PFX_BASE64 not configured — leaving $($installer.Name) unsigned."
+            exit 0
+          }
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter "signtool.exe" |
+            Where-Object { $_.FullName -match "\\x64\\signtool\.exe$" } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+          $pfxPath = Join-Path $env:RUNNER_TEMP "sysdoc-installer-codesign.pfx"
+          $tsUrl = if ([string]::IsNullOrWhiteSpace($env:WINDOWS_TIMESTAMP_URL)) { "http://timestamp.digicert.com" } else { $env:WINDOWS_TIMESTAMP_URL }
+          try {
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_PFX_BASE64))
+            & $signtool.FullName sign /fd SHA256 /f $pfxPath /p $env:WINDOWS_PFX_PASSWORD /tr $tsUrl /td SHA256 $installer.FullName
+            if ($LASTEXITCODE -ne 0) { throw "Authenticode signing of Windows setup .exe failed ($LASTEXITCODE)." }
+            Write-Host "[signing] Signed $($installer.Name)."
+          } finally {
+            if (Test-Path $pfxPath) { Remove-Item -Force $pfxPath }
+          }
+
+      - name: Build Linux Debian package (.deb)
+        if: runner.os == 'Linux'
+        run: |
+          python packaging/linux/build_deb.py \
+            --dist-dir dist \
+            --version "${{ steps.meta.outputs.version }}" \
+            --engine-bin target/release/sysdoc-cli
+          dpkg-deb --info dist/sysdoc_${{ steps.meta.outputs.version }}_*.deb
+
+      - name: Build and optionally sign/notarize macOS disk image (.dmg)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          MACOS_CODESIGN_IDENTITY: ${{ secrets.MACOS_CODESIGN_IDENTITY }}
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_NOTARY_APPLE_ID: ${{ secrets.MACOS_NOTARY_APPLE_ID }}
+          MACOS_NOTARY_TEAM_ID: ${{ secrets.MACOS_NOTARY_TEAM_ID }}
+          MACOS_NOTARY_PASSWORD: ${{ secrets.MACOS_NOTARY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          SIGN_ARGS=()
+          if [[ -n "${MACOS_CERT_P12_BASE64:-}" && -n "${MACOS_CODESIGN_IDENTITY:-}" ]]; then
+            SIGN_ARGS+=(--codesign-identity "$MACOS_CODESIGN_IDENTITY")
+          fi
+          python packaging/macos/build_dmg.py \
+            --dist-dir dist \
+            --version "${{ steps.meta.outputs.version }}" \
+            --engine-bin target/release/sysdoc-cli \
+            "${SIGN_ARGS[@]+"${SIGN_ARGS[@]}"}"
+
+          DMG_FILE="$(ls dist/sysdoc-${{ steps.meta.outputs.version }}-macos-*.dmg | head -n 1)"
+          if [[ -n "${MACOS_CERT_P12_BASE64:-}" && -n "${MACOS_CODESIGN_IDENTITY:-}" ]]; then
+            codesign --force --timestamp --sign "$MACOS_CODESIGN_IDENTITY" "$DMG_FILE"
+            echo "[signing] Signed outer DMG $DMG_FILE."
+            if [[ -n "${MACOS_NOTARY_APPLE_ID:-}" && -n "${MACOS_NOTARY_TEAM_ID:-}" && -n "${MACOS_NOTARY_PASSWORD:-}" ]]; then
+              xcrun notarytool submit "$DMG_FILE" \
+                --apple-id "$MACOS_NOTARY_APPLE_ID" \
+                --team-id "$MACOS_NOTARY_TEAM_ID" \
+                --password "$MACOS_NOTARY_PASSWORD" \
+                --wait
+              xcrun stapler staple "$DMG_FILE"
+              echo "[signing] Notarized and stapled $DMG_FILE."
+            else
+              echo "[signing] MACOS_NOTARY_* secrets not configured — skipping Apple notarization."
+            fi
+          else
+            echo "[signing] macOS signing secrets not configured — leaving $DMG_FILE unsigned."
+          fi
+
+      - name: Cleanup temporary macOS signing keychain
+        if: always() && runner.os == 'macOS'
+        shell: bash
+        run: |
+          KEYCHAIN_PATH="$RUNNER_TEMP/sysdoc-signing.keychain-db"
+          if [[ -f "$KEYCHAIN_PATH" ]]; then
+            security delete-keychain "$KEYCHAIN_PATH" || true
+          fi
+
+      - name: Write per-OS SHA256SUMS and execute valid + 1-byte tamper smoke tests
+        run: |
+          python scripts/package_release.py \
+            --dist-dir dist \
+            --write-sums \
+            --verify-sums \
+            --smoke-test-archive
+
+      - name: Upload per-OS release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.artifact_label }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Aggregate SHA256SUMS & Publish Release
+    needs: build-and-package
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Download all OS release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: downloaded-artifacts
+
+      - name: Assemble release assets and build unified SHA256SUMS last
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          find downloaded-artifacts -type f ! -name "SHA256SUMS*" -exec cp -v {} release-assets/ \;
+          python scripts/package_release.py \
+            --dist-dir release-assets \
+            --write-sums \
+            --verify-sums
+          (cd release-assets && sha256sum -c SHA256SUMS)
+          cat release-assets/SHA256SUMS
+
+      - name: Sign unified SHA256SUMS with GPG / Cosign (optional secret-gated)
+        shell: bash
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+          COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${GPG_PRIVATE_KEY:-}" ]]; then
+            export GNUPGHOME="$(mktemp -d)"
+            echo "$GPG_PRIVATE_KEY" | gpg --batch --import
+            if [[ -n "${GPG_PASSPHRASE:-}" ]]; then
+              gpg --batch --yes --pinentry-mode loopback --passphrase "$GPG_PASSPHRASE" \
+                --armor --detach-sign --output release-assets/SHA256SUMS.asc release-assets/SHA256SUMS
+            else
+              gpg --batch --yes --armor --detach-sign \
+                --output release-assets/SHA256SUMS.asc release-assets/SHA256SUMS
+            fi
+            gpg --verify release-assets/SHA256SUMS.asc release-assets/SHA256SUMS
+            rm -rf "$GNUPGHOME"
+            echo "[signing] Created and verified release-assets/SHA256SUMS.asc."
+          else
+            echo "[signing] GPG_PRIVATE_KEY secret not configured — skipping SHA256SUMS.asc GPG signature."
+          fi
+
+          if [[ -n "${COSIGN_PRIVATE_KEY:-}" ]]; then
+            if command -v cosign >/dev/null 2>&1; then
+              COSIGN_KEY_FILE="$(mktemp)"
+              printf '%s\n' "$COSIGN_PRIVATE_KEY" > "$COSIGN_KEY_FILE"
+              COSIGN_PASSWORD="${COSIGN_PASSWORD:-}" cosign sign-blob --yes \
+                --key "$COSIGN_KEY_FILE" \
+                --output-signature release-assets/SHA256SUMS.sig \
+                release-assets/SHA256SUMS
+              rm -f "$COSIGN_KEY_FILE"
+              echo "[signing] Created release-assets/SHA256SUMS.sig with Cosign."
+            else
+              echo "[signing] cosign binary not installed on runner — skipping Cosign signature."
+            fi
+          else
+            echo "[signing] COSIGN_PRIVATE_KEY secret not configured — skipping Cosign signature."
+          fi
+
+      - name: Upload unified release bundle workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sysdoc-unified-release-bundle
+          path: release-assets/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release on version tags (skipped in dry_run)
+        if: startsWith(github.ref, 'refs/tags/v') && inputs.dry_run != true
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true
+          fail_on_unmatched_files: true

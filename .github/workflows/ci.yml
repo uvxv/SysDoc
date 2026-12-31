@@ -95,10 +95,13 @@ jobs:
           forbidden_net = {"reqwest", "ureq", "hyper", "curl", "attohttpc", "isahc", "tokio"}
           assert not (deps & forbidden_net), f"sysdoc-scanner must remain 100% offline: {deps & forbidden_net}"
 
-          # 4. Zero build-tracking phase labels in docs/*.md and README.md
+          # 4. Zero build-tracking phase labels in public docs and verified README asset paths
           phase_re = re.compile(r"\bPhase\s+[1-6][A-Z]?\b", re.IGNORECASE)
           doc_hits = []
-          public_docs = sorted((repo / "docs").glob("*.md")) + [repo / "README.md"]
+          public_docs = sorted((repo / "docs").glob("*.md")) + [
+              repo / "README.md",
+              repo / "OWNER_MANUAL.md",
+          ]
           for md in public_docs:
               if not md.is_file():
                   continue
@@ -106,6 +109,11 @@ jobs:
                   if phase_re.search(line):
                       doc_hits.append(f"{md.relative_to(repo).as_posix()}:{lineno}: {line.strip()}")
           assert not doc_hits, "Build-tracking phase labels found in public docs:\n" + "\n".join(doc_hits)
+
+          readme_text = (repo / "README.md").read_text(encoding="utf-8")
+          asset_refs = sorted(set(re.findall(r"assets/[A-Za-z0-9_./-]+", readme_text)))
+          missing_assets = [rel for rel in asset_refs if not (repo / rel).exists()]
+          assert not missing_assets, f"Missing assets referenced in README.md: {missing_assets}"
           print("6-crate architecture and documentation hygiene audit passed.")
 
       - name: Run Rust workspace tests
@@ -116,8 +124,8 @@ jobs:
 
       - name: Run Ruff lint and format checks
         run: |
-          ruff check python tests
-          ruff format --check python tests
+          ruff check python tests scripts packaging
+          ruff format --check python tests scripts packaging
 
       - name: Run Python and integration tests
         run: pytest -v
@@ -149,7 +157,9 @@ jobs:
               env["SYSDOC_CUSTOM_CLEAN_ROOTS"] = str(clean_dir)
               env["SYSDOC_CUSTOM_STARTUP_DIR"] = str(startup_dir)
 
+              run(["sysdoc", "--version"], env)
               run(["sysdoc", "capabilities"], env)
+              run(["sysdoc", "engine", "verify", "--json"], env)
               run(["sysdoc", "system", "info", "--no-cpu-sample"], env)
               run(["sysdoc", "system", "processes", "--limit", "5", "--sort", "cpu", "--no-cpu-sample"], env)
               run(["sysdoc", "system", "monitor", "--iterations", "2", "--interval", "0.25", "--limit", "5"], env)
@@ -379,6 +389,22 @@ jobs:
               assert missing_gui.returncode == 2, f"Expected exit 2 without PySide6, got {missing_gui.returncode}"
               assert "PySide6-Essentials" in missing_gui.stderr
 
+              # Cross-OS portable archive dry-run, SHA256SUMS verification, and 1-byte tamper smoke test
+              pkg_dist = root / "pkg_dist"
+              run(
+                  [
+                      sys.executable,
+                      "scripts/package_release.py",
+                      "--dist-dir",
+                      str(pkg_dist),
+                      "--build-archive",
+                      "--write-sums",
+                      "--verify-sums",
+                      "--smoke-test-archive",
+                  ],
+                  env,
+              )
+
       - name: Install headless Qt runtime libraries (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -399,4 +425,4 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
           SYSDOC_REQUIRE_GUI_TESTS: "1"
-        run: pytest -v tests/test_phase6a_gui.py tests/test_phase6b1_gui_workflows.py
+        run: pytest -v tests/test_phase6a_gui.py tests/test_phase6b1_gui_workflows.py tests/test_phase6c_cli_pinning_packaging.py
