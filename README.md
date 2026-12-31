@@ -3,12 +3,6 @@
     <source media="(prefers-color-scheme: dark)" srcset="assets/brand/sysdoc-logo-dark.svg">
     <img alt="System Doctor (SysDoc)" src="assets/brand/sysdoc-logo-light.svg" width="640">
   </picture>
-
-  <h1>
-    <img alt="SD" src="assets/light/sysdoc-app-icon-light-1024x1024.png" width="32" align="absmiddle">
-    System Doctor (<code>SysDoc</code>)
-  </h1>
-
   <p><strong>Honest, local system health, safe cleanup, offline threat scanning, and developer setup for Windows, Linux, and macOS.</strong></p>
 </div>
 
@@ -205,26 +199,9 @@ sysdoc project create python my-api --dry-run
 sysdoc project create rust fast-tool --dir ~/Projects
 ```
 
----
-
-## Why You Can Trust SysDoc
-
-1. **100% Local & Offline by Default:** SysDoc runs no background telemetry, phone-home analytics, or cloud services. The pure-Rust `sysdoc-scanner` crate has zero network dependencies—network access occurs *only* when you explicitly run `sysdoc security rules update` (or click **Update Rules**) over HTTPS.
-2. **Honest Metrics—Zero Fake Percentage Scores:** SysDoc never invents `"System Health: 74%"` scare-ware numbers. Every indicator comes from real OS sensors, cryptographic hash checks, or explicit availability notes when an unprivileged OS boundary hides a field.
-3. **Two-Axis Guard Model (`Simple` | `Advanced` Separate from `LockMode`):** Browsing technical views never grants destructive authority. Execution permissions are governed independently by `LockMode`:
-   - `Locked`: Strict read-only mode—every change is blocked.
-   - `Standard` *(default)*: Allows previewed temporary and developer-bloat cleanup only.
-   - `Elevated Maintenance`: Session-only opt-in mode required for reversible startup toggles, OS power-plan changes, and `.sdq` quarantine vault actions (auto-relocks to `Standard` when you close the Desktop App).
-4. **Protected Folders (`DenyZonePolicy` + `deny_zones.toml`):** Operating-system directories, home root, `Documents`, `Desktop`, `Pictures`, `.ssh`, `.gnupg`, `.aws`, and `.git` repositories are hard-protected against cleanup, and you can add your own protected paths with `sysdoc guard deny-zones add <path>` (or in Desktop App **Settings**).
-5. **Preview-First Cryptographic Approval (`sd2.` HMAC Tokens) & Backups:** Every mutating action previews exact targets first, mints a short-lived single-use `sd2.` HMAC-SHA256 token bound to the preview's `manifest_sha256`, writes verified backups before startup/power edits, neutralizes quarantined files inside authenticated `.sdq` containers, and records every operation in a hash-chained `audit.jsonl` log (`sysdoc audit verify`).
-6. **Memory-Safe, Fail-Closed Engine:** The 6-crate Rust engine enforces `unsafe_code = "forbid"`, rejects symlinks and NTFS reparse points before touching files, never uses shell interpolation (`shell=False`), and verifies `sysdoc-cli` SHA-256 binary integrity in constant time before spawning.
-
----
-
 ## Documentation & License
 
 - **[System Architecture & Operations Guide](docs/sysdoc-system-guide.md)** — Subsystem overview, Two-Axis Desktop App architecture, engine SHA-256 pinning, and environment variables.
 - **[Protocol v1 Specification](docs/protocol-v1.md)** — Wire contract, NDJSON schemas, and canonical exit codes (`0, 2..=10`).
 - **[Cross-Platform Capability Matrix](docs/platform-notes.md)** — Windows, Linux, and macOS provider details and unprivileged OS boundaries.
-- **[Owner's Engineering & Maintenance Manual](OWNER_MANUAL.md)** — Deep-dive crate anatomy, release packaging recipes, and verification gates.
 - **[License](LICENSE)** — Dual-licensed under **MIT OR Apache-2.0** at your option.

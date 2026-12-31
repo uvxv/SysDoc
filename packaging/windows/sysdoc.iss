@@ -64,7 +64,6 @@ Source: "{#StageDir}\docs\*"; DestDir: "{app}\docs"; Flags: ignoreversion recurs
 Source: "{#StageDir}\pyproject.toml"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\README.md"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#StageDir}\OWNER_MANUAL.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\System Doctor"; Filename: "{app}\bin\sysdoc-gui.cmd"; WorkingDir: "{app}"; IconFilename: "{app}\assets\light\sysdoc-app-icon-light.ico"; Comment: "System Doctor (SysDoc) Desktop Application"

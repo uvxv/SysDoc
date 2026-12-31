@@ -371,12 +371,12 @@ def stage_release_directory(
         manifest_payload=manifest_payload,
     )
 
-    # Copy verified assets, docs, LICENSE, README.md, and OWNER_MANUAL.md.
+    # Copy verified public assets, docs, LICENSE, and README.md (exclude private local files).
     copy_clean_tree(repo_root / "assets", stage_root / "assets")
     if (repo_root / "docs").is_dir():
         copy_clean_tree(repo_root / "docs", stage_root / "docs")
 
-    for doc_name in ("LICENSE", "README.md", "OWNER_MANUAL.md"):
+    for doc_name in ("LICENSE", "README.md"):
         doc_src = repo_root / doc_name
         _ensure_safe_source_file(doc_src)
         _copy_regular_file(doc_src, stage_root / doc_name)

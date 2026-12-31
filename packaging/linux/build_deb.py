@@ -131,7 +131,6 @@ def stage_deb_tree(
     doc_dir = deb_root / "usr" / "share" / "doc" / "sysdoc"
     _write_mode(doc_dir / "copyright", (repo_root / "LICENSE").read_bytes(), 0o644)
     _write_mode(doc_dir / "README.md", (repo_root / "README.md").read_bytes(), 0o644)
-    _write_mode(doc_dir / "OWNER_MANUAL.md", (repo_root / "OWNER_MANUAL.md").read_bytes(), 0o644)
 
     # Compute Installed-Size (in KiB) and `DEBIAN/md5sums`.
     total_bytes = 0

@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import time
 import zipfile
 from pathlib import Path
@@ -550,6 +551,43 @@ def test_package_release_archives_wheel_sums_and_tamper_smoke_test(
     assert Path(zip_res["archive_path"]).is_file()
     assert Path(tgz_res["archive_path"]).is_file()
     assert not (REPO_ROOT / "python" / "sysdoc" / PACKAGE_MANIFEST_FILENAME).exists()
+    assert not (stage_keep / "OWNER_MANUAL.md").exists()
+
+    with zipfile.ZipFile(zip_res["archive_path"], "r") as zf_check:
+        assert not any(Path(n).name == "OWNER_MANUAL.md" for n in zf_check.namelist())
+    with tarfile.open(tgz_res["archive_path"], "r:gz") as tf_check:
+        assert not any(Path(n).name == "OWNER_MANUAL.md" for n in tf_check.getnames())
+
+    # Prove `OWNER_MANUAL.md` is excluded even on CI checkouts where it is absent from REPO_ROOT.
+    synth_repo = tmp_path / "repo_with_private_manual"
+    synth_repo.mkdir()
+    shutil.copyfile(REPO_ROOT / "pyproject.toml", synth_repo / "pyproject.toml")
+    shutil.copyfile(REPO_ROOT / "LICENSE", synth_repo / "LICENSE")
+    shutil.copyfile(REPO_ROOT / "README.md", synth_repo / "README.md")
+    (synth_repo / "OWNER_MANUAL.md").write_text("PRIVATE LOCAL MANUAL\n", encoding="utf-8")
+    shutil.copytree(REPO_ROOT / "python", synth_repo / "python")
+    (synth_repo / "assets").mkdir()
+    (synth_repo / "assets" / "placeholder.svg").write_text("<svg/>\n", encoding="utf-8")
+    (synth_repo / "docs").mkdir()
+    (synth_repo / "docs" / "guide.md").write_text("# Guide\n", encoding="utf-8")
+
+    synth_dist = tmp_path / "synth_dist"
+    synth_zip = package_release.build_release_archive(
+        dist_dir=synth_dist,
+        repo_root=synth_repo,
+        engine_bin=compiled_engine_bin,
+        archive_format="zip",
+    )
+    synth_tgz = package_release.build_release_archive(
+        dist_dir=synth_dist,
+        repo_root=synth_repo,
+        engine_bin=compiled_engine_bin,
+        archive_format="tar.gz",
+    )
+    with zipfile.ZipFile(synth_zip["archive_path"], "r") as szf:
+        assert not any(Path(n).name == "OWNER_MANUAL.md" for n in szf.namelist())
+    with tarfile.open(synth_tgz["archive_path"], "r:gz") as stf:
+        assert not any(Path(n).name == "OWNER_MANUAL.md" for n in stf.getnames())
 
     # Verify staged portable launchers and built wheel (`_engine_manifest.json`, entrypoints, gui).
     assert (stage_keep / "bin" / "sysdoc").is_file()
@@ -634,6 +672,7 @@ def test_native_os_packagers_deb_dmg_and_inno_setup(
     assert (deb_stage / "usr" / "share" / "applications" / "sysdoc.desktop").is_file()
     icon_rel = Path("usr/share/icons/hicolor/512x512/apps/sysdoc.png")
     assert (deb_stage / icon_rel).is_file()
+    assert not any(p.name == "OWNER_MANUAL.md" for p in deb_stage.rglob("*"))
 
     # 2. macOS `.app` bundle staging + 3-attempt `hdiutil create` retry loop.
     dmg_stage = tmp_path / "dmg_stage"
@@ -654,6 +693,7 @@ def test_native_os_packagers_deb_dmg_and_inno_setup(
     assert (app_dir / "Contents" / "MacOS" / "SystemDoctor").is_file()
     assert (app_dir / "Contents" / "Resources" / "bin" / "sysdoc-cli").is_file()
     assert (app_dir / "Contents" / "Resources" / "bin" / CO_LOCATED_MANIFEST_FILENAME).is_file()
+    assert not any(p.name == "OWNER_MANUAL.md" for p in app_dir.rglob("*"))
 
     dmg_out = tmp_path / "retry_test.dmg"
     attempts = {"count": 0}
@@ -685,6 +725,7 @@ def test_native_os_packagers_deb_dmg_and_inno_setup(
     assert "#ifndef StageDir" in iss_txt
     assert "PrivilegesRequired=lowest" in iss_txt
     assert r"assets\light\sysdoc-app-icon-light.ico" in iss_txt
+    assert "OWNER_MANUAL.md" not in iss_txt
 
 
 def test_public_docs_readme_assets_and_zero_phase_labels() -> None:
@@ -692,8 +733,9 @@ def test_public_docs_readme_assets_and_zero_phase_labels() -> None:
     readme_path = REPO_ROOT / "README.md"
     readme_txt = readme_path.read_text(encoding="utf-8")
 
-    # Verify plain-English opening directly under the header.
+    # Verify plain-English opening directly under the header and zero private-manual links.
     assert "System Doctor tools are" in readme_txt
+    assert "OWNER_MANUAL.md" not in readme_txt
 
     # Verify every `assets/...` path referenced in README.md exists on disk and is non-empty.
     asset_refs = sorted(set(re.findall(r"assets/[A-Za-z0-9_./-]+", readme_txt)))
@@ -708,7 +750,6 @@ def test_public_docs_readme_assets_and_zero_phase_labels() -> None:
     # Verify zero build-tracking phase labels or fabricated health scores across public docs.
     public_docs = [
         REPO_ROOT / "README.md",
-        REPO_ROOT / "OWNER_MANUAL.md",
         *sorted((REPO_ROOT / "docs").glob("*.md")),
     ]
     for doc in public_docs:

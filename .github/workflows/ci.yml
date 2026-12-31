@@ -98,10 +98,7 @@ jobs:
           # 4. Zero build-tracking phase labels in public docs and verified README asset paths
           phase_re = re.compile(r"\bPhase\s+[1-6][A-Z]?\b", re.IGNORECASE)
           doc_hits = []
-          public_docs = sorted((repo / "docs").glob("*.md")) + [
-              repo / "README.md",
-              repo / "OWNER_MANUAL.md",
-          ]
+          public_docs = sorted((repo / "docs").glob("*.md")) + [repo / "README.md"]
           for md in public_docs:
               if not md.is_file():
                   continue
