@@ -424,6 +424,30 @@ def _write_deterministic_tar_gz(stage_root: Path, bundle_prefix: str, archive_pa
             tf.addfile(tinfo, io.BytesIO(data))
 
 
+def resolve_engine_bin_for_packaging(
+    engine_bin: Path | str | None = None,
+    *,
+    platform_name: str | None = None,
+) -> Path:
+    """Resolve `--engine-bin`, appending `.exe` on `win32` when suffixless and absent as-is."""
+    if engine_bin is None:
+        return resolve_engine_binary(None)
+
+    candidate = Path(engine_bin)
+    if is_symlink_or_reparse_point(candidate) or os.path.lexists(candidate):
+        return resolve_engine_binary(candidate)
+
+    active_platform = sys.platform if platform_name is None else platform_name
+    if active_platform == "win32" and candidate.suffix == "":
+        exe_candidate = candidate.with_suffix(".exe")
+        if is_symlink_or_reparse_point(exe_candidate):
+            return exe_candidate
+        if exe_candidate.is_file():
+            return resolve_engine_binary(exe_candidate)
+
+    return resolve_engine_binary(candidate)
+
+
 def build_release_archive(
     *,
     dist_dir: Path,
@@ -438,7 +462,7 @@ def build_release_archive(
     """Build a deterministic `.zip` (Windows) or `.tar.gz` (Linux/macOS) portable archive."""
     resolved_version = (version or read_project_version(repo_root)).strip().lstrip("v")
     os_tag, arch_tag, platform_key = normalize_platform_key(os_name=os_name, arch_name=arch_name)
-    resolved_engine = resolve_engine_binary(engine_bin)
+    resolved_engine = resolve_engine_bin_for_packaging(engine_bin)
 
     if archive_format == "auto":
         fmt = "zip" if os_tag == "windows" else "tar.gz"
