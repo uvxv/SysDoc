@@ -187,13 +187,37 @@ Key desktop architecture guarantees:
   - *Token-Gated Review Modal (`ReviewConfirmDialog`):* Every mutating `storage.apply` and `quarantine.apply` routes through Discover -> Preview (`sd2.` token) -> `ReviewConfirmDialog` (plain-English impact summary + collapsed-by-default `"Technical & Guard Details"` drawer) -> Apply -> Post-Verify -> `audit.jsonl`.
 - **Evidence-Based Telemetry & Theme Engine:** Displays verifiable cryptographic and OS posture indicators (`Guard LockMode`, `audit.jsonl` hash-chain verification, Defense Posture, smooth cubic Bézier `QPainter` timelines, and explicit `Unavailable` tooltips sourced from `AvailabilityNote`) with zero synthetic percentage health scores and zero terminal command walls, across `Dark`, `Light`, and `System Auto` themes with five accent presets persisted atomically to `<gui_config_dir>/gui_settings.json`.
 
+### Engine Binary SHA-256 Pinning & Release Archive Verification (`sysdoc engine verify`)
+Both `EngineClient` (oneshot) and `SessionEngineClient` (warm `serve`, including the Desktop App's `EngineBridgeWorker`) verify the resolved `sysdoc-cli` executable through `python/sysdoc/engine_integrity.py` **before every subprocess launch**:
+
+1. **Symlink & Reparse Rejection:** Inspects the target `sysdoc-cli` binary and any active `engine_manifest.json` via `os.lstat` / Windows `FILE_ATTRIBUTE_REPARSE_POINT` checks, refusing symlinks or junctions with `EngineIntegrityError` (exit code `10`) before spawning.
+2. **4-Tier Pin Precedence:**
+   - `--engine-sha256 <64-hex>` CLI option (`pin_mode = "explicit_flag"`).
+   - `SYSDOC_ENGINE_SHA256` environment variable (`pin_mode = "env_var"`; malformed hex values fail closed with exit code `2`, while empty `""` is treated as unset).
+   - Packaged `engine_manifest.json` co-located beside `sysdoc-cli` or embedded as `_engine_manifest.json` inside built release wheels (`pin_mode = "release_manifest"`, size-bounded `<= 64 KiB`, schema v1, canonical `<os>-<arch>` key—enforced unless `SYSDOC_ALLOW_UNPINNED_ENGINE=1` is set for local unpackaged Rust rebuilds).
+   - Unpackaged source checkouts without a manifest or explicit pin (`pin_mode = "unpinned_dev"`).
+3. **Constant-Time Digest Check & Release Packaging:** Streams binary bytes in 64 KiB chunks, compares digests via `hmac.compare_digest`, and refuses tampered binaries with exit code `10` prior to `subprocess.run` / `subprocess.Popen`. Cross-OS release archives, `SHA256SUMS`, and post-package 1-byte tamper smoke tests are orchestrated via `scripts/package_release.py` alongside native definitions under `packaging/{windows,linux,macos}/`.
+
+```bash
+# Inspect resolved binary path, SHA-256 digest, active pin mode, and live Protocol v1 handshake
+sysdoc --version
+sysdoc engine verify
+sysdoc engine verify --json
+sysdoc --engine-sha256 <64-char-sha256> engine verify
+
+# Build portable release archive, write & verify SHA256SUMS, and run valid + 1-byte tamper smoke tests
+python scripts/package_release.py --dist-dir dist --build-archive --write-sums --verify-sums --smoke-test-archive
+```
+
 ---
 
 ## 3. Environment Overrides & Sandboxed Testing
 
 | Variable | Purpose |
 | :--- | :--- |
-| `SYSDOC_ENGINE_BIN` | Explicit path override for the `sysdoc-cli` Rust binary. |
+| `SYSDOC_ENGINE_BIN` | Explicit path override for the `sysdoc-cli` Rust binary (symlinks/reparse points fail closed with exit `10`). |
+| `SYSDOC_ENGINE_SHA256` | Enforces an explicit 64-character hexadecimal SHA-256 digest before every `sysdoc-cli` launch (malformed syntax exits `2`; digest mismatch exits `10`). |
+| `SYSDOC_ALLOW_UNPINNED_ENGINE` | When set to `1`, bypasses packaged `engine_manifest.json` enforcement for local developer Rust rebuilds (never bypasses explicit `--engine-sha256` or `SYSDOC_ENGINE_SHA256`). |
 | `SYSDOC_LOG` | `tracing` stderr verbosity (`error`, `warn`, `info`, `debug`, `trace`). |
 | `SYSDOC_DATA_DIR` | Redirects guard state (`signing.key`, `config.json`, `deny_zones.toml`, `rules/`, `quarantine/`, `manifests/`, `consumed/`, `backups/`, `audit.jsonl`). |
 | `SYSDOC_LOCK_MODE` | Overrides `<guard_dir>/config.json` (`locked`, `standard`, `elevated_maintenance`); invalid values fail closed (`LOCK_MODE_BLOCKED`, exit `8`). |

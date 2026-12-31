@@ -10,6 +10,7 @@ import sys
 import time
 from collections.abc import Sequence
 
+from sysdoc import get_package_version
 from sysdoc.baseline import (
     BaselineError,
     BaselineIntegrityError,
@@ -31,10 +32,21 @@ from sysdoc.diagnostics import (
     record_workload_trace,
 )
 from sysdoc.engine_client import (
+    EngineAuditError,
+    EngineBinaryNotFoundError,
     EngineClient,
+    EngineIntegrityError,
+    EnginePinConfigError,
+    EnginePolicyDeniedError,
+    EngineTokenInvalidError,
     ExitCode,
     SessionEngineClient,
     SysDocEngineError,
+    resolve_engine_binary,
+)
+from sysdoc.engine_integrity import (
+    cli_engine_sha256_scope,
+    verify_engine_binary,
 )
 from sysdoc.formatters import (
     format_audit_list,
@@ -49,6 +61,7 @@ from sysdoc.formatters import (
     format_diag_analysis,
     format_diag_compare,
     format_diag_record_receipt,
+    format_engine_verify,
     format_env_check,
     format_guard_deny_zones,
     format_guard_status,
@@ -209,15 +222,85 @@ SORT_ALIASES = {
 }
 
 
+TOP_LEVEL_HELP_EPILOG = """\
+Command Groups:
+  Monitor & Hardware:
+    system        System summary, running processes, and live monitor
+    hardware      CPU, RAM, GPU, storage, temperature sensors, and battery/power
+    network       Network interfaces, addresses, and active TCP/UDP connections
+    logs          Recent OS critical/error events and user crash dump timeline
+
+  Storage & Safe Cleanup:
+    storage       Disk space analyzer, duplicate file finder, temp & dev-bloat cleanup
+
+  Startup, Tuning & Inventory:
+    startup       Inspect and reversibly toggle user-scoped startup apps
+    tuning        Reversible OS power plans and batch user startup sets
+    inventory     Read-only OS services, scheduled tasks, and installed packages
+
+  Security, Quarantine & Governance:
+    security      OS defense posture, YARA-X rules packs, and offline threat scanning
+    quarantine    Neutralized .sdq quarantine vault preview, restore, and purge
+    policy        Evaluate declarative .toml/.json host security & drift policies
+    schedule      Opt-in, user-scoped, strictly read-only scheduled checks
+
+  Diagnostics, Baselines, Reports & Support:
+    diag          Record workload traces, diagnose slowdowns, and compare A/B runs
+    baseline      Capture SHA-256 system baselines and check configuration drift
+    report        Generate plain-English Markdown or JSON health reports
+    bundle        Export and verify privacy-redacted diagnostic support bundles
+
+  Developer Environment & Projects:
+    env           Check local Python, Git, Rust, CMake, and C/C++ toolchains
+    project       Scaffold offline Python, Rust, C, and C++ starter projects
+
+  Guard, Audit, Desktop App & Engine:
+    guard         Inspect active LockMode and manage protected user deny zones
+    audit         Verify and list the tamper-evident hash-chained audit log
+    gui           Launch the Desktop App or manage Desktop/Start Menu shortcuts
+    engine        Verify sysdoc-cli binary SHA-256 integrity and protocol handshake
+    capabilities  Display raw engine protocol capabilities
+
+Examples:
+  sysdoc system info
+  sysdoc storage clean --dry-run
+  sysdoc security posture
+  sysdoc diag record --output trace.jsonl --duration 10
+  sysdoc report generate --output health-report.md
+  sysdoc engine verify
+  sysdoc gui
+"""
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="sysdoc",
-        description="SysDoc cross-platform system utility CLI.",
+        description=(
+            "System Doctor (SysDoc) — local cross-platform system health, slowdown "
+            "diagnostics, preview-first safe cleanup, offline YARA-X security scanning, "
+            "and developer environment manager. Read-only by default."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=TOP_LEVEL_HELP_EPILOG,
+    )
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"%(prog)s {get_package_version()}",
     )
     parser.add_argument(
         "--engine-bin",
         default=None,
         help="Optional explicit path to the sysdoc-cli engine binary.",
+    )
+    parser.add_argument(
+        "--engine-sha256",
+        default=None,
+        metavar="HEX64",
+        help=(
+            "Enforce an explicit 64-character hexadecimal SHA-256 pin before launching sysdoc-cli."
+        ),
     )
     parser.add_argument(
         "--timeout",
@@ -229,7 +312,12 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="top_command", required=True)
 
     # capabilities
-    cap_parser = subparsers.add_parser("capabilities", help="Inspect engine capabilities.")
+    cap_parser = subparsers.add_parser(
+        "capabilities",
+        help="Inspect engine capabilities.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="Examples:\n  sysdoc capabilities\n  sysdoc capabilities --json",
+    )
     cap_parser.add_argument(
         "--json",
         action="store_true",
@@ -237,9 +325,43 @@ def build_parser() -> argparse.ArgumentParser:
         help="Emit raw Protocol v1 JSON response envelope.",
     )
 
+    # engine {verify}
+    eng_parser = subparsers.add_parser(
+        "engine",
+        help="Verify sysdoc-cli binary SHA-256 integrity, pin mode, and Protocol v1 handshake.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Examples:\n"
+            "  sysdoc engine verify\n"
+            "  sysdoc engine verify --json\n"
+            "  sysdoc --engine-sha256 <64-char-sha256> engine verify"
+        ),
+    )
+    eng_sub = eng_parser.add_subparsers(dest="engine_command", required=True)
+    eng_ver = eng_sub.add_parser(
+        "verify",
+        help="Inspect resolved sysdoc-cli path, SHA-256 digest, pin mode, and live capabilities.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=("Examples:\n  sysdoc engine verify\n  sysdoc engine verify --json"),
+    )
+    eng_ver.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit structured JSON verification report.",
+    )
+
     # system {info, processes, monitor}
     sys_parser = subparsers.add_parser(
-        "system", help="Read-only system inspection and live monitoring commands."
+        "system",
+        help="Read-only system inspection and live monitoring commands.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Examples:\n"
+            "  sysdoc system info\n"
+            "  sysdoc system processes --sort cpu --limit 15\n"
+            "  sysdoc system monitor --interval 1.0 --iterations 10"
+        ),
     )
     sys_sub = sys_parser.add_subparsers(dest="system_command", required=True)
 
@@ -366,7 +488,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     # guard {status, deny-zones}
     guard_parser = subparsers.add_parser(
-        "guard", help="Inspect security guard status and manage monotonic user deny zones."
+        "guard",
+        help="Inspect security guard status and manage monotonic user deny zones.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Examples:\n"
+            "  sysdoc guard status\n"
+            "  sysdoc guard deny-zones list\n"
+            '  sysdoc guard deny-zones add "/path/to/important-records"'
+        ),
     )
     guard_sub = guard_parser.add_subparsers(dest="guard_command", required=True)
     guard_status_parser = guard_sub.add_parser(
@@ -393,7 +523,12 @@ def build_parser() -> argparse.ArgumentParser:
     dz_rem.add_argument("--json", action="store_true", dest="as_json")
 
     # audit {verify, list}
-    audit_parser = subparsers.add_parser("audit", help="Inspect and verify the hash-chained audit.")
+    audit_parser = subparsers.add_parser(
+        "audit",
+        help="Inspect and verify the hash-chained audit.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=("Examples:\n  sysdoc audit verify\n  sysdoc audit list --limit 20"),
+    )
     audit_sub = audit_parser.add_subparsers(dest="audit_command", required=True)
     audit_verify_parser = audit_sub.add_parser("verify", help="Verify audit log hash chain.")
     audit_verify_parser.add_argument("--json", action="store_true", dest="as_json")
@@ -403,7 +538,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     # storage {analyze|analyse, clean}
     storage_parser = subparsers.add_parser(
-        "storage", help="Read-only storage analysis and guarded temp/cache cleanup."
+        "storage",
+        help="Read-only storage analysis and guarded temp/cache cleanup.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Examples:\n"
+            "  sysdoc storage tree . --max-depth 3 --duplicates\n"
+            "  sysdoc storage clean --dry-run\n"
+            "  sysdoc storage clean --apply\n"
+            "  sysdoc storage bloat analyze ~/projects --profile dev-all\n"
+            "  sysdoc storage bloat clean ~/projects --profile dev-rust --dry-run"
+        ),
     )
     storage_sub = storage_parser.add_subparsers(dest="storage_command", required=True)
 
@@ -539,6 +684,14 @@ def build_parser() -> argparse.ArgumentParser:
     startup_parser = subparsers.add_parser(
         "startup",
         help="Inspect startup items and perform backup-first, reversible user-scoped edits.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Examples:\n"
+            "  sysdoc startup list --modifiable-only\n"
+            "  sysdoc startup disable <entry_id> --dry-run\n"
+            "  sysdoc startup backups\n"
+            "  sysdoc startup restore <backup_id> --dry-run"
+        ),
     )
     startup_sub = startup_parser.add_subparsers(dest="startup_command", required=True)
 
@@ -583,10 +736,17 @@ def build_parser() -> argparse.ArgumentParser:
     st_restore.add_argument("backup_id", help="Target backup_id from `startup backups`.")
     _add_startup_mutation_flags(st_restore)
 
-    # env {check} (Phase 4A)
+    # env {check}
     env_parser = subparsers.add_parser(
         "env",
         help="Inspect local developer toolchains and language stack readiness.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Examples:\n"
+            "  sysdoc env check\n"
+            "  sysdoc env check --stack rust\n"
+            "  sysdoc env check --json"
+        ),
     )
     env_sub = env_parser.add_subparsers(dest="env_command", required=True)
     env_check = env_sub.add_parser(
@@ -606,10 +766,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Emit structured JSON diagnostic report.",
     )
 
-    # project {create, profiles} (Phase 4B & 4C)
+    # project {create, profiles}
     proj_parser = subparsers.add_parser(
         "project",
         help="Scaffold cross-platform projects and inspect repeatable setup profiles.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Examples:\n"
+            "  sysdoc project profiles list\n"
+            "  sysdoc project create python my-service --dry-run\n"
+            "  sysdoc project create rust fast-cli --dir ./projects"
+        ),
     )
     proj_sub = proj_parser.add_subparsers(dest="project_command", required=True)
 
@@ -698,10 +865,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Emit structured JSON profile definition.",
     )
 
-    # hardware {inventory, sensors, power} (Phase 5A)
+    # hardware {inventory, sensors, power}
     hw_parser = subparsers.add_parser(
         "hardware",
         help="Read-only unprivileged hardware inventory, user-space sensors, and power state.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Examples:\n"
+            "  sysdoc hardware inventory\n"
+            "  sysdoc hardware sensors\n"
+            "  sysdoc hardware power"
+        ),
     )
     hw_sub = hw_parser.add_subparsers(dest="hardware_command", required=True)
     hw_inv = hw_sub.add_parser(
@@ -720,10 +894,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     hw_pwr.add_argument("--json", action="store_true", dest="as_json")
 
-    # network {interfaces, connections} (Phase 5A)
+    # network {interfaces, connections}
     net_parser = subparsers.add_parser(
         "network",
         help="Read-only network interface inventory and active TCP/UDP socket visibility.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Examples:\n"
+            "  sysdoc network interfaces\n"
+            "  sysdoc network connections --listening\n"
+            "  sysdoc network connections --protocol tcp --port 443"
+        ),
     )
     net_sub = net_parser.add_subparsers(dest="network_command", required=True)
     net_if = net_sub.add_parser(
@@ -762,6 +943,12 @@ def build_parser() -> argparse.ArgumentParser:
     logs_parser = subparsers.add_parser(
         "logs",
         help="Read-only OS error, boot warning, and user crash dump timeline.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Examples:\n"
+            "  sysdoc logs recent\n"
+            "  sysdoc logs recent --since-hours 72 --severity warning"
+        ),
     )
     logs_sub = logs_parser.add_subparsers(dest="logs_command", required=True)
     logs_rec = logs_sub.add_parser(
@@ -793,10 +980,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     logs_rec.add_argument("--json", action="store_true", dest="as_json")
 
-    # diag {record, analyze}
+    # diag {record, analyze, compare}
     diag_parser = subparsers.add_parser(
         "diag",
         help="Record warm workload telemetry traces and run evidence-based diagnostic analyzers.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Examples:\n"
+            "  sysdoc diag record --output trace.jsonl --duration 15\n"
+            "  sysdoc diag analyze trace.jsonl\n"
+            "  sysdoc diag compare before.jsonl after.jsonl"
+        ),
     )
     diag_sub = diag_parser.add_subparsers(dest="diag_command", required=True)
     diag_rec = diag_sub.add_parser(
@@ -904,6 +1098,12 @@ def build_parser() -> argparse.ArgumentParser:
     base_parser = subparsers.add_parser(
         "baseline",
         help="Capture SHA-256-sealed golden baselines and detect configuration drift.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Examples:\n"
+            '  sysdoc baseline capture --output golden.json --label "fresh-install"\n'
+            "  sysdoc baseline diff golden.json"
+        ),
     )
     base_sub = base_parser.add_subparsers(dest="baseline_command", required=True)
     base_cap = base_sub.add_parser(
@@ -939,6 +1139,12 @@ def build_parser() -> argparse.ArgumentParser:
     rep_parser = subparsers.add_parser(
         "report",
         help="Generate consolidated Markdown and JSON system health reports.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Examples:\n"
+            "  sysdoc report generate --output health-report.md\n"
+            "  sysdoc report generate --trace trace.jsonl --baseline golden.json"
+        ),
     )
     rep_sub = rep_parser.add_subparsers(dest="report_command", required=True)
     rep_gen = rep_sub.add_parser(
@@ -981,6 +1187,12 @@ def build_parser() -> argparse.ArgumentParser:
     bun_parser = subparsers.add_parser(
         "bundle",
         help="Export and verify privacy-safe redacted diagnostic support bundles.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Examples:\n"
+            "  sysdoc bundle export --output support-bundle.zip\n"
+            "  sysdoc bundle verify support-bundle.zip"
+        ),
     )
     bun_sub = bun_parser.add_subparsers(dest="bundle_command", required=True)
     bun_exp = bun_sub.add_parser(
@@ -1028,6 +1240,14 @@ def build_parser() -> argparse.ArgumentParser:
     tun_parser = subparsers.add_parser(
         "tuning",
         help="Inspect and apply guarded, backup-first reversible tuning levers and startup sets.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Examples:\n"
+            "  sysdoc tuning list\n"
+            "  sysdoc tuning power set balanced --dry-run\n"
+            "  sysdoc tuning backups\n"
+            "  sysdoc tuning startup-set preview --entry <entry_id>"
+        ),
     )
     tun_sub = tun_parser.add_subparsers(dest="tuning_command", required=True)
 
@@ -1135,6 +1355,13 @@ def build_parser() -> argparse.ArgumentParser:
     inv_parser = subparsers.add_parser(
         "inventory",
         help="Read-only cross-platform OS services, scheduled tasks, and packages inventory.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Examples:\n"
+            "  sysdoc inventory services --state running\n"
+            "  sysdoc inventory tasks --scope user\n"
+            "  sysdoc inventory packages --filter python"
+        ),
     )
     inv_sub = inv_parser.add_subparsers(dest="inventory_command", required=True)
 
@@ -1186,6 +1413,14 @@ def build_parser() -> argparse.ArgumentParser:
     sec_parser = subparsers.add_parser(
         "security",
         help="Read-only Tier 1 OS security posture and Tier 2 YARA-X / IOC scanning.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Examples:\n"
+            "  sysdoc security posture\n"
+            "  sysdoc security rules status\n"
+            "  sysdoc security scan --scope startup_targets\n"
+            "  sysdoc security scan --byor ./custom-rules.yar --path ./Downloads"
+        ),
     )
     sec_sub = sec_parser.add_subparsers(dest="security_command", required=True)
 
@@ -1258,6 +1493,13 @@ def build_parser() -> argparse.ArgumentParser:
     qrn_parser = subparsers.add_parser(
         "quarantine",
         help="Manage neutralized HMAC-authenticated `.sdq` quarantine vault items.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Examples:\n"
+            "  sysdoc quarantine list\n"
+            "  sysdoc quarantine add ./suspicious.bin --dry-run\n"
+            "  sysdoc quarantine restore <quarantine_id> --dry-run"
+        ),
     )
     qrn_sub = qrn_parser.add_subparsers(dest="quarantine_command", required=True)
 
@@ -1287,7 +1529,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     # policy {check}
     pol_parser = subparsers.add_parser(
-        "policy", help="Evaluate declarative `.toml`/`.json` governance and security policies."
+        "policy",
+        help="Evaluate declarative `.toml`/`.json` governance and security policies.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Examples:\n"
+            "  sysdoc policy check ./host-policy.toml\n"
+            "  sysdoc policy check ./host-policy.toml --baseline golden.json --offline"
+        ),
     )
     pol_sub = pol_parser.add_subparsers(dest="policy_command", required=True)
     pol_chk = pol_sub.add_parser(
@@ -1306,7 +1555,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     # schedule {status, preview, install, remove}
     sch_parser = subparsers.add_parser(
-        "schedule", help="Manage opt-in, user-scoped, strictly read-only scheduled checks."
+        "schedule",
+        help="Manage opt-in, user-scoped, strictly read-only scheduled checks.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Examples:\n"
+            "  sysdoc schedule status\n"
+            "  sysdoc schedule preview --preset health-report --interval daily --at 09:00\n"
+            "  sysdoc schedule install --preset health-report"
+        ),
     )
     sch_sub = sch_parser.add_subparsers(dest="schedule_command", required=True)
 
@@ -1345,6 +1602,14 @@ def build_parser() -> argparse.ArgumentParser:
     gui_parser = subparsers.add_parser(
         "gui",
         help="Launch the optional SysDoc desktop GUI or manage user-scoped desktop shortcuts.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Examples:\n"
+            "  sysdoc gui\n"
+            "  sysdoc gui --mode advanced --theme dark\n"
+            "  sysdoc gui shortcut status\n"
+            "  sysdoc gui shortcut install"
+        ),
     )
     gui_parser.add_argument(
         "--mode",
@@ -1427,6 +1692,92 @@ def _add_startup_mutation_flags(sub_parser: argparse.ArgumentParser) -> None:
     sub_parser.add_argument("--json", action="store_true", dest="as_json")
 
 
+def _format_cli_error_hint(exc: BaseException) -> str | None:
+    """Return plain-English recovery guidance for common failure modes without altering schemas."""
+    if isinstance(exc, EnginePinConfigError):
+        return (
+            "Hint: Provide a 64-character hexadecimal SHA-256 digest (for example from "
+            "SHA256SUMS or 'sysdoc engine verify'), or unset SYSDOC_ENGINE_SHA256."
+        )
+    if isinstance(exc, EngineIntegrityError):
+        return (
+            "Hint: Verify your installation against SHA256SUMS or run 'sysdoc engine verify'. "
+            "If you rebuilt sysdoc-cli locally beside a packaged engine_manifest.json, set "
+            "SYSDOC_ALLOW_UNPINNED_ENGINE=1 for local testing."
+        )
+    if isinstance(exc, EngineBinaryNotFoundError):
+        return (
+            "Hint: Pass '--engine-bin <path>', set SYSDOC_ENGINE_BIN to your sysdoc-cli binary, "
+            "or build the Rust engine from source with 'cargo build --release'."
+        )
+    if isinstance(exc, EnginePolicyDeniedError):
+        if exc.code == "LOCK_MODE_BLOCKED":
+            return (
+                "Hint: Check 'sysdoc guard status'. Cleanup requires at least 'standard' guard "
+                "mode, while startup/tuning/quarantine changes require 'elevated_maintenance' "
+                "(set SYSDOC_LOCK_MODE=elevated_maintenance for one CLI session, or switch "
+                "Session Guard LockMode in Desktop App -> Settings)."
+            )
+        if exc.code in ("DENY_ZONE_VIOLATION", "UNSAFE_TARGET"):
+            return (
+                "Hint: Protected system/user directories and symlinks cannot be modified. "
+                "Run 'sysdoc guard status' or 'sysdoc guard deny-zones list' to inspect "
+                "protected paths."
+            )
+        return (
+            "Hint: Inspect active guard restrictions with 'sysdoc guard status' and verify "
+            "your session LockMode configuration."
+        )
+    if isinstance(exc, EngineTokenInvalidError):
+        return (
+            "Hint: Approval tokens (sd2.) are single-use and expire automatically. Re-run with "
+            "--dry-run (or interactive --apply) to generate a fresh preview token."
+        )
+    if isinstance(exc, EngineAuditError):
+        return (
+            "Hint: SysDoc refuses mutations when the audit log cannot be verified. Run "
+            "'sysdoc audit verify' to inspect '<guard_dir>/audit.jsonl'."
+        )
+    return None
+
+
+def _print_stderr_error_with_hint(message: str, exc: BaseException) -> None:
+    print(f"sysdoc error: {message}", file=sys.stderr)
+    hint = _format_cli_error_hint(exc)
+    if hint:
+        print(hint, file=sys.stderr)
+
+
+def _handle_engine(args: argparse.Namespace) -> int:
+    if args.engine_command == "verify":
+        bin_path = resolve_engine_binary(args.engine_bin)
+        ver = verify_engine_binary(bin_path)
+        client = EngineClient(
+            engine_bin=bin_path,
+            timeout_seconds=args.timeout,
+        )
+        caps = client.get_capabilities()
+        report: dict[str, object] = {
+            "schema_version": 1,
+            "status": "success",
+            **ver.to_dict(),
+            "capabilities": {
+                "engine_name": caps.engine_name,
+                "engine_version": caps.engine_version,
+                "protocol_version": caps.protocol_version,
+                "os": caps.platform.os,
+                "arch": caps.platform.arch,
+                "command_count": len(caps.supported_commands),
+            },
+        }
+        if args.as_json:
+            _print_json_envelope(report)
+        else:
+            print(format_engine_verify(report))
+        return 0
+    return 2
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     _ensure_utf8_streams()
     raw_argv = list(argv) if argv is not None else sys.argv[1:]
@@ -1434,97 +1785,103 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(raw_argv)
 
     try:
-        if args.top_command == "gui":
-            return _handle_gui(args)
+        with cli_engine_sha256_scope(args.engine_sha256):
+            if args.top_command == "engine":
+                return _handle_engine(args)
 
-        if args.top_command == "env":
-            return _handle_env(args)
+            if args.top_command == "gui":
+                return _handle_gui(args)
 
-        if args.top_command == "project":
-            return _handle_project(args)
+            if args.top_command == "env":
+                return _handle_env(args)
 
-        if args.top_command == "diag":
-            return _handle_diag(args, raw_argv)
+            if args.top_command == "project":
+                return _handle_project(args)
 
-        if args.top_command == "baseline":
-            return _handle_baseline(args)
+            if args.top_command == "diag":
+                return _handle_diag(args, raw_argv)
 
-        if args.top_command == "report":
-            return _handle_report(args)
+            if args.top_command == "baseline":
+                return _handle_baseline(args)
 
-        if args.top_command == "bundle":
-            return _handle_bundle(args)
+            if args.top_command == "report":
+                return _handle_report(args)
 
-        if args.top_command == "policy":
-            return _handle_policy(args)
+            if args.top_command == "bundle":
+                return _handle_bundle(args)
 
-        if args.top_command == "schedule":
-            return _handle_schedule(args)
+            if args.top_command == "policy":
+                return _handle_policy(args)
 
-        if args.top_command == "security" and args.security_command in ("rules", "scan"):
-            return _handle_security_lifecycle(args)
+            if args.top_command == "schedule":
+                return _handle_schedule(args)
 
-        if args.top_command == "system" and args.system_command == "monitor":
-            return _handle_system_monitor(args)
+            if args.top_command == "security" and args.security_command in ("rules", "scan"):
+                return _handle_security_lifecycle(args)
 
-        client = EngineClient(
-            engine_bin=args.engine_bin,
-            timeout_seconds=args.timeout,
-        )
+            if args.top_command == "system" and args.system_command == "monitor":
+                return _handle_system_monitor(args)
 
-        if args.top_command == "capabilities":
-            if args.as_json:
-                _print_json_envelope(client.call("capabilities", {}))
-            else:
-                print(format_capabilities(client.get_capabilities()))
-            return 0
+            client = EngineClient(
+                engine_bin=args.engine_bin,
+                timeout_seconds=args.timeout,
+            )
 
-        if args.top_command == "system" and args.system_command == "info":
-            sample_cpu = not args.no_cpu_sample
-            if args.as_json:
-                _print_json_envelope(client.call("system.info", {"sample_cpu_usage": sample_cpu}))
-            else:
-                print(format_system_info(client.get_system_info(sample_cpu_usage=sample_cpu)))
-            return 0
+            if args.top_command == "capabilities":
+                if args.as_json:
+                    _print_json_envelope(client.call("capabilities", {}))
+                else:
+                    print(format_capabilities(client.get_capabilities()))
+                return 0
 
-        if args.top_command == "system" and args.system_command == "processes":
-            return _handle_system_processes(client, args)
+            if args.top_command == "system" and args.system_command == "info":
+                sample_cpu = not args.no_cpu_sample
+                if args.as_json:
+                    _print_json_envelope(
+                        client.call("system.info", {"sample_cpu_usage": sample_cpu})
+                    )
+                else:
+                    print(format_system_info(client.get_system_info(sample_cpu_usage=sample_cpu)))
+                return 0
 
-        if args.top_command == "guard":
-            return _handle_guard(client, args)
+            if args.top_command == "system" and args.system_command == "processes":
+                return _handle_system_processes(client, args)
 
-        if args.top_command == "audit":
-            return _handle_audit(client, args)
+            if args.top_command == "guard":
+                return _handle_guard(client, args)
 
-        if args.top_command == "storage":
-            return _handle_storage(client, args)
+            if args.top_command == "audit":
+                return _handle_audit(client, args)
 
-        if args.top_command == "startup":
-            return _handle_startup(client, args)
+            if args.top_command == "storage":
+                return _handle_storage(client, args)
 
-        if args.top_command == "hardware":
-            return _handle_hardware(client, args)
+            if args.top_command == "startup":
+                return _handle_startup(client, args)
 
-        if args.top_command == "network":
-            return _handle_network(client, args)
+            if args.top_command == "hardware":
+                return _handle_hardware(client, args)
 
-        if args.top_command == "logs":
-            return _handle_logs(client, args)
+            if args.top_command == "network":
+                return _handle_network(client, args)
 
-        if args.top_command == "tuning":
-            return _handle_tuning(client, args)
+            if args.top_command == "logs":
+                return _handle_logs(client, args)
 
-        if args.top_command == "inventory":
-            return _handle_inventory(client, args)
+            if args.top_command == "tuning":
+                return _handle_tuning(client, args)
 
-        if args.top_command == "security":
-            return _handle_security_posture(client, args)
+            if args.top_command == "inventory":
+                return _handle_inventory(client, args)
 
-        if args.top_command == "quarantine":
-            return _handle_quarantine(client, args)
+            if args.top_command == "security":
+                return _handle_security_posture(client, args)
 
-        parser.error("Unknown command")
-        return 2
+            if args.top_command == "quarantine":
+                return _handle_quarantine(client, args)
+
+            parser.error("Unknown command")
+            return 2
     except (
         ProjectValidationError,
         ArtifactOutputError,
@@ -1559,8 +1916,30 @@ def main(argv: Sequence[str] | None = None) -> int:
         if isinstance(explicit_rc, int) and explicit_rc != 0:
             return explicit_rc
         return 2 if exc.code.startswith("INVALID_") else 1
+    except EnginePinConfigError as exc:
+        if args.top_command == "engine" and getattr(args, "as_json", False):
+            _print_json_envelope(exc.to_error_envelope())
+        else:
+            _print_stderr_error_with_hint(exc.message, exc)
+        return int(exc.exit_code)
+    except EngineIntegrityError as exc:
+        if args.top_command == "engine" and getattr(args, "as_json", False):
+            _print_json_envelope(exc.to_error_envelope())
+        else:
+            _print_stderr_error_with_hint(exc.message, exc)
+        return int(exc.exit_code)
+    except (
+        EnginePolicyDeniedError,
+        EngineTokenInvalidError,
+        EngineAuditError,
+    ) as exc:
+        _print_stderr_error_with_hint(str(exc), exc)
+        return int(exc.exit_code)
+    except EngineBinaryNotFoundError as exc:
+        _print_stderr_error_with_hint(str(exc), exc)
+        return 1
     except SysDocEngineError as exc:
-        print(f"sysdoc error: {exc}", file=sys.stderr)
+        _print_stderr_error_with_hint(str(exc), exc)
         return 1
     except ValueError as exc:
         print(f"sysdoc error: {exc}", file=sys.stderr)
@@ -1918,6 +2297,12 @@ def _handle_storage_apply(
             f"sysdoc error: lock mode '{preview.lock_mode}' blocks storage cleanup apply.",
             file=sys.stderr,
         )
+        print(
+            "Hint: Run 'sysdoc guard status'. Cleanup requires 'standard' or "
+            "'elevated_maintenance' guard mode (set SYSDOC_LOCK_MODE=standard or update "
+            "Desktop App -> Settings -> Session Guard LockMode).",
+            file=sys.stderr,
+        )
         return int(ExitCode.POLICY_DENIED)
 
     print(format_storage_preview(preview))
@@ -2078,6 +2463,11 @@ def _handle_startup_apply(
         print(
             f"sysdoc error: lock mode '{preview.lock_mode}' blocks startup mutations "
             "(elevated_maintenance required).",
+            file=sys.stderr,
+        )
+        print(
+            "Hint: Set SYSDOC_LOCK_MODE=elevated_maintenance for this CLI session or switch "
+            "Desktop App -> Settings -> Session Guard LockMode.",
             file=sys.stderr,
         )
         return int(ExitCode.POLICY_DENIED)
@@ -2603,6 +2993,11 @@ def _handle_tuning_mutation_apply(
             "(elevated_maintenance required).",
             file=sys.stderr,
         )
+        print(
+            "Hint: Set SYSDOC_LOCK_MODE=elevated_maintenance for this CLI session or switch "
+            "Desktop App -> Settings -> Session Guard LockMode.",
+            file=sys.stderr,
+        )
         return int(ExitCode.POLICY_DENIED)
 
     print(format_tuning_preview(preview))
@@ -3008,6 +3403,11 @@ def _handle_quarantine_apply(
             "(elevated_maintenance required).",
             file=sys.stderr,
         )
+        print(
+            "Hint: Set SYSDOC_LOCK_MODE=elevated_maintenance for this CLI session or switch "
+            "Desktop App -> Settings -> Session Guard LockMode.",
+            file=sys.stderr,
+        )
         return int(ExitCode.POLICY_DENIED)
 
     print(format_quarantine_preview(preview))
@@ -3104,6 +3504,7 @@ def _handle_gui(args: argparse.Namespace) -> int:
 
     return launch_gui(
         engine_bin=args.engine_bin,
+        expected_engine_sha256=args.engine_sha256,
         timeout_seconds=args.timeout,
         mode_override=args.mode,
         theme_override=args.theme,

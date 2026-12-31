@@ -14,6 +14,7 @@ from typing import Any
 from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal, Slot
 
 from sysdoc.engine_client import SessionEngineClient, SysDocEngineError
+from sysdoc.engine_integrity import cli_engine_sha256_scope, get_active_cli_engine_sha256
 from sysdoc.guard_config import (
     GuardConfigError,
     add_user_deny_zone,
@@ -84,6 +85,8 @@ class EngineConnectionState:
     lock_mode: str
     lock_mode_source: str
     error_message: str | None = None
+    pin_mode: str | None = None
+    engine_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -270,11 +273,17 @@ class EngineBridgeWorker(QObject):
         timeout_seconds: float = 15.0,
         poll_interval_ms: int = 2000,
         initial_lock_mode: str | None = None,
+        expected_engine_sha256: str | None = None,
     ) -> None:
         super().__init__()
         self._engine_bin = engine_bin
         self._timeout_seconds = timeout_seconds
         self._poll_interval_ms = max(250, int(poll_interval_ms))
+        self._expected_engine_sha256 = (
+            expected_engine_sha256
+            if expected_engine_sha256 is not None
+            else get_active_cli_engine_sha256()
+        )
         self._session_lock_mode = (
             initial_lock_mode
             if initial_lock_mode in ALLOWED_LOCK_MODES
@@ -292,6 +301,8 @@ class EngineBridgeWorker(QObject):
 
         self._engine_version: str | None = None
         self._lock_mode_source = "env"
+        self._pin_mode: str | None = None
+        self._engine_sha256: str | None = None
 
         self._cpu_history: deque[float] = deque(maxlen=RING_BUFFER_CAPACITY)
         self._memory_history: deque[float] = deque(maxlen=RING_BUFFER_CAPACITY)
@@ -323,7 +334,8 @@ class EngineBridgeWorker(QObject):
             self._busy_label = label
             self.busy_changed.emit(True, label)
         try:
-            yield
+            with cli_engine_sha256_scope(self._expected_engine_sha256):
+                yield
         finally:
             had_label = self._busy_label is not None
             self._busy_label = None
@@ -368,8 +380,12 @@ class EngineBridgeWorker(QObject):
             engine_bin=self._engine_bin,
             timeout_seconds=self._timeout_seconds,
             env_overrides={"SYSDOC_LOCK_MODE": self._session_lock_mode},
+            expected_sha256=self._expected_engine_sha256,
         )
         new_session.start()
+        if new_session.last_verification is not None:
+            self._pin_mode = new_session.last_verification.pin_mode
+            self._engine_sha256 = new_session.last_verification.sha256
         with self._session_ref_lock:
             self._session = new_session
         return new_session
@@ -396,6 +412,8 @@ class EngineBridgeWorker(QObject):
                 lock_mode=self._session_lock_mode,
                 lock_mode_source=self._lock_mode_source,
                 error_message=error,
+                pin_mode=self._pin_mode,
+                engine_sha256=self._engine_sha256,
             )
         )
 
@@ -1134,6 +1152,7 @@ class EngineBridgeController(QObject):
         timeout_seconds: float = 15.0,
         poll_interval_ms: int = 2000,
         initial_lock_mode: str | None = None,
+        expected_engine_sha256: str | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -1147,6 +1166,7 @@ class EngineBridgeController(QObject):
             timeout_seconds=timeout_seconds,
             poll_interval_ms=poll_interval_ms,
             initial_lock_mode=initial_lock_mode,
+            expected_engine_sha256=expected_engine_sha256,
         )
         self._worker.moveToThread(self._thread)
 

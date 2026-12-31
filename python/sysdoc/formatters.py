@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -1906,5 +1906,50 @@ def format_schedule_report(report: dict[str, Any]) -> str:
     if "artifact_preview" in report:
         lines.extend(
             ["", "Artifact Preview", "----------------", str(report["artifact_preview"]).rstrip()]
+        )
+    return "\n".join(lines)
+
+
+def format_engine_verify(report: Mapping[str, Any]) -> str:
+    """Render `sysdoc engine verify` integrity and Protocol v1 handshake summary."""
+    pin_mode = str(report.get("pin_mode", "unpinned_dev"))
+    pin_enforced = bool(report.get("pin_enforced", False))
+    allow_override = bool(report.get("allow_unpinned_override", False))
+    badge = "PINNED & VERIFIED" if pin_enforced else "VERIFIED (UNPINNED DEV)"
+
+    if pin_enforced:
+        pin_detail = f"{pin_mode} (SHA-256 enforced before every launch)"
+    elif allow_override:
+        pin_detail = f"{pin_mode} (SYSDOC_ALLOW_UNPINNED_ENGINE=1 developer override active)"
+    else:
+        pin_detail = f"{pin_mode} (no manifest or explicit SHA-256 pin active)"
+
+    expected_sha = report.get("expected_sha256")
+    manifest_path = report.get("manifest_path")
+    size_bytes = int(report.get("size_bytes", 0))
+    caps = report.get("capabilities")
+    caps_map = caps if isinstance(caps, Mapping) else {}
+
+    lines = [
+        f"SysDoc Engine Binary Integrity & Protocol Handshake [{badge}]",
+        "=" * 78,
+        f"Engine Binary   : {report.get('engine_path')}",
+        f"Binary Size     : {format_bytes(size_bytes)} ({size_bytes:,} bytes)",
+        f"Platform Key    : {report.get('platform_key')}",
+        f"SHA-256 Digest  : {report.get('sha256')}",
+        f"Pin Mode        : {pin_detail}",
+        f"Expected SHA-256: {expected_sha if expected_sha else 'n/a (unpinned_dev)'}",
+        f"Manifest Path   : {manifest_path if manifest_path else 'none'}",
+    ]
+    if caps_map:
+        lines.extend(
+            [
+                "Protocol Check  : "
+                f"{caps_map.get('engine_name', 'sysdoc-cli')} "
+                f"v{caps_map.get('engine_version', '?')} | "
+                f"Protocol v{caps_map.get('protocol_version', '?')} | "
+                f"{caps_map.get('os', '?')}/{caps_map.get('arch', '?')} | "
+                f"{caps_map.get('command_count', 0)} commands live",
+            ]
         )
     return "\n".join(lines)
