@@ -48,6 +48,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install dev dependencies
+        shell: bash
         run: |
           python -m pip install --upgrade pip
           python -m pip install -e ".[dev]"
@@ -71,11 +72,13 @@ jobs:
           print(f"Resolved release version: {version}")
 
       - name: Run Rust & Python verification tests
+        shell: bash
         run: |
           cargo test --workspace
           pytest -v
 
       - name: Build release Rust engine binary
+        shell: bash
         run: cargo build --workspace --release
 
       - name: Sign raw Windows engine binary before manifest pinning (optional secret-gated)
@@ -137,12 +140,8 @@ jobs:
           echo "[signing] Signed target/release/sysdoc-cli prior to engine_manifest.json SHA-256 pinning."
 
       - name: Build portable release archive and pin final engine binary SHA-256
-        run: |
-          python scripts/package_release.py \
-            --dist-dir dist \
-            --version "${{ steps.meta.outputs.version }}" \
-            --build-archive \
-            --keep-stage-dir dist_stage
+        shell: bash
+        run: python scripts/package_release.py --build-archive --dist-dir dist --engine-bin target/release/sysdoc-cli${{ matrix.exe_ext }}
 
       - name: Build and optionally sign Windows Inno Setup installer (.exe)
         if: runner.os == 'Windows'
@@ -188,6 +187,7 @@ jobs:
 
       - name: Build Linux Debian package (.deb)
         if: runner.os == 'Linux'
+        shell: bash
         run: |
           python packaging/linux/build_deb.py \
             --dist-dir dist \
@@ -245,12 +245,8 @@ jobs:
           fi
 
       - name: Write per-OS SHA256SUMS and execute valid + 1-byte tamper smoke tests
-        run: |
-          python scripts/package_release.py \
-            --dist-dir dist \
-            --write-sums \
-            --verify-sums \
-            --smoke-test-archive
+        shell: bash
+        run: python scripts/package_release.py --dist-dir dist --write-sums --verify-sums --smoke-test-archive
 
       - name: Upload per-OS release artifacts
         uses: actions/upload-artifact@v4
