@@ -2563,7 +2563,7 @@ dependencies = [
 
 [[package]]
 name = "sysdoc-cli"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "assert_cmd",
  "clap",
@@ -2581,7 +2581,7 @@ dependencies = [
 
 [[package]]
 name = "sysdoc-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -2589,7 +2589,7 @@ dependencies = [
 
 [[package]]
 name = "sysdoc-guard"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "getrandom",
  "hmac",
@@ -2606,7 +2606,7 @@ dependencies = [
 
 [[package]]
 name = "sysdoc-platform"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "getrandom",
  "netstat2",
@@ -2626,7 +2626,7 @@ dependencies = [
 
 [[package]]
 name = "sysdoc-protocol"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2637,7 +2637,7 @@ dependencies = [
 
 [[package]]
 name = "sysdoc-scanner"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "serde_json",

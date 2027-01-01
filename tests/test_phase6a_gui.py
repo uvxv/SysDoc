@@ -540,9 +540,11 @@ def _build_mock_snapshots(tmp_path: Path) -> tuple[Any, Any]:
     toml_file = guard_dir / "deny_zones.toml"
     user_protected = str(tmp_path / "protected_repo")
 
+    from sysdoc import get_package_version
+
     caps = CapabilitiesData(
         engine_name="sysdoc-cli",
-        engine_version="0.1.0",
+        engine_version=get_package_version(),
         protocol_version=1,
         supported_protocol_versions=[1],
         platform=PlatformDescriptor(os="windows", arch="x86_64", family="windows"),
@@ -857,11 +859,13 @@ def test_main_window_dual_mode_views_filters_themes_and_zero_fake_scores(
     )
     window.resize(1280, 820)
 
+    from sysdoc import get_package_version
+
     tick, posture = _build_mock_snapshots(tmp_path)
     window.on_connection_changed(
         EngineConnectionState(
             connected=True,
-            engine_version="0.1.0",
+            engine_version=get_package_version(),
             lock_mode="standard",
             lock_mode_source="env",
         )

@@ -11,13 +11,14 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from sysdoc import get_package_version
 from sysdoc.engine_client import SessionEngineClient
 from sysdoc.fs_output import atomic_write_text, is_symlink_or_reparse_point
 from sysdoc.projects.toolchain import check_environment
 
 BASELINE_SCHEMA_VERSION = 1
 BASELINE_KIND = "sysdoc.golden_baseline"
-SYSDOC_BASELINE_VERSION = "0.1.0"
+SYSDOC_BASELINE_VERSION = get_package_version()
 MAX_BASELINE_LABEL_CHARS = 128
 MAX_BASELINE_FILE_BYTES = 33_554_432  # 32 MiB
 REQUIRED_PAYLOAD_KEYS = (

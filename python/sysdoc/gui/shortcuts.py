@@ -524,13 +524,16 @@ def _create_macos_app_bundle(bundle_path: Path, launcher: LauncherTarget) -> Non
     contents_dir = _ensure_safe_directory(app_dir / "Contents", create=True)
     macos_dir = _ensure_safe_directory(contents_dir / "MacOS", create=True)
 
+    from sysdoc import get_package_version
+
+    pkg_ver = get_package_version()
     plist_payload = plistlib.dumps(
         {
             "CFBundleName": SHORTCUT_DISPLAY_NAME,
             "CFBundleDisplayName": SHORTCUT_DISPLAY_NAME,
             "CFBundleIdentifier": "io.sysdoc.desktop",
-            "CFBundleVersion": "0.1.0",
-            "CFBundleShortVersionString": "0.1.0",
+            "CFBundleVersion": pkg_ver,
+            "CFBundleShortVersionString": pkg_ver,
             "CFBundlePackageType": "APPL",
             "CFBundleExecutable": "sysdoc-launcher",
             "LSMinimumSystemVersion": "12.0",

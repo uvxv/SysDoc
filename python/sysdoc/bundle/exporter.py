@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
+from sysdoc import get_package_version
 from sysdoc.baseline.capture import load_and_verify_baseline
 from sysdoc.baseline.diff import diff_baseline
 from sysdoc.bundle.redactor import REDACTION_CATEGORIES, BundleRedactor
@@ -29,7 +30,7 @@ from sysdoc.reports.generator import (
 ArchiveFormat = Literal["zip", "tar.gz"]
 BUNDLE_SCHEMA_VERSION = 1
 BUNDLE_KIND = "sysdoc.support_bundle"
-SYSDOC_BUNDLE_VERSION = "0.1.0"
+SYSDOC_BUNDLE_VERSION = get_package_version()
 MAX_BUNDLE_VERIFY_BYTES = 268_435_456  # 256 MiB
 
 
@@ -374,7 +375,7 @@ def export_support_bundle(
         "kind": BUNDLE_KIND,
         "created_at_epoch_ms": created_ms,
         "created_at_iso": created_iso,
-        "sysdoc_version": SYSDOC_BUNDLE_VERSION,
+        "sysdoc_version": get_package_version(),
         "archive_format": fmt,
         "redacted": bool(redact),
         "redaction_counts": redaction_counts,
