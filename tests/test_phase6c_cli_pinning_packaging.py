@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tarfile
 import time
+import tomllib
 import zipfile
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -30,6 +31,7 @@ for _p in (SCRIPTS_DIR, LINUX_PKG_DIR, MACOS_PKG_DIR):
 import build_deb  # noqa: E402
 import build_dmg  # noqa: E402
 
+import bump_version  # noqa: E402
 import package_release  # noqa: E402
 from sysdoc import __version__, get_package_version  # noqa: E402
 from sysdoc.engine_client import (  # noqa: E402
@@ -345,7 +347,7 @@ def test_sha256_mismatch_refuses_execution_before_subprocess_spawn(
     _os_tag, _arch_tag, plat_key = normalize_platform_key()
 
     bad_manifest = build_engine_manifest_payload(
-        package_version="0.1.0",
+        package_version=get_package_version(),
         platform_entries={plat_key: {"filename": copied_bin.name, "sha256": wrong_sha}},
     )
     manifest_file = bin_dir / CO_LOCATED_MANIFEST_FILENAME
@@ -408,7 +410,7 @@ def test_symlink_and_corrupt_manifest_fail_closed_exit_10(
 
     # 3. Wrong filename in manifest fails closed.
     wrong_name_manifest = build_engine_manifest_payload(
-        package_version="0.1.0",
+        package_version=get_package_version(),
         platform_entries={plat_key: {"filename": "other-binary-name", "sha256": real_sha}},
     )
     manifest_path.write_text(json.dumps(wrong_name_manifest), encoding="utf-8")
@@ -427,7 +429,7 @@ def test_symlink_and_corrupt_manifest_fail_closed_exit_10(
 
         real_man = tmp_path / "real_manifest.json"
         valid_manifest = build_engine_manifest_payload(
-            package_version="0.1.0",
+            package_version=get_package_version(),
             platform_entries={plat_key: {"filename": copied_bin.name, "sha256": real_sha}},
         )
         real_man.write_text(json.dumps(valid_manifest), encoding="utf-8")
@@ -654,11 +656,12 @@ def test_native_os_packagers_deb_dmg_and_inno_setup(
     assert build_deb.map_debian_architecture("aarch64") == "arm64"
     assert build_deb.map_debian_architecture("arm64") == "arm64"
 
+    pkg_ver = get_package_version()
     deb_stage = tmp_path / "deb_stage"
     build_deb.build_deb_package(
         dist_dir=tmp_path / "deb_dist",
         engine_bin=compiled_engine_bin,
-        version="0.1.0",
+        version=pkg_ver,
         arch_name="x86_64",
         stage_only=True,
         stage_dir=deb_stage,
@@ -680,7 +683,7 @@ def test_native_os_packagers_deb_dmg_and_inno_setup(
     app_dir = build_dmg.build_dmg_package(
         dist_dir=tmp_path / "dmg_dist",
         engine_bin=compiled_engine_bin,
-        version="0.1.0",
+        version=pkg_ver,
         arch_name="arm64",
         stage_only=True,
         stage_dir=dmg_stage,
@@ -690,7 +693,7 @@ def test_native_os_packagers_deb_dmg_and_inno_setup(
     assert plist_path.is_file()
     plist_data = plistlib.loads(plist_path.read_bytes())
     assert plist_data["CFBundleIdentifier"] == "io.sysdoc.desktop"
-    assert plist_data["CFBundleShortVersionString"] == "0.1.0"
+    assert plist_data["CFBundleShortVersionString"] == pkg_ver
     assert (app_dir / "Contents" / "MacOS" / "SystemDoctor").is_file()
     assert (app_dir / "Contents" / "Resources" / "bin" / "sysdoc-cli").is_file()
     assert (app_dir / "Contents" / "Resources" / "bin" / CO_LOCATED_MANIFEST_FILENAME).is_file()
@@ -789,6 +792,76 @@ def test_windows_engine_bin_exe_suffix_resolution_and_release_workflow_audit(
     )
     assert "runner.os == 'Windows' && '.exe' || ''" in rel_yml
     assert "--keep-stage-dir dist_stage" in rel_yml
+
+
+def test_workspace_version_parity_and_bump_version_script(
+    tmp_path: Path,
+    compiled_engine_bin: Path,
+) -> None:
+    # 1. Verify Cargo.toml == pyproject.toml == __version__ == get_package_version() == engine.
+    cargo_toml = tomllib.loads((REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8"))
+    pyproject_toml = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    cargo_ver = cargo_toml["workspace"]["package"]["version"]
+    pyproject_ver = pyproject_toml["project"]["version"]
+
+    assert cargo_ver == "1.0.0"
+    assert cargo_ver == pyproject_ver
+    assert cargo_ver == __version__
+    assert cargo_ver == get_package_version()
+
+    live_caps = EngineClient(engine_bin=compiled_engine_bin).get_capabilities()
+    assert live_caps.engine_version == cargo_ver
+
+    # 2. Verify `python scripts/bump_version.py --check` exits 0 via subprocess (`shell=False`).
+    check_proc = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "scripts" / "bump_version.py"), "--check"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        shell=False,
+        timeout=15.0,
+        check=False,
+    )
+    assert check_proc.returncode == 0, check_proc.stderr
+    assert cargo_ver in check_proc.stdout
+
+    # 3. Verify drift detection, SemVer validation, and single-command bump in an isolated copy.
+    sandbox_repo = tmp_path / "version_sandbox"
+    (sandbox_repo / "python" / "sysdoc").mkdir(parents=True)
+    (sandbox_repo / "packaging" / "windows").mkdir(parents=True)
+    shutil.copyfile(REPO_ROOT / "Cargo.toml", sandbox_repo / "Cargo.toml")
+    shutil.copyfile(REPO_ROOT / "pyproject.toml", sandbox_repo / "pyproject.toml")
+    shutil.copyfile(
+        REPO_ROOT / "python" / "sysdoc" / "__init__.py",
+        sandbox_repo / "python" / "sysdoc" / "__init__.py",
+    )
+    shutil.copyfile(
+        REPO_ROOT / "packaging" / "windows" / "sysdoc.iss",
+        sandbox_repo / "packaging" / "windows" / "sysdoc.iss",
+    )
+
+    assert bump_version.main(["--check", "--repo-root", str(sandbox_repo)]) == 0
+    assert bump_version.main(["v2.0.0", "--no-cargo-check", "--repo-root", str(sandbox_repo)]) == 2
+    assert bump_version.main(["01.2.3", "--no-cargo-check", "--repo-root", str(sandbox_repo)]) == 2
+
+    # Introduce drift into sandbox `__init__.py` -> `--check` must return 1.
+    init_copy = sandbox_repo / "python" / "sysdoc" / "__init__.py"
+    init_copy.write_text(
+        init_copy.read_text(encoding="utf-8").replace(f'"{cargo_ver}"', '"9.9.9"'),
+        encoding="utf-8",
+    )
+    assert bump_version.main(["--check", "--repo-root", str(sandbox_repo)]) == 1
+
+    # Bump all manifests to `2.1.0` -> `--check` returns 0 and dependency pins remain untouched.
+    assert bump_version.main(["2.1.0", "--no-cargo-check", "--repo-root", str(sandbox_repo)]) == 0
+    assert bump_version.main(["--check", "--repo-root", str(sandbox_repo)]) == 0
+    assert 'yara-x = "=1.25.0"' in (REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8")
+    assert "PySide6-Essentials>=6.10,<7" in (sandbox_repo / "pyproject.toml").read_text(
+        encoding="utf-8"
+    )
+    assert '#define AppVersion "2.1.0"' in (
+        sandbox_repo / "packaging" / "windows" / "sysdoc.iss"
+    ).read_text(encoding="utf-8")
 
 
 def test_public_docs_readme_assets_and_zero_phase_labels() -> None:

@@ -1401,9 +1401,10 @@ mod tests {
     fn capabilities_reports_expected_platform_and_no_elevation() {
         let provider = default_provider();
         let caps = provider
-            .capabilities("sysdoc-cli", "0.1.0", 1)
+            .capabilities("sysdoc-cli", env!("CARGO_PKG_VERSION"), 1)
             .expect("capabilities should succeed");
 
+        assert_eq!(caps.engine_version, env!("CARGO_PKG_VERSION"));
         assert_eq!(caps.protocol_version, 1);
         assert!(!caps.requires_elevation);
         assert_eq!(caps.execution_modes, vec!["oneshot", "serve"]);

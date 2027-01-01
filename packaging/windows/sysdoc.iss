@@ -2,10 +2,10 @@
 ; Installs under %LOCALAPPDATA%\Programs\SysDoc without requiring Administrator UAC.
 ;
 ; Parameterized CLI compile example:
-;   ISCC.exe /DAppVersion=0.1.0 /DStageDir="C:\path\to\dist\stage" /DOutputDir="C:\path\to\dist" packaging\windows\sysdoc.iss
+;   ISCC.exe /DAppVersion=1.0.0 /DStageDir="C:\path\to\dist\stage" /DOutputDir="C:\path\to\dist" packaging\windows\sysdoc.iss
 
 #ifndef AppVersion
-  #define AppVersion "0.1.0"
+  #define AppVersion "1.0.0"
 #endif
 
 #ifndef StageDir

@@ -456,11 +456,14 @@ def test_two_axis_model_sidebar_padlocks_settings_jump_and_zero_cli_boxes(
     window.resize(1300, 840)
     window.show()
 
+    from sysdoc import get_package_version
+
+    pkg_ver = get_package_version()
     tick, posture = _build_mock_snapshots(tmp_path)
     window.on_connection_changed(
         EngineConnectionState(
             connected=True,
-            engine_version="0.1.0",
+            engine_version=pkg_ver,
             lock_mode="standard",
             lock_mode_source="env",
         )
@@ -539,7 +542,7 @@ def test_two_axis_model_sidebar_padlocks_settings_jump_and_zero_cli_boxes(
     window.on_connection_changed(
         EngineConnectionState(
             connected=True,
-            engine_version="0.1.0",
+            engine_version=pkg_ver,
             lock_mode="locked",
             lock_mode_source="env",
         )
@@ -556,7 +559,7 @@ def test_two_axis_model_sidebar_padlocks_settings_jump_and_zero_cli_boxes(
     window.on_connection_changed(
         EngineConnectionState(
             connected=True,
-            engine_version="0.1.0",
+            engine_version=pkg_ver,
             lock_mode="elevated_maintenance",
             lock_mode_source="env",
         )
@@ -750,7 +753,7 @@ def test_live_qthread_storage_explorer_cleanup_and_sdq_quarantine_end_to_end(
         (crate_dir / "target" / "debug").mkdir(parents=True)
         cargo_toml = crate_dir / "Cargo.toml"
         cargo_toml.write_text(
-            '[package]\nname = "sample_crate"\nversion = "0.1.0"\n', encoding="utf-8"
+            '[package]\nname = "sample_crate"\nversion = "1.0.0"\n', encoding="utf-8"
         )
         rust_artifact = crate_dir / "target" / "debug" / "deps.rmeta"
         rust_artifact.write_bytes(b"compiled-rust-meta-" * 256)

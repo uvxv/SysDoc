@@ -142,7 +142,7 @@ Every Protocol v1 response uses `"status": "success" | "error"` as its canonical
 ```json
 {
   "engine_name": "sysdoc-cli",
-  "engine_version": "0.1.0",
+  "engine_version": "1.0.0",
   "protocol_version": 1,
   "supported_protocol_versions": [1],
   "platform": {
